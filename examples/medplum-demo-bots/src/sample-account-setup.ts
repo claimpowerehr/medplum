@@ -1,5 +1,8 @@
-import { BotEvent, createReference, getReferenceString, LOINC, MedplumClient, SNOMED, UCUM } from '@medplum/core';
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { createReference, getReferenceString, LOINC, SNOMED, UCUM } from '@medplum/core';
+import type { BotEvent, MedplumClient, WithId } from '@medplum/core';
+import type {
   AllergyIntolerance,
   BundleEntry,
   CarePlan,
@@ -206,7 +209,7 @@ async function ensureSchedule(medplum: MedplumClient, practitioner: Practitioner
  * @param schedule - The practitioner's schedule.
  * @param slotDate - The day of slots.
  */
-async function ensureSlots(medplum: MedplumClient, schedule: Schedule, slotDate: Date): Promise<void> {
+async function ensureSlots(medplum: MedplumClient, schedule: WithId<Schedule>, slotDate: Date): Promise<void> {
   const existingSlots = await medplum.search(
     'Slot',
     new URLSearchParams([

@@ -1,8 +1,11 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ExampleWorkflowPlanDefinition, MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
-import { MemoryRouter } from 'react-router-dom';
-import { act, fireEvent, render, screen, userEvent } from '../test-utils/render';
-import { PlanDefinitionBuilder, PlanDefinitionBuilderProps } from './PlanDefinitionBuilder';
+import { MemoryRouter } from 'react-router';
+import { act, fireEvent, render, screen } from '../test-utils/render';
+import type { PlanDefinitionBuilderProps } from './PlanDefinitionBuilder';
+import { PlanDefinitionBuilder } from './PlanDefinitionBuilder';
 
 const medplum = new MockClient();
 
@@ -35,8 +38,8 @@ describe('PlanDefinitionBuilder', () => {
       onSubmit: jest.fn(),
     });
 
-    expect(screen.findByDisplayValue('Example Plan Definition')).toBeDefined();
-    expect(screen.findByDisplayValue('Patient Registration')).toBeDefined();
+    expect(await screen.findByDisplayValue('Example Plan Definition')).toBeDefined();
+    expect(await screen.findByDisplayValue('Patient Registration')).toBeDefined();
   });
 
   test('Hover on/off', async () => {
@@ -150,6 +153,48 @@ describe('PlanDefinitionBuilder', () => {
     expect(onSubmit).toHaveBeenCalled();
   });
 
+  test('Add activity definition action', async () => {
+    const onSubmit = jest.fn();
+
+    await setup({
+      value: {
+        resourceType: 'PlanDefinition',
+        title: 'Example Plan Definition',
+      },
+      onSubmit,
+    });
+
+    expect(await screen.findByText('Add action')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Add action'));
+    });
+
+    expect(screen.getByPlaceholderText('Title')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText('Title'), {
+        target: { value: 'Example Activity Definition Action' },
+      });
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Type of Action'), {
+        target: { value: 'activitydefinition' },
+      });
+    });
+
+    expect(await screen.findByText('Select activity definition')).toBeInTheDocument();
+
+    expect(screen.getByText('Save')).toBeDefined();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
+
+    expect(onSubmit).toHaveBeenCalled();
+  });
+
   test('Add questionnaire action', async () => {
     const onSubmit = jest.fn();
 
@@ -167,7 +212,7 @@ describe('PlanDefinitionBuilder', () => {
       fireEvent.click(screen.getByText('Add action'));
     });
 
-    expect(await screen.getByPlaceholderText('Title')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Title')).toBeInTheDocument();
 
     await act(async () => {
       fireEvent.change(screen.getByPlaceholderText('Title'), {
@@ -175,10 +220,11 @@ describe('PlanDefinitionBuilder', () => {
       });
     });
 
-    const questionnaireRadio = screen.getByLabelText('Task with Questionnaire');
-    expect(questionnaireRadio).not.toBeChecked();
-    const user = userEvent.setup();
-    await user.click(questionnaireRadio);
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Type of Action'), {
+        target: { value: 'questionnaire' },
+      });
+    });
 
     expect(screen.getByText('Save')).toBeDefined();
 
@@ -206,7 +252,7 @@ describe('PlanDefinitionBuilder', () => {
       fireEvent.click(screen.getByText('Add action'));
     });
 
-    expect(await screen.getByPlaceholderText('Title')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('Title')).toBeInTheDocument();
 
     await act(async () => {
       fireEvent.change(screen.getByPlaceholderText('Title'), {
@@ -214,8 +260,11 @@ describe('PlanDefinitionBuilder', () => {
       });
     });
 
-    const questionnaireRadio = screen.getByLabelText('Standard task');
-    expect(questionnaireRadio).toBeChecked();
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Type of Action'), {
+        target: { value: 'standard' },
+      });
+    });
 
     expect(screen.getByText('Save')).toBeDefined();
 
@@ -243,7 +292,7 @@ describe('PlanDefinitionBuilder', () => {
       onSubmit,
     });
 
-    expect(await screen.getByTestId('close-button')).toBeInTheDocument();
+    expect(screen.getByTestId('close-button')).toBeInTheDocument();
 
     await act(async () => {
       fireEvent.click(screen.getByTestId('close-button'));

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { splitN } from '@medplum/core';
 import { mkdtempSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -5,16 +7,17 @@ import { join, resolve } from 'path';
 import { loadAwsConfig } from '../cloud/aws/config';
 import { loadAzureConfig } from '../cloud/azure/config';
 import { loadGcpConfig } from '../cloud/gcp/config';
-import { MedplumServerConfig } from './types';
+import type { MedplumServerConfig } from './types';
+import type { ServerConfig } from './utils';
 import { addDefaults, isBooleanConfig, isFloatConfig, isIntegerConfig, isObjectConfig } from './utils';
 
-let cachedConfig: MedplumServerConfig | undefined = undefined;
+let cachedConfig: ServerConfig | undefined = undefined;
 
 /**
  * Returns the server configuration settings.
  * @returns The server configuration settings.
  */
-export function getConfig(): MedplumServerConfig {
+export function getConfig(): ServerConfig {
   if (!cachedConfig) {
     throw new Error('Config not loaded');
   }
@@ -31,26 +34,32 @@ export function getConfig(): MedplumServerConfig {
  */
 export async function loadConfig(configName: string): Promise<MedplumServerConfig> {
   const [configType, configPath] = splitN(configName, ':', 2);
+  let config: MedplumServerConfig;
   switch (configType) {
     case 'env':
-      cachedConfig = loadEnvConfig();
+      config = loadEnvConfig();
       break;
     case 'file':
-      cachedConfig = await loadFileConfig(configPath);
+      config = await loadFileConfig(configPath);
       break;
     case 'aws':
-      cachedConfig = await loadAwsConfig(configPath);
+      config = await loadAwsConfig(configPath);
       break;
     case 'gcp':
-      cachedConfig = await loadGcpConfig(configPath);
+      config = await loadGcpConfig(configPath);
       break;
     case 'azure':
-      cachedConfig = await loadAzureConfig(configPath);
+      config = await loadAzureConfig(configPath);
       break;
     default:
       throw new Error('Unrecognized config type: ' + configType);
   }
-  cachedConfig = addDefaults(cachedConfig);
+
+  if (!config.baseUrl || typeof config.baseUrl !== 'string' || config.baseUrl.trim() === '') {
+    throw new Error('Missing required config setting: baseUrl. Please set "baseUrl" in your configuration.');
+  }
+
+  cachedConfig = addDefaults(config);
   return cachedConfig;
 }
 
@@ -66,6 +75,7 @@ export async function loadTestConfig(): Promise<MedplumServerConfig> {
   config.database.port = process.env['POSTGRES_PORT'] ? Number.parseInt(process.env['POSTGRES_PORT'], 10) : 5432;
   config.database.dbname = 'medplum_test';
   config.database.runMigrations = false;
+  config.database.disableRunPostDeployMigrations = true;
   config.readonlyDatabase = {
     ...config.database,
     username: 'medplum_test_readonly',
@@ -103,6 +113,12 @@ function loadEnvConfig(): MedplumServerConfig {
     } else if (key.startsWith('REDIS_')) {
       key = key.substring('REDIS_'.length);
       currConfig = config.redis = config.redis ?? {};
+    } else if (key.startsWith('SMTP_')) {
+      key = key.substring('SMTP_'.length);
+      currConfig = config.smtp = config.smtp ?? {};
+    } else if (key.startsWith('FISSION_')) {
+      key = key.substring('FISSION_'.length);
+      currConfig = config.fission = config.fission ?? {};
     }
 
     // Convert key from CAPITAL_CASE to camelCase

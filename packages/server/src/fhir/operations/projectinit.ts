@@ -1,6 +1,9 @@
-import { ProfileResource, badRequest, createReference, created } from '@medplum/core';
-import { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ProfileResource, WithId } from '@medplum/core';
+import { badRequest, createReference, created } from '@medplum/core';
+import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
+import type {
   ClientApplication,
   OperationDefinition,
   Project,
@@ -122,10 +125,10 @@ export async function createProject(
   projectName: string,
   admin?: User
 ): Promise<{
-  project: Project;
-  client: ClientApplication;
-  profile?: ProfileResource;
-  membership?: ProjectMembership;
+  project: WithId<Project>;
+  client: WithId<ClientApplication>;
+  profile?: WithId<ProfileResource>;
+  membership?: WithId<ProjectMembership>;
 }> {
   const log = getLogger();
   const systemRepo = getSystemRepo();
@@ -138,6 +141,7 @@ export async function createProject(
     owner: admin ? createReference(admin) : undefined,
     strictMode: true,
     features: config.defaultProjectFeatures,
+    systemSetting: config.defaultProjectSystemSetting,
   });
 
   log.info('Project created', {
@@ -158,7 +162,7 @@ export async function createProject(
       admin.lastName as string,
       admin.email as string
     );
-    const membership = await createProjectMembership(admin, project, profile, { admin: true });
+    const membership = await createProjectMembership(systemRepo, admin, project, profile, { admin: true });
     return { project, profile, membership, client };
   }
   return { project, client };

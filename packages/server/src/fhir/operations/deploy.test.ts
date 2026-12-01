@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ContentType } from '@medplum/core';
-import { Binary, Bot } from '@medplum/fhirtypes';
+import type { Binary, Bot } from '@medplum/fhirtypes';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import stream from 'node:stream';
@@ -8,9 +10,10 @@ import { initApp, shutdownApp } from '../../app';
 import { registerNew } from '../../auth/register';
 import * as awsDeploy from '../../cloud/aws/deploy';
 import { loadTestConfig } from '../../config/loader';
+import * as storage from '../../storage/loader';
+import type { BinaryStorage } from '../../storage/types';
 import { initTestAuth, withTestContext } from '../../test.setup';
 import * as streamUtils from '../../util/streams';
-import * as storage from '../storage';
 
 const MOCK_PRESIGNED_URL = 'https://example.com/presigned';
 
@@ -61,9 +64,7 @@ describe('Deploy', () => {
     `;
 
     const mockBinaryStorage = new MockBinaryStorage();
-    jest
-      .spyOn(storage, 'getBinaryStorage')
-      .mockImplementation(() => mockBinaryStorage as unknown as storage.BinaryStorage);
+    jest.spyOn(storage, 'getBinaryStorage').mockImplementation(() => mockBinaryStorage as unknown as BinaryStorage);
     const binaryStorage = storage.getBinaryStorage();
     const readBinarySpy = jest.spyOn(binaryStorage, 'readBinary');
 

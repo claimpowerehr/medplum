@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 /// <reference types="vite/client" />
 import react from '@vitejs/plugin-react';
 import { execSync } from 'child_process';
@@ -23,6 +25,9 @@ export default defineConfig({
   envPrefix: ['MEDPLUM_', 'GOOGLE_', 'RECAPTCHA_'],
   plugins: [react()],
   server: {
+    port: 3000,
+  },
+  preview: {
     port: 3000,
   },
   publicDir: 'static',

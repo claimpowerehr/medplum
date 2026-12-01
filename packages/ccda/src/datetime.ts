@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import type { Period } from '@medplum/fhirtypes';
+import type { CcdaEffectiveTime } from './types';
+
 /*
  * C-CDA date/time formats:
  *   1. YYYY
@@ -71,6 +77,9 @@ export function mapCcdaToFhirDateTime(dateTime: string | undefined): string | un
 
   if (dateTime.length > 14) {
     tz = dateTime.substring(14);
+    if (tz === '+0000') {
+      tz = 'Z';
+    }
   }
 
   return `${year}-${month}-${day}T${hour}:${minute}:${second}${tz}`;
@@ -108,4 +117,24 @@ export function mapFhirToCcdaDateTime(dateTime: string | undefined): string | un
     .replaceAll(/Z/g, '+0000'); // Replace Z with +0000
 
   return `${outDate}${outTime}`;
+}
+
+export function mapFhirPeriodOrDateTimeToCcda(
+  period: Period | undefined,
+  dateTime: string | undefined
+): CcdaEffectiveTime {
+  if (period?.start || period?.end) {
+    const effectiveTime: CcdaEffectiveTime = {};
+    if (period.start) {
+      effectiveTime.low = { '@_value': mapFhirToCcdaDateTime(period.start) ?? '' };
+    }
+    if (period.end) {
+      effectiveTime.high = { '@_value': mapFhirToCcdaDateTime(period.end) ?? '' };
+    }
+    return effectiveTime;
+  }
+  if (dateTime) {
+    return { '@_value': mapFhirToCcdaDateTime(dateTime) ?? '' };
+  }
+  return {};
 }

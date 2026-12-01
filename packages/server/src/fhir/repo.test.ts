@@ -1,10 +1,16 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import {
   allOk,
   badRequest,
+  ContentType,
   created,
   createReference,
+  encodeBase64,
   getReferenceString,
   isOk,
+  normalizeErrorString,
   notFound,
   OperationOutcomeError,
   Operator,
@@ -12,7 +18,8 @@ import {
   preconditionFailed,
   toTypedValue,
 } from '@medplum/core';
-import {
+import type {
+  Binary,
   BundleEntry,
   ElementDefinition,
   Login,
@@ -29,31 +36,46 @@ import {
   ServiceRequest,
   StructureDefinition,
   User,
+  UserConfiguration,
 } from '@medplum/fhirtypes';
 import { randomBytes, randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { initAppServices, shutdownApp } from '../app';
-import { registerNew, RegisterRequest } from '../auth/register';
-import { loadTestConfig } from '../config/loader';
-import { DatabaseMode, getDatabasePool } from '../database';
+import type { RegisterRequest } from '../auth/register';
+import { registerNew } from '../auth/register';
+import { getConfig, loadTestConfig } from '../config/loader';
+import { r4ProjectId, systemResourceProjectId } from '../constants';
+import { DatabaseMode } from '../database';
+import { getLogger } from '../logger';
 import { bundleContains, createTestProject, withTestContext } from '../test.setup';
 import { getRepoForLogin } from './accesspolicy';
 import { getSystemRepo, Repository, setTypedPropertyValue } from './repo';
+import { SelectQuery } from './sql';
 
 jest.mock('hibp');
 
 describe('FHIR Repo', () => {
-  const testProject: Project = {
-    resourceType: 'Project',
-    id: randomUUID(),
-  };
+  let testProject: WithId<Project>;
 
+  let testProjectRepo: Repository;
   let systemRepo: Repository;
 
   beforeAll(async () => {
     const config = await loadTestConfig();
     await initAppServices(config);
+
+    testProject = await getSystemRepo().createResource({
+      resourceType: 'Project',
+      id: randomUUID(),
+    });
+    testProjectRepo = new Repository({
+      projects: [testProject],
+      extendedMode: true,
+      author: {
+        reference: 'Practitioner/' + randomUUID(),
+      },
+    });
   });
 
   afterAll(async () => {
@@ -68,8 +90,12 @@ describe('FHIR Repo', () => {
     await expect(() =>
       getRepoForLogin({
         login: { resourceType: 'Login' } as Login,
-        membership: { resourceType: 'ProjectMembership' } as ProjectMembership,
+        membership: {
+          resourceType: 'ProjectMembership',
+          project: createReference(testProject),
+        } as WithId<ProjectMembership>,
         project: testProject,
+        userConfig: {} as UserConfiguration,
       })
     ).rejects.toThrow('Invalid author reference');
   });
@@ -140,35 +166,71 @@ describe('FHIR Repo', () => {
     }
   });
 
-  test('Read history', () =>
-    withTestContext(async () => {
-      const version1 = await systemRepo.createResource<Patient>({
-        resourceType: 'Patient',
-        meta: {
-          lastUpdated: new Date(Date.now() - 1000 * 60).toISOString(),
-        },
-      });
-      expect(version1).toBeDefined();
-      expect(version1.id).toBeDefined();
+  describe('Read history', () => {
+    const versions: Record<string, WithId<Patient>> = {};
 
-      const version2 = await systemRepo.updateResource<Patient>({
-        resourceType: 'Patient',
-        id: version1.id,
-        active: true,
-        meta: {
-          lastUpdated: new Date().toISOString(),
-        },
-      });
-      expect(version2).toBeDefined();
-      expect(version2.id).toStrictEqual(version1.id);
-      expect(version2.meta?.versionId).not.toStrictEqual(version1.meta?.versionId);
+    beforeAll(async () =>
+      withTestContext(async () => {
+        systemRepo ??= getSystemRepo();
 
-      const history = await systemRepo.readHistory('Patient', version1.id as string);
-      expect(history).toBeDefined();
-      expect(history.entry?.length).toBe(2);
-      expect(history.entry?.[0]?.resource?.id).toBe(version2.id);
-      expect(history.entry?.[1]?.resource?.id).toBe(version1.id);
-    }));
+        versions.v1 = await systemRepo.createResource<Patient>({
+          resourceType: 'Patient',
+          meta: {
+            lastUpdated: new Date(Date.now() - 1000 * 60).toISOString(),
+          },
+        });
+        expect(versions.v1.id).toBeDefined();
+
+        versions.v2 = await systemRepo.updateResource<Patient>({
+          resourceType: 'Patient',
+          id: versions.v1.id,
+          active: true,
+          meta: {
+            lastUpdated: new Date().toISOString(),
+          },
+        });
+
+        expect(versions.v2.id).toStrictEqual(versions.v1.id);
+        expect(versions.v2.meta?.versionId).not.toStrictEqual(versions.v1.meta?.versionId);
+      })
+    );
+
+    test.each([
+      ['no options', {}, ['v2', 'v1']],
+      ['limit', { limit: 1 }, ['v2']],
+      ['offset', { offset: 1 }, ['v1']],
+      ['limit and offset', { limit: 1, offset: 1 }, ['v1']],
+      ['negative offset', { offset: -1 }, ['v2', 'v1']],
+      ['large offset', { offset: 10000 }, []],
+      ['negative limit', { limit: -1 }, ['v2', 'v1']],
+      ['large limit', { limit: 100000 }, ['v2', 'v1']],
+    ])('options: %s', async (_, options, expected) => {
+      const history = await systemRepo.readHistory('Patient', versions.v1.id, options);
+      if (expected.length === 0) {
+        expect(history).toBeDefined();
+        expect(history.entry?.length).toBe(0);
+      } else {
+        expect(history).toBeDefined();
+        expect(history.entry?.length).toBe(expected.length);
+        for (let i = 0; i < expected.length; i++) {
+          expect(history.entry?.[i]?.resource?.id).toBe(versions[expected[i]].id);
+        }
+      }
+    });
+
+    test('with config.maxSearchOffset', async () => {
+      const prevMax = getConfig().maxSearchOffset;
+      getConfig().maxSearchOffset = 200;
+      try {
+        await systemRepo.readHistory('Patient', versions.v1.id, { offset: 300 });
+        throw new Error('Expected to throw');
+      } catch (err) {
+        expect(normalizeErrorString(err)).toStrictEqual('Search offset exceeds maximum (got 300, max 200)');
+      } finally {
+        getConfig().maxSearchOffset = prevMax;
+      }
+    });
+  });
 
   test('Update patient', () =>
     withTestContext(async () => {
@@ -317,7 +379,7 @@ describe('FHIR Repo', () => {
       expect(patient.meta?.author?.reference).toStrictEqual(getReferenceString(client));
 
       // empty identifier array should removed when read from cache
-      const readPatient = await repo.readResource<Patient>('Patient', patient.id as string, { checkCacheOnly: true });
+      const readPatient = await repo.readResource<Patient>('Patient', patient.id, { checkCacheOnly: true });
       expect(readPatient.identifier).toBeUndefined();
     }));
 
@@ -487,7 +549,7 @@ describe('FHIR Repo', () => {
 
       const patched = await systemRepo.patchResource<Patient>(
         patient.resourceType,
-        patient.id as string,
+        patient.id,
         [{ op: 'replace', path: '/name/0/family', value: 'TestUpdated' }],
         {
           ifMatch: patient.meta?.versionId,
@@ -506,7 +568,7 @@ describe('FHIR Repo', () => {
       await expect(
         systemRepo.patchResource<Patient>(
           patient.resourceType,
-          patient.id as string,
+          patient.id,
           [{ op: 'add', path: '/birthDate', value: '1993-09-14' }],
           { ifMatch: 'bad-id' }
         )
@@ -526,7 +588,12 @@ describe('FHIR Repo', () => {
       const result1 = await registerNew(registration1);
       expect(result1.profile).toBeDefined();
 
-      const repo1 = await getRepoForLogin(result1);
+      const repo1 = await getRepoForLogin({
+        project: result1.project,
+        membership: result1.membership,
+        login: result1.login,
+        userConfig: {} as UserConfiguration,
+      });
       const patient1 = await repo1.createResource<Patient>({
         resourceType: 'Patient',
       });
@@ -534,7 +601,7 @@ describe('FHIR Repo', () => {
       expect(patient1).toBeDefined();
       expect(patient1.id).toBeDefined();
 
-      const patient2 = await repo1.readResource('Patient', patient1.id as string);
+      const patient2 = await repo1.readResource('Patient', patient1.id);
       expect(patient2).toBeDefined();
       expect(patient2.id).toStrictEqual(patient1.id);
 
@@ -549,9 +616,14 @@ describe('FHIR Repo', () => {
       const result2 = await registerNew(registration2);
       expect(result2.profile).toBeDefined();
 
-      const repo2 = await getRepoForLogin(result2);
+      const repo2 = await getRepoForLogin({
+        project: result2.project,
+        membership: result2.membership,
+        login: result2.login,
+        userConfig: {} as UserConfiguration,
+      });
       try {
-        await repo2.readResource('Patient', patient1.id as string);
+        await repo2.readResource('Patient', patient1.id);
         fail('Should have thrown');
       } catch (err) {
         expect((err as OperationOutcomeError).outcome).toMatchObject(notFound);
@@ -566,19 +638,19 @@ describe('FHIR Repo', () => {
         name: [{ given: ['Alice'], family: 'Smith' }],
       });
 
-      const history1 = await systemRepo.readHistory('Patient', patient.id as string);
+      const history1 = await systemRepo.readHistory('Patient', patient.id);
       expect(history1.entry?.length).toBe(1);
 
       // Delete the patient
-      await systemRepo.deleteResource('Patient', patient.id as string);
+      await systemRepo.deleteResource('Patient', patient.id);
 
-      const history2 = await systemRepo.readHistory('Patient', patient.id as string);
+      const history2 = await systemRepo.readHistory('Patient', patient.id);
       expect(history2.entry?.length).toBe(2);
 
       // Restore the patient
       await systemRepo.updateResource({ ...patient, meta: undefined });
 
-      const history3 = await systemRepo.readHistory('Patient', patient.id as string);
+      const history3 = await systemRepo.readHistory('Patient', patient.id);
       expect(history3.entry?.length).toBe(3);
 
       const entries = history3.entry as BundleEntry[];
@@ -591,11 +663,40 @@ describe('FHIR Repo', () => {
       expect(entries[2].resource).toBeDefined();
     }));
 
+  test('Delete Binary', () =>
+    withTestContext(async () => {
+      // Create the resource
+      const binary = await systemRepo.createResource<Binary>({
+        resourceType: 'Binary',
+        contentType: 'text/plain',
+      });
+
+      // Delete the resource
+      await systemRepo.deleteResource('Binary', binary.id);
+
+      const history2 = await systemRepo.readHistory('Binary', binary.id);
+      expect(history2.entry?.length).toBe(2);
+    }));
+
   test('Reindex resource as non-admin', async () => {
     const { repo } = await createTestProject({ withRepo: true });
 
     try {
       await repo.reindexResource('Practitioner', randomUUID());
+      fail('Expected error');
+    } catch (err) {
+      expect(isOk(err as OperationOutcome)).toBe(false);
+    }
+
+    const patient = await repo.createResource<Patient>({
+      resourceType: 'Patient',
+      name: [{ given: ['Alice'], family: 'Smith' }],
+    });
+
+    try {
+      await repo.withTransaction(async (conn) => {
+        await repo.reindexResources(conn, [patient]);
+      });
       fail('Expected error');
     } catch (err) {
       expect(isOk(err as OperationOutcome)).toBe(false);
@@ -609,6 +710,33 @@ describe('FHIR Repo', () => {
     } catch (err) {
       expect(isOk(err as OperationOutcome)).toBe(false);
     }
+  });
+
+  test('Reindex resource errors logged', async () => {
+    const patient1 = await systemRepo.createResource<Patient>({
+      resourceType: 'Patient',
+      name: [{ given: ['Identifier'], family: 'Test' }],
+      identifier: [{ system: 'https://example.com/', value: 'some-value' }],
+    });
+
+    const buildColumnSpy = jest.spyOn(Repository.prototype as any, 'buildColumn').mockImplementation(() => {
+      throw new Error('test error');
+    });
+    const logger = getLogger();
+    const errorSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+
+    await expect(
+      systemRepo.withTransaction(async (conn) => {
+        await systemRepo.reindexResources(conn, [patient1]);
+      })
+    ).rejects.toThrow('test error');
+    expect(errorSpy).toHaveBeenCalledWith('Error building row for resource', {
+      resource: 'Patient/' + patient1.id,
+      err: expect.any(Error),
+    });
+
+    buildColumnSpy.mockRestore();
+    errorSpy.mockRestore();
   });
 
   test('Remove property', () =>
@@ -724,48 +852,18 @@ describe('FHIR Repo', () => {
     }));
 
   test('expungeResource forbidden', async () => {
-    const author = 'Practitioner/' + randomUUID();
-
-    const repo = new Repository({
-      projects: [randomUUID()],
-      extendedMode: true,
-      author: {
-        reference: author,
-      },
-    });
-
     // Try to expunge as a regular user
-    await expect(repo.expungeResource('Patient', new Date().toISOString())).rejects.toThrow('Forbidden');
+    await expect(testProjectRepo.expungeResource('Patient', new Date().toISOString())).rejects.toThrow('Forbidden');
   });
 
   test('expungeResources forbidden', async () => {
-    const author = 'Practitioner/' + randomUUID();
-
-    const repo = new Repository({
-      projects: [randomUUID()],
-      extendedMode: true,
-      author: {
-        reference: author,
-      },
-    });
-
     // Try to expunge as a regular user
-    await expect(repo.expungeResources('Patient', [new Date().toISOString()])).rejects.toThrow('Forbidden');
+    await expect(testProjectRepo.expungeResources('Patient', [new Date().toISOString()])).rejects.toThrow('Forbidden');
   });
 
   test('Purge forbidden', async () => {
-    const author = 'Practitioner/' + randomUUID();
-
-    const repo = new Repository({
-      projects: [randomUUID()],
-      extendedMode: true,
-      author: {
-        reference: author,
-      },
-    });
-
     // Try to purge as a regular user
-    await expect(repo.purgeResources('Patient', new Date().toISOString())).rejects.toThrow('Forbidden');
+    await expect(testProjectRepo.purgeResources('Patient', new Date().toISOString())).rejects.toThrow('Forbidden');
   });
 
   test('Purge Login', () =>
@@ -803,63 +901,8 @@ describe('FHIR Repo', () => {
       expect(bundle.total).toStrictEqual(0);
     }));
 
-  test('Duplicate :text tokens', () =>
-    withTestContext(async () => {
-      const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
-
-      const obs1 = await systemRepo.createResource<Observation>({
-        resourceType: 'Observation',
-        status: 'final',
-        code: {
-          coding: [
-            {
-              system: 'https://example.com',
-              code: 'HDL',
-              display: 'HDL',
-            },
-          ],
-          text: 'HDL',
-        },
-        subject: createReference(patient),
-      });
-
-      const result = await getDatabasePool(DatabaseMode.READER).query(
-        'SELECT "code", "system", "value" FROM "Observation_Token" WHERE "resourceId"=$1',
-        [obs1.id]
-      );
-
-      expect(result.rows).toMatchObject([
-        {
-          code: 'code',
-          system: 'text',
-          value: 'HDL',
-        },
-        {
-          code: 'code',
-          system: 'https://example.com',
-          value: 'HDL',
-        },
-        {
-          code: 'combo-code',
-          system: 'text',
-          value: 'HDL',
-        },
-        {
-          code: 'combo-code',
-          system: 'https://example.com',
-          value: 'HDL',
-        },
-      ]);
-    }));
-
   test('Malformed client assigned ID', async () => {
-    try {
-      await systemRepo.updateResource({ resourceType: 'Patient', id: '123' });
-      throw new Error('expected error');
-    } catch (err) {
-      const outcome = (err as OperationOutcomeError).outcome;
-      expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Invalid id');
-    }
+    await expect(systemRepo.updateResource({ resourceType: 'Patient', id: '123' })).rejects.toThrow('Invalid id');
   });
 
   test('Profile validation', async () =>
@@ -1017,8 +1060,8 @@ describe('FHIR Repo', () => {
   test('Double DELETE', async () =>
     withTestContext(async () => {
       const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
-      await systemRepo.deleteResource(patient.resourceType, patient.id as string);
-      await expect(systemRepo.deleteResource(patient.resourceType, patient.id as string)).resolves.toBeUndefined();
+      await systemRepo.deleteResource(patient.resourceType, patient.id);
+      await expect(systemRepo.deleteResource(patient.resourceType, patient.id)).resolves.toBeUndefined();
     }));
 
   test('Conditional reference resolution', async () =>
@@ -1153,29 +1196,6 @@ describe('FHIR Repo', () => {
       });
     }));
 
-  test('Allows adding compartments for specific types', async () =>
-    withTestContext(async () => {
-      const { repo, project } = await createTestProject({ withRepo: true });
-      const org = await repo.createResource<Organization>({ resourceType: 'Organization' });
-      const practitioner = await repo.createResource<Practitioner>({ resourceType: 'Practitioner' });
-
-      const orgReference = createReference(org);
-      const practitionerReference = createReference(practitioner);
-      const patient = await repo.createResource<Patient>({
-        resourceType: 'Patient',
-        meta: { compartment: [orgReference, practitionerReference] },
-      });
-      expect(patient.meta?.compartment).toContainEqual(orgReference);
-      expect(patient.meta?.compartment).not.toContainEqual(practitionerReference);
-      expect(patient.meta?.compartment).toContainEqual({ reference: getReferenceString(project) });
-      expect(patient.meta?.compartment).toContainEqual({ reference: getReferenceString(patient) });
-
-      const results = await repo.searchResources(
-        parseSearchRequest('Patient?_compartment=' + getReferenceString(orgReference))
-      );
-      expect(results).toHaveLength(1);
-    }));
-
   test('Prevents setting Project compartments', async () =>
     withTestContext(async () => {
       const { repo, project } = await createTestProject({ withRepo: true });
@@ -1211,6 +1231,11 @@ describe('FHIR Repo', () => {
     setTypedPropertyValue(toTypedValue(patient), 'photo[1].contentType', { type: 'string', value: 'image/jpeg' });
     expect(patient.photo?.[1].contentType).toStrictEqual('image/jpeg');
   });
+  async function getProjectIdColumn(id: string): Promise<string | null> {
+    const projectIdQuery = new SelectQuery('User').column('projectId').where('id', '=', id);
+    const client = getSystemRepo().getDatabaseClient(DatabaseMode.WRITER);
+    return (await projectIdQuery.execute(client))[0].projectId;
+  }
 
   test('Super admin can edit User.meta.project', async () =>
     withTestContext(async () => {
@@ -1224,6 +1249,7 @@ describe('FHIR Repo', () => {
         lastName: randomUUID(),
       });
       expect(user1.meta?.project).toStrictEqual(project.id);
+      expect(await getProjectIdColumn(user1.id)).toStrictEqual(project.id);
 
       // Try to change the project as the normal user
       // Should silently fail, and preserve the meta.project
@@ -1232,6 +1258,7 @@ describe('FHIR Repo', () => {
         meta: { project: undefined },
       });
       expect(user2.meta?.project).toStrictEqual(project.id);
+      expect(await getProjectIdColumn(user2.id)).toStrictEqual(project.id);
 
       // Now try to change the project as the super admin
       // Should succeed
@@ -1240,10 +1267,12 @@ describe('FHIR Repo', () => {
         meta: { project: undefined },
       });
       expect(user3.meta?.project).toBeUndefined();
+      expect(await getProjectIdColumn(user3.id)).toStrictEqual(systemResourceProjectId);
     }));
 
   test('Handles caching of profile from linked project', async () =>
     withTestContext(async () => {
+      const systemRepo = getSystemRepo();
       const { membership, project } = await registerNew({
         firstName: randomUUID(),
         lastName: randomUUID(),
@@ -1259,9 +1288,17 @@ describe('FHIR Repo', () => {
         email: randomUUID() + '@example.com',
         password: randomUUID(),
       });
-      project.link = [{ project: createReference(project2) }];
+      const updatedProject = await systemRepo.updateResource({
+        ...project,
+        link: [{ project: createReference(project2) }],
+      });
 
-      const repo2 = await getRepoForLogin({ login: {} as Login, membership: membership2, project: project2 });
+      const repo2 = await getRepoForLogin({
+        login: {} as Login,
+        membership: membership2,
+        project: project2,
+        userConfig: {} as UserConfiguration,
+      });
       const profileJson = JSON.parse(
         readFileSync(resolve(__dirname, '__test__/us-core-patient.json'), 'utf8')
       ) as StructureDefinition;
@@ -1275,15 +1312,24 @@ describe('FHIR Repo', () => {
       };
 
       // Resource upload should fail with profile linked
-      let repo = await getRepoForLogin({ login: {} as Login, membership, project });
+      let repo = await getRepoForLogin({
+        login: {} as Login,
+        membership,
+        project: updatedProject,
+        userConfig: {} as UserConfiguration,
+      });
       await expect(repo.createResource(patientJson)).rejects.toThrow(/Missing required property/);
 
       // Unlink Project and verify that profile is not cached; resource upload should succeed without access to profile
-      project.link = undefined;
+      const unlinkedProject = await systemRepo.updateResource({
+        ...updatedProject,
+        link: undefined,
+      });
       repo = await getRepoForLogin({
         login: {} as Login,
         membership,
-        project,
+        project: unlinkedProject,
+        userConfig: {} as UserConfiguration,
       });
       await expect(repo.createResource(patientJson)).resolves.toBeDefined();
     }));
@@ -1295,22 +1341,71 @@ describe('FHIR Repo', () => {
         withAccessToken: true,
         withClient: true,
       });
-      const extendedRepo = await getRepoForLogin({ login, project, membership }, true);
+      const extendedRepo = await getRepoForLogin(
+        { login, project, membership, userConfig: {} as UserConfiguration },
+        true
+      );
 
       const patient = await repo.createResource<Patient>({ resourceType: 'Patient' });
       expect(patient.meta?.project).toBeUndefined();
       expect(patient.gender).toBeUndefined();
 
-      const updatedPatient = await repo.patchResource<Patient>('Patient', patient.id as string, [
+      const updatedPatient = await repo.patchResource<Patient>('Patient', patient.id, [
         { op: 'add', path: '/gender', value: 'unknown' },
       ]);
       expect(updatedPatient.meta?.project).toBeUndefined();
       expect(updatedPatient.gender).toStrictEqual('unknown');
 
-      const cachedPatient = await extendedRepo.readResource<Patient>('Patient', patient.id as string);
+      const cachedPatient = await extendedRepo.readResource<Patient>('Patient', patient.id);
       expect(cachedPatient.meta?.project).toStrictEqual(project.id);
       expect(cachedPatient.gender).toStrictEqual('unknown');
     }));
+
+  test.each(['commit', 'rollback'])('Post-commit handling on %s', async (mode) => {
+    const repo = getSystemRepo();
+    const loggerErrorSpy = jest.spyOn(getLogger(), 'error').mockImplementation(() => {});
+    const finalPostCommit = jest.fn();
+
+    const error = new Error('Post-commit hook failed');
+    const promise = repo.withTransaction(async () => {
+      await repo.postCommit(async () => {
+        throw new Error('Post-commit hook failed');
+      });
+      await repo.postCommit(async () => {
+        // eslint-disable-next-line no-throw-literal
+        throw 'Post-commit hook failed with string';
+      });
+      await repo.postCommit(finalPostCommit);
+      if (mode === 'rollback') {
+        throw new Error('Transaction failed');
+      }
+    });
+
+    if (mode === 'commit') {
+      await promise;
+      expect(finalPostCommit).toHaveBeenCalled();
+      expect(loggerErrorSpy).toHaveBeenCalledTimes(2);
+      expect(loggerErrorSpy).toHaveBeenCalledWith(expect.any(String), error);
+      expect(loggerErrorSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          err: 'Post-commit hook failed with string',
+        })
+      );
+    } else {
+      await expect(promise).rejects.toThrow('Transaction failed');
+      expect(finalPostCommit).not.toHaveBeenCalled();
+      expect(loggerErrorSpy).toHaveBeenCalledTimes(1);
+      expect(loggerErrorSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          error: 'Transaction failed',
+        })
+      );
+    }
+
+    loggerErrorSpy.mockRestore();
+  });
 
   test('Handles resources with many entries stored in lookup table', async () =>
     withTestContext(async () => {
@@ -1320,13 +1415,187 @@ describe('FHIR Repo', () => {
         resourceType: 'Patient',
         link: [],
       };
+
       // Postgres uses a 16-bit counter for placeholder formats internally,
-      // so 2^16 + 1 = 64k + 1 will definitely overflow it if not sent in smaller batches
-      for (let i = 0; i < 64 * 1024 + 1; i++) {
+      // so (2^16 + 1) / 3 = (64k + 1) / 3 will definitely overflow it if not sent in smaller batches
+      // the division by three since there are 3 column placeholders per inserted row
+      for (let i = 0; i < Math.ceil((64 * 1024 + 1) / 3); i++) {
         patient.link?.push({ type: 'seealso', other: { reference: 'Patient/' + randomUUID() } });
       }
 
-      await expect(repo.createResource<Patient>(patient)).resolves.toBeDefined();
+      await repo.withTransaction(async (client) => {
+        const querySpy = jest.spyOn(client, 'query');
+        await repo.createResource<Patient>(patient);
+        const calls = querySpy.mock.calls;
+        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient"'))).toHaveLength(1);
+        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_History"'))).toHaveLength(1);
+        expect(calls.filter((c) => c[0].includes('INSERT INTO "Patient_References"')).length).toBeGreaterThanOrEqual(2);
+        querySpy.mockRestore();
+      });
+    }));
+
+  test('__version column', async () => {
+    const { repo } = await createTestProject({ withRepo: true, superAdmin: true });
+
+    await withTestContext(async () => {
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      const versionQuery = new SelectQuery('Patient').column('__version').where('id', '=', patient.id);
+
+      const client = repo.getDatabaseClient(DatabaseMode.WRITER);
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+
+      // Simulate the resource being at an older version
+      const OLDER_VERSION = Repository.VERSION - 1;
+      await client.query('UPDATE "Patient" SET __version = $1 WHERE id = $2', [OLDER_VERSION, patient.id]);
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+
+      // noop update should not change the version
+      await repo.updateResource<Patient>(patient);
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+
+      // meaningful update should change the version
+      await repo.updateResource<Patient>({
+        ...patient,
+        name: [{ given: ['Bob'], family: 'Smith' }],
+      });
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+
+      // Simulate the resource being at an older version
+      await client.query('UPDATE "Patient" SET __version = $1 WHERE id = $2', [OLDER_VERSION, patient.id]);
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(OLDER_VERSION);
+
+      // reindex SHOULD change the version
+      await repo.reindexResource('Patient', patient.id);
+      expect((await versionQuery.execute(client))[0].__version).toStrictEqual(Repository.VERSION);
+    });
+  });
+
+  test('Legacy UUID support -- non-conformant IDs that match UUID form are accepted', () =>
+    withTestContext(async () => {
+      const { repo } = await createTestProject({ withRepo: true });
+      // Random invalid UUID that is invalid based on RFC9562 for the following reasons:
+      // 1. The version field (the first digit in the third group) should be 4 to indicate UUID version 4, but here it's e
+      // 2. The variant field (the first digit in the fourth group) should be 8, 9, a, or b, but here it's c
+      // This is invalid in a similar way to some of the legacy UUIDs imported from other systems which we must continue to support
+      // This test fails using the version of the validator.js isUUID (13.15.0) that caused the regression this PR fixed: https://github.com/medplum/medplum/pull/6289
+      const nonconformantUuid = '03a8d57b-91c2-e45f-c312-a7fe09c2d8e4';
+
+      // cleanup if it exists so the test can run again successfully
+      await systemRepo.expungeResource('Patient', nonconformantUuid);
+
+      const patient = await repo.createResource<Patient>(
+        {
+          id: nonconformantUuid,
+          resourceType: 'Patient',
+          name: [{ given: ['Alice'], family: 'Smith' }],
+        },
+        { assignedId: true }
+      );
+      expect(patient.id).toStrictEqual(nonconformantUuid);
+    }));
+
+  test('Project.exportedResourceType', () =>
+    withTestContext(async () => {
+      const { project: linkedProject, repo: linkedRepo } = await createTestProject({
+        project: { exportedResourceType: ['Organization'] },
+        withRepo: true,
+      });
+
+      const regRequest: RegisterRequest = {
+        firstName: randomUUID(),
+        lastName: randomUUID(),
+        projectName: randomUUID(),
+        email: randomUUID() + '@example.com',
+        password: randomUUID(),
+      };
+
+      const regResult = await registerNew(regRequest);
+      let project = regResult.project;
+
+      // add linkedProject to `Project.link`
+      project = await getSystemRepo().updateResource({
+        ...project,
+        link: [{ project: createReference(linkedProject) }],
+      });
+
+      const repo = await getRepoForLogin({
+        project,
+        membership: regResult.membership,
+        login: regResult.login,
+        userConfig: {} as UserConfiguration,
+      });
+
+      const linkedOrg = await linkedRepo.createResource<Organization>({
+        resourceType: 'Organization',
+        name: 'Linked Organization',
+      });
+      const linkedPatient = await linkedRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Linked'], family: 'Patient' }],
+        managingOrganization: createReference(linkedOrg),
+      });
+
+      const org = await repo.createResource<Organization>({
+        resourceType: 'Organization',
+        name: 'Non-linked Organization',
+      });
+
+      const patient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Non-linked'], family: 'Patient' }],
+        managingOrganization: createReference(org),
+      });
+
+      const projects = await repo.searchResources({ resourceType: 'Project' });
+      expect(projects.length).toStrictEqual(3);
+      expect(projects.map((p) => p.id)).toContain(project.id);
+      expect(projects.map((p) => p.id)).toContain(linkedProject.id);
+      expect(projects.map((p) => p.id)).toContain(r4ProjectId);
+
+      const patients = await repo.searchResources({ resourceType: 'Patient' });
+      expect(patients.length).toStrictEqual(1);
+      expect(patients.map((p) => p.id)).toContain(patient.id);
+      expect(patients.map((p) => p.id)).not.toContain(linkedPatient.id);
+
+      const orgs = await repo.searchResources({ resourceType: 'Organization' });
+      expect(orgs.length).toStrictEqual(2);
+      expect(orgs.map((p) => p.id)).toContain(org.id);
+      expect(orgs.map((p) => p.id)).toContain(linkedOrg.id);
+    }));
+
+  test('Binary writes no search parameter columns', () =>
+    withTestContext(async () => {
+      const { project, repo } = await createTestProject({ withClient: true, withRepo: true });
+      const buildResourceRowSpy = jest.spyOn(Repository.prototype as any, 'buildResourceRow');
+      const binary = await repo.createResource<Binary>({
+        resourceType: 'Binary',
+        contentType: ContentType.TEXT,
+        data: encodeBase64('this is some test data'),
+        meta: {
+          tag: [{ system: 'https://example.com', code: 'tag' }],
+          security: [{ system: 'https://example.com', code: 'security' }],
+        },
+      });
+      expect(binary).toBeDefined();
+      expect(binary.id).toBeDefined();
+
+      expect(buildResourceRowSpy).toHaveBeenCalledTimes(1);
+      const binaryRow = buildResourceRowSpy.mock.results[0].value as Record<string, any>;
+
+      expect(binaryRow).toStrictEqual({
+        id: binary.id,
+        lastUpdated: expect.any(String),
+        deleted: false,
+        projectId: project.id,
+        content: expect.any(String),
+        __version: Repository.VERSION,
+      });
+
+      buildResourceRowSpy.mockRestore();
     }));
 });
 

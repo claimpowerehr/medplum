@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { ContentType, Operator, badRequest, createReference, getReferenceString, parseJWTPayload } from '@medplum/core';
-import {
+import type {
   AsyncJob,
   AuditEvent,
   Bot,
@@ -17,9 +20,9 @@ import { registerNew } from '../../auth/register';
 import { getConfig, loadTestConfig } from '../../config/loader';
 import * as oathKeysModule from '../../oauth/keys';
 import { getLoginForAccessToken } from '../../oauth/utils';
+import { getBinaryStorage } from '../../storage/loader';
 import { createTestProject, waitForAsyncJob, withTestContext } from '../../test.setup';
 import { getSystemRepo } from '../repo';
-import { getBinaryStorage } from '../storage';
 
 const botCodes = [
   [
@@ -94,9 +97,9 @@ const botDefinitions: { name: BotName; system: boolean; code: [string, string] }
 
 describe('Execute', () => {
   let app: express.Express;
-  let project1: Project;
+  let project1: WithId<Project>;
   let accessToken1: string;
-  const bots: Record<BotName, Bot> = {} as Record<BotName, Bot>;
+  const bots = {} as Record<BotName, WithId<Bot>>;
 
   beforeAll(async () => {
     app = express();
@@ -121,7 +124,7 @@ describe('Execute', () => {
     project1 = testSetup.project;
     accessToken1 = testSetup.accessToken;
 
-    async function setupBot(name: string, system: boolean, esmCode: string, cjsCode: string): Promise<Bot> {
+    async function setupBot(name: string, system: boolean, esmCode: string, cjsCode: string): Promise<WithId<Bot>> {
       const res1 = await request(app)
         .post('/fhir/R4/Bot')
         .set('Content-Type', ContentType.FHIR_JSON)
@@ -136,7 +139,7 @@ describe('Execute', () => {
         });
 
       expect(res1.status).toBe(201);
-      const bot = res1.body as Bot;
+      const bot = res1.body as WithId<Bot>;
 
       const res2 = await request(app)
         .post(`/fhir/R4/Bot/${bot.id}/$deploy`)
@@ -563,8 +566,48 @@ describe('Execute', () => {
     expect(profileToken.profile).toEqual(getReferenceString(profile));
   });
 
+  test('Propagates trace ID', async () => {
+    // Create a bot with empty code
+    const res1 = await request(app)
+      .post(`/fhir/R4/Bot`)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('Authorization', 'Bearer ' + accessToken1)
+      .send({
+        resourceType: 'Bot',
+        name: 'Test Bot',
+        runtimeVersion: 'vmcontext',
+      });
+    expect(res1.status).toBe(201);
+    const bot = res1.body as Bot;
+
+    // Deploy the bot
+    const res5 = await request(app)
+      .post(`/fhir/R4/Bot/${bot.id}/$deploy`)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('Authorization', 'Bearer ' + accessToken1)
+      .send({
+        code: `
+          exports.handler = async function (medplum, event) {
+            return event.traceId;
+          };
+      `,
+      });
+    expect(res5.status).toBe(200);
+
+    const traceId = randomUUID();
+
+    // Execute the bot as self
+    const res6 = await request(app)
+      .post(`/fhir/R4/Bot/${bot.id}/$execute`)
+      .set('Content-Type', ContentType.TEXT)
+      .set('X-Trace-Id', traceId)
+      .set('Authorization', 'Bearer ' + accessToken1)
+      .send();
+    expect(res6.text).toBe(traceId);
+  });
+
   describe('linked project', () => {
-    let project2: Project;
+    let project2: WithId<Project>;
     let accessToken2: string;
 
     beforeAll(async () => {
@@ -689,7 +732,7 @@ describe('Execute', () => {
       const auditEvent = await systemRepo.searchOne<AuditEvent>({
         resourceType: 'AuditEvent',
         filters: [
-          { code: '_project', operator: Operator.EQUALS, value: project.id as string },
+          { code: '_project', operator: Operator.EQUALS, value: project.id },
           { code: 'entity', operator: Operator.EQUALS, value: getReferenceString(bot) },
         ],
       });

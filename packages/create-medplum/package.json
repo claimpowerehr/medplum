@@ -1,6 +1,6 @@
 {
   "name": "create-medplum",
-  "version": "3.3.1",
+  "version": "4.5.2",
   "description": "Medplum NPM Initializer",
   "keywords": [
     "medplum",
@@ -28,24 +28,25 @@
   },
   "license": "Apache-2.0",
   "author": "Medplum <hello@medplum.com>",
+  "type": "module",
   "bin": {
     "medplum": "./dist/esm/index.mjs"
   },
   "files": [
     "dist"
   ],
-  "type": "module",
   "scripts": {
     "build": "npm run clean && tsc && node esbuild.mjs",
     "clean": "rimraf dist",
     "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
     "medplum": "ts-node src/index.ts",
     "test": "jest"
   },
   "devDependencies": {
-    "@types/node": "20.17.17"
+    "@types/node": "20.19.23"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

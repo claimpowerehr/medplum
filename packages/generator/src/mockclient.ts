@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { readJson } from '@medplum/definitions';
-import { Bundle, BundleEntry, Resource, SearchParameter, StructureDefinition } from '@medplum/fhirtypes';
+import type { BundleEntry, Resource, SearchParameter, StructureDefinition } from '@medplum/fhirtypes';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -70,6 +73,7 @@ const searchParams = [
   'Communication-part-of',
   'Media-encounter',
   'Questionnaire-name',
+  'Questionnaire-url',
   'ActivityDefinition-name',
   'Schedule-identifier',
   'Task-identifier',
@@ -118,10 +122,10 @@ function writeStructureDefinitions(): void {
 }
 
 function addStructureDefinitions(fileName: string, output: StructureDefinition[]): void {
-  const bundle = readJson(fileName) as Bundle<StructureDefinition>;
-  for (const entry of bundle.entry as BundleEntry<StructureDefinition>[]) {
-    const resource = entry.resource as Resource;
-    if (resource.resourceType === 'StructureDefinition' && resourceTypes.includes(resource.id as string)) {
+  const entries = readJson(fileName).entry as BundleEntry<WithId<StructureDefinition>>[];
+  for (const entry of entries) {
+    const resource = entry.resource as WithId<Resource>;
+    if (resource.resourceType === 'StructureDefinition' && resourceTypes.includes(resource.id)) {
       removeBaseFromElements(resource);
       output.push(resource);
     }
@@ -144,14 +148,14 @@ function removeBaseFromElements(sd: StructureDefinition): void {
 function writeSearchParameters(): void {
   const output: SearchParameter[] = [];
   for (const entry of readJson('fhir/r4/search-parameters.json').entry as BundleEntry<SearchParameter>[]) {
-    const resource = entry.resource as SearchParameter;
-    if (searchParams.includes(resource.id as string)) {
+    const resource = entry.resource as WithId<SearchParameter>;
+    if (searchParams.includes(resource.id)) {
       output.push(resource);
     }
   }
   for (const entry of readJson('fhir/r4/search-parameters-medplum.json').entry as BundleEntry<SearchParameter>[]) {
-    const resource = entry.resource as SearchParameter;
-    if (searchParams.includes(resource.id as string)) {
+    const resource = entry.resource as WithId<SearchParameter>;
+    if (searchParams.includes(resource.id)) {
       output.push(resource);
     }
   }

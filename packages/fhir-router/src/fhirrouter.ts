@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import {
   EventTarget,
   OperationOutcomeError,
@@ -9,7 +11,7 @@ import {
   parseSearchRequest,
   singularize,
 } from '@medplum/core';
-import {
+import type {
   CapabilityStatementRestInteraction,
   CapabilityStatementRestResourceInteraction,
   OperationOutcome,
@@ -17,11 +19,14 @@ import {
   ResourceType,
 } from '@medplum/fhirtypes';
 import type { IncomingHttpHeaders } from 'node:http';
-import { Operation } from 'rfc6902';
-import { LogEvent, processBatch } from './batch';
+import type { Operation } from 'rfc6902';
+import type { LogEvent } from './batch';
+import { processBatch } from './batch';
 import { graphqlHandler } from './graphql';
-import { CreateResourceOptions, FhirRepository, RepositoryMode, UpdateResourceOptions } from './repo';
-import { HttpMethod, RouteResult, Router } from './urlrouter';
+import type { CreateResourceOptions, FhirRepository, UpdateResourceOptions } from './repo';
+import { RepositoryMode } from './repo';
+import type { HttpMethod, RouteResult } from './urlrouter';
+import { Router } from './urlrouter';
 
 export type FhirRequest = {
   method: HttpMethod;
@@ -44,6 +49,7 @@ export type FhirRequestConfig = {
 
 export type FhirResponseOptions = {
   contentType?: string;
+  forceRawBinaryResponse?: boolean;
 };
 
 export type FhirResponse =
@@ -177,21 +183,23 @@ export async function createResourceImpl<T extends Resource>(
 // Read resource by ID
 async function readResourceById(req: FhirRequest, repo: FhirRepository): Promise<FhirResponse> {
   const { resourceType, id } = req.params;
-  const resource = await repo.readResource(resourceType, id);
+  const resource = await repo.readResource(resourceType as ResourceType, id);
   return [allOk, resource];
 }
 
 // Read resource history
 async function readHistory(req: FhirRequest, repo: FhirRepository): Promise<FhirResponse> {
   const { resourceType, id } = req.params;
-  const bundle = await repo.readHistory(resourceType, id);
+  const offset = parseIntegerQueryParam(req.query, '_offset');
+  const limit = parseIntegerQueryParam(req.query, '_count');
+  const bundle = await repo.readHistory(resourceType as ResourceType, id, { offset, limit });
   return [allOk, bundle];
 }
 
 // Read resource version by version ID
 async function readVersion(req: FhirRequest, repo: FhirRepository): Promise<FhirResponse> {
   const { resourceType, id, vid } = req.params;
-  const resource = await repo.readVersion(resourceType, id, vid);
+  const resource = await repo.readVersion(resourceType as ResourceType, id, vid);
   return [allOk, resource];
 }
 
@@ -262,7 +270,23 @@ async function patchResource(req: FhirRequest, repo: FhirRepository): Promise<Fh
   if (!Array.isArray(patch)) {
     return [badRequest('Patch body must be an array')];
   }
-  const resource = await repo.patchResource(resourceType, id, patch);
+  const resource = await repo.patchResource(resourceType as ResourceType, id, patch);
+  return [allOk, resource];
+}
+
+// Conditional PATCH
+async function conditionalPatch(req: FhirRequest, repo: FhirRepository): Promise<FhirResponse> {
+  const { resourceType } = req.params;
+  const patch = req.body as Operation[];
+  if (!patch) {
+    return [badRequest('Empty patch body')];
+  }
+  if (!Array.isArray(patch)) {
+    return [badRequest('Patch body must be an array')];
+  }
+
+  const search = parseSearchRequest(resourceType as ResourceType, req.query);
+  const resource = await repo.conditionalPatch(search, patch);
   return [allOk, resource];
 }
 
@@ -297,6 +321,7 @@ export class FhirRouter extends EventTarget {
     this.router.add('DELETE', ':resourceType/:id', deleteResource, { interaction: 'delete' });
     this.router.add('DELETE', ':resourceType', conditionalDelete, { interaction: 'delete' });
     this.router.add('PATCH', ':resourceType/:id', patchResource, { interaction: 'patch' });
+    this.router.add('PATCH', ':resourceType', conditionalPatch, { interaction: 'patch' });
     this.router.add('POST', '$graphql', graphqlHandler, { interaction: 'operation' });
   }
 
@@ -345,6 +370,17 @@ function parseIfMatchHeader(ifMatch: string | undefined): string | undefined {
   }
   const match = /"([^"]+)"/.exec(ifMatch);
   return match ? match[1] : undefined;
+}
+
+function parseIntegerQueryParam(query: Record<string, string | string[] | undefined>, key: string): number | undefined {
+  const value = query[key];
+  let strValue: string | undefined;
+  if (Array.isArray(value)) {
+    strValue = value[value.length - 1];
+  } else {
+    strValue = value;
+  }
+  return strValue ? parseInt(strValue, 10) : undefined;
 }
 
 export function makeSimpleRequest(method: HttpMethod, path: string, body?: any): FhirRequest {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import {
   allOk,
   badRequest,
@@ -8,7 +10,7 @@ import {
   indexStructureDefinitionBundle,
 } from '@medplum/core';
 import { readJson } from '@medplum/definitions';
-import {
+import type {
   Binary,
   Bundle,
   Encounter,
@@ -1212,12 +1214,7 @@ describe('GraphQL', () => {
     const fhirRouter = new FhirRouter();
     const res = await graphqlHandler(request, repo, fhirRouter);
     expect(res[0]).toMatchObject(allOk);
-    try {
-      await repo.readReference(createReference(patient));
-      throw new Error('Expected error');
-    } catch (err) {
-      expect((err as Error).message).toBe('Not found');
-    }
+    await expect(repo.readReference(createReference(patient))).rejects.toThrow('Not found');
   });
 
   test('Reference missing reference property', async () => {
@@ -1284,5 +1281,38 @@ describe('GraphQL', () => {
     expect(data.Encounter.subject.resource.name[0].given[0]).toStrictEqual('Alice');
 
     expect(result[2]?.contentType).toBe('application/json');
+  });
+
+  test('Cursor pagination', async () => {
+    // There are 2 encounters created in beforeAll
+    // Cursor pagination only applies when sorting by _lastUpdated ascending AND using the Connection API
+    // Search for encounters with _count=1 to force multiple pages
+    const req1 = makeSimpleRequest('POST', '/fhir/R4/$graphql', {
+      query: `
+          {
+            EncounterConnection(_count: 1, _sort: "_lastUpdated") {
+              edges {
+                resource {
+                  id
+                }
+              }
+              next
+            }
+          }
+        `,
+    });
+
+    const fhirRouter = new FhirRouter();
+    const res1 = await graphqlHandler(req1, repo, fhirRouter);
+    expect(res1).toBeDefined();
+    expect(res1.length).toBe(3);
+    expect(res1[0]).toMatchObject(allOk);
+
+    const data1 = (res1[1] as any).data;
+    expect(data1.EncounterConnection).toBeDefined();
+    expect(data1.EncounterConnection.edges).toHaveLength(1);
+    const firstId = data1.EncounterConnection.edges[0].resource.id;
+    expect([encounter1.id, encounter2.id]).toContain(firstId);
+    expect(data1.EncounterConnection.next).toBeDefined();
   });
 });

@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { Button, Table } from '@mantine/core';
+import type { InternalSchemaElement, TypedValue } from '@medplum/core';
+import type { JSX } from 'react';
 import { useState } from 'react';
-import { Table, Button } from '@mantine/core';
 import { ResourcePropertyDisplay } from '../ResourcePropertyDisplay/ResourcePropertyDisplay';
-import { InternalSchemaElement, TypedValue } from '@medplum/core';
 import classes from './ResourceDiffRow.module.css';
 
 export interface ResourceDiffRowProps {

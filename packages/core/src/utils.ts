@@ -1,4 +1,6 @@
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type {
   Attachment,
   Bundle,
   CodeableConcept,
@@ -7,6 +9,7 @@ import {
   Extension,
   ExtensionValue,
   Identifier,
+  Meta,
   ObservationDefinition,
   ObservationDefinitionQualifiedInterval,
   Patient,
@@ -22,7 +25,7 @@ import {
 import { getTypedPropertyValue } from './fhirpath/utils';
 import { formatCodeableConcept, formatHumanName } from './format';
 import { OperationOutcomeError, validationError } from './outcomes';
-import { isReference } from './types';
+import { isReference, isResource } from './types';
 
 /**
  * QueryTypes defines the different ways to specify FHIR search parameters.
@@ -54,13 +57,22 @@ export interface Code {
 
 export type ResourceWithCode = Resource & Code;
 
+export type WithId<T> = T & { id: string };
+
+export function isResourceWithId<T extends Resource>(
+  resource: unknown,
+  resourceType?: T['resourceType']
+): resource is WithId<T> {
+  return isResource(resource, resourceType) && 'id' in resource && typeof resource.id === 'string';
+}
+
 /**
  * Creates a reference resource.
  * @param resource - The FHIR resource.
  * @returns A reference resource.
  */
 export function createReference<T extends Resource>(resource: T): Reference<T> & { reference: string } {
-  const reference = getReferenceString(resource);
+  const reference = getReferenceString(resource) ?? 'undefined/undefined';
   const display = getDisplayString(resource);
   return display === reference ? { reference } : { reference, display };
 }
@@ -70,11 +82,18 @@ export function createReference<T extends Resource>(resource: T): Reference<T> &
  * @param input - The FHIR resource or reference.
  * @returns A reference string of the form resourceType/id.
  */
-export function getReferenceString(input: Reference | Resource): string {
+export function getReferenceString(input: (Reference & { reference: string }) | WithId<Resource>): string;
+export function getReferenceString(input: Reference | Resource): string | undefined;
+export function getReferenceString(
+  input: Reference | Resource | (Reference & { reference: string }) | WithId<Resource>
+): string | undefined {
   if (isReference(input)) {
     return input.reference;
   }
-  return `${(input as Resource).resourceType}/${input.id}`;
+  if (isResourceWithId(input)) {
+    return `${(input as Resource).resourceType}/${input.id}`;
+  }
+  return undefined;
 }
 
 /**
@@ -95,7 +114,8 @@ export function resolveId(input: Reference | Resource | undefined): string | und
 /**
  * Parses a reference and returns a tuple of [ResourceType, ID].
  * @param reference - A reference to a FHIR resource.
- * @returns A tuple containing the `ResourceType` and the ID of the resource or `undefined` when `undefined` or an invalid reference is passed.
+ * @returns A tuple containing the `ResourceType` and the ID of the resource.
+ * @throws {@link OperationOutcomeError} If the reference cannot be parsed.
  */
 export function parseReference<T extends Resource>(reference: Reference<T> | undefined): [T['resourceType'], string] {
   if (reference?.reference === undefined) {
@@ -106,6 +126,26 @@ export function parseReference<T extends Resource>(reference: Reference<T> | und
     throw new OperationOutcomeError(validationError('Unable to parse reference string.'));
   }
   return [type, id];
+}
+
+/**
+ * Normalizes Medplum's `meta.account` and `meta.accounts` into a singular array of FHIR references.
+ * @param meta - The `meta` object of a FHIR resource.
+ * @returns An array of references, or `undefined` if none.
+ */
+export function extractAccountReferences(meta: Meta | undefined): Reference[] | undefined {
+  if (!meta) {
+    return undefined;
+  }
+  if (meta.accounts && meta.account) {
+    const accounts = meta.accounts;
+    if (accounts.some((a) => a.reference === meta.account?.reference)) {
+      return accounts;
+    }
+    return [meta.account, ...accounts];
+  } else {
+    return arrayify(meta.accounts ?? meta.account);
+  }
 }
 
 /**
@@ -163,7 +203,7 @@ export function getDisplayString(resource: Resource): string {
       return code.text;
     }
   }
-  return getReferenceString(resource);
+  return getReferenceString(resource) ?? '';
 }
 
 /**
@@ -629,6 +669,25 @@ export function isPopulated<T extends { length: number } | object>(arg: CanBePop
 }
 
 /**
+ * Returns an array with trailing empty elements removed.
+ * For example, [1, 2, 3, null, undefined, ''] becomes [1, 2, 3].
+ * This is useful for FHIR arrays, which by default must maintain the same length,
+ * but while editing we may want to trim trailing empty elements.
+ * @param arr - The input array.
+ * @returns The array with trailing empty elements removed.
+ */
+export function trimTrailingEmptyElements<T>(arr: T[] | undefined): T[] | undefined {
+  if (!arr) {
+    return undefined;
+  }
+  let i = arr.length - 1;
+  while (i >= 0 && isEmpty(arr[i])) {
+    i--;
+  }
+  return i >= 0 ? arr.slice(0, i + 1) : undefined;
+}
+
+/**
  * Resource equality.
  * Ignores meta.versionId and meta.lastUpdated.
  * @param object1 - The first object.
@@ -757,7 +816,7 @@ export function deepClone<T>(input: T): T {
  * @returns True if the input string matches the UUID format.
  */
 export function isUUID(input: string): input is string {
-  return !!/^\w{8}-\w{4}-\w{4}-\w{4}-\w{12}$/i.exec(input);
+  return /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(input);
 }
 
 /**
@@ -805,6 +864,29 @@ export function isCoding(value: unknown): value is Coding & { code: string } {
  */
 export function isCodeableConcept(value: unknown): value is CodeableConcept & { coding: Coding[] } {
   return isObject(value) && 'coding' in value && Array.isArray(value.coding) && value.coding.every(isCoding);
+}
+
+/**
+ * Finds the code for a specific system in a list of CodeableConcepts.
+ * @param categories - The list of CodeableConcepts to search.
+ * @param system - The system to match.
+ * @returns The code for the matching system, or undefined if not found.
+ */
+export function findCodeBySystem(categories: CodeableConcept[] | undefined, system: string): string | undefined {
+  if (!categories) {
+    return undefined;
+  }
+  for (const category of categories) {
+    if (!category.coding) {
+      continue;
+    }
+    for (const coding of category.coding) {
+      if (coding.system === system) {
+        return coding.code;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -951,16 +1033,34 @@ export function findObservationInterval(
  * Tries to find an observation reference range for the given patient and condition names.
  * @param definition - The observation definition.
  * @param patient - The patient.
- * @param names - The condition names.
+ * @param names - Optional condition names.
  * @returns The observation interval if found; otherwise undefined.
  */
 export function findObservationReferenceRange(
   definition: ObservationDefinition,
   patient: Patient,
-  names: string[]
+  names?: string[]
 ): ObservationDefinitionQualifiedInterval | undefined {
-  return definition.qualifiedInterval?.find(
-    (interval) => observationIntervalMatchesPatient(interval, patient) && names.includes(interval.condition as string)
+  return findObservationReferenceRanges(definition, patient, names)[0];
+}
+
+/**
+ * Returns all matching observation reference range for the given patient and condition names.
+ * @param definition - The observation definition.
+ * @param patient - The patient.
+ * @param names - Optional condition names.
+ * @returns The observation intervals if found; otherwise an empty array.
+ */
+export function findObservationReferenceRanges(
+  definition: ObservationDefinition,
+  patient: Patient,
+  names?: string[]
+): ObservationDefinitionQualifiedInterval[] {
+  return (
+    definition.qualifiedInterval?.filter(
+      (interval) =>
+        observationIntervalMatchesPatient(interval, patient) && (!names || names.includes(interval.condition as string))
+    ) ?? []
   );
 }
 
@@ -1354,7 +1454,7 @@ export function removeProfileFromResource<T extends Resource = Resource>(resourc
   return resource;
 }
 
-export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: number) => U | undefined): U[] {
+export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: number) => U | U[] | undefined): U[] {
   const result: U[] = [];
   if (!arr) {
     return result;
@@ -1363,10 +1463,28 @@ export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: nu
   for (let i = 0; i < arr.length; i++) {
     const resultValue = fn(arr[i], i);
     if (Array.isArray(resultValue)) {
-      result.push(...resultValue.flat());
+      result.push(...resultValue);
     } else if (resultValue !== undefined) {
       result.push(resultValue);
     }
   }
   return result;
+}
+
+/**
+ * Returns the escaped HTML string of the input string.
+ * @param unsafe - The unsafe HTML string to escape.
+ * @returns The escaped HTML string.
+ */
+export function escapeHtml(unsafe: string): string {
+  return unsafe
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/“/g, '&ldquo;')
+    .replace(/”/g, '&rdquo;')
+    .replace(/‘/g, '&lsquo;')
+    .replace(/’/g, '&rsquo;')
+    .replace(/…/g, '&hellip;');
 }

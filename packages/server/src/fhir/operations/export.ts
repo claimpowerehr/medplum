@@ -1,14 +1,17 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { SearchRequest } from '@medplum/core';
 import {
   accepted,
+  AccessPolicyInteraction,
   concatUrls,
   getResourceTypes,
   Operator,
   protectedResourceTypes,
-  SearchRequest,
   singularize,
 } from '@medplum/core';
-import { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import { Project, Resource, ResourceType } from '@medplum/fhirtypes';
+import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
+import type { Project, Resource, ResourceType } from '@medplum/fhirtypes';
 import { getConfig } from '../../config/loader';
 import { getAuthenticatedContext } from '../../context';
 import { getPatientResourceTypes } from '../patient';
@@ -74,7 +77,7 @@ export async function exportResources(
     if (
       !canBeExported(resourceType) ||
       (types && !types.includes(resourceType)) ||
-      !exporter.repo.canReadResourceType(resourceType)
+      !exporter.repo.supportsInteraction(AccessPolicyInteraction.SEARCH, resourceType)
     ) {
       continue;
     }
@@ -98,7 +101,7 @@ export async function exportResourceType<T extends Resource>(
     filters: since ? [{ code: '_lastUpdated', operator: Operator.GREATER_THAN_OR_EQUALS, value: since }] : undefined,
     sortRules: [{ code: '_lastUpdated', descending: false }],
   };
-  await repo.processAllResources(searchRequest, async (resource: T) => {
+  await repo.processAllResources(searchRequest, async (resource) => {
     await exporter.writeResource(resource);
   });
 }

@@ -1,10 +1,12 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { badRequest, concatUrls, redirect } from '@medplum/core';
-import { ClientApplication, OperationDefinition, SmartAppLaunch } from '@medplum/fhirtypes';
-import { getSystemRepo } from '../repo';
-import { FhirRequest, FhirResponse } from '@medplum/fhir-router';
+import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
+import type { ClientApplication, OperationDefinition, SmartAppLaunch } from '@medplum/fhirtypes';
 import { getConfig } from '../../config/loader';
-import { parseInputParameters } from './utils/parameters';
 import { getAuthenticatedContext } from '../../context';
+import { getSystemRepo } from '../repo';
+import { parseInputParameters } from './utils/parameters';
 
 const operation: OperationDefinition = {
   resourceType: 'OperationDefinition',
@@ -52,7 +54,7 @@ export async function appLaunchHandler(req: FhirRequest): Promise<FhirResponse> 
 
   const url = new URL(clientApp.launchUri);
   url.searchParams.set('iss', concatUrls(getConfig().baseUrl, 'fhir/R4/'));
-  url.searchParams.set('launch', launch.id as string);
+  url.searchParams.set('launch', launch.id);
 
   return [redirect(url)];
 }

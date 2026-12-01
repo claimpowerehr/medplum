@@ -1,6 +1,9 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { CPT, HTTP_HL7_ORG, HTTP_TERMINOLOGY_HL7_ORG, LOINC, NDC, RXNORM, SNOMED } from '@medplum/core';
-import { CodeableConcept, MedicationRequest } from '@medplum/fhirtypes';
+import type { CodeableConcept, Coding, Immunization, MedicationRequest } from '@medplum/fhirtypes';
 import {
+  OID_ADMINISTRATIVE_GENDER_CODE_SYSTEM,
   OID_ASSESSMENT_SCALE_OBSERVATION,
   OID_ASSESSMENT_SCALE_SUPPORTING_OBSERVATION,
   OID_AVERAGE_BLOOD_PRESSURE_ORGANIZER,
@@ -16,6 +19,7 @@ import {
   OID_DIET_STATEMENT_NUTRITION,
   OID_FUNCTIONAL_STATUS_RESULT_OBSERVATION,
   OID_FUNCTIONAL_STATUS_RESULT_ORGANIZER,
+  OID_ICF_CODE_SYSTEM,
   OID_LABORATORY_BATTERY_ID,
   OID_LABORATORY_OBSERVATION_ID,
   OID_LABORATORY_RESULT_ORGANIZER_ID,
@@ -39,6 +43,7 @@ import {
   OID_RESULT_OBSERVATION_V2,
   OID_RESULT_ORGANIZER,
   OID_RESULT_ORGANIZER_V2,
+  OID_ROLE_CODE_CODE_SYSTEM,
   OID_RXNORM_CODE_SYSTEM,
   OID_SECTION_TIME_RANGE,
   OID_SEX_OBSERVATION,
@@ -47,6 +52,7 @@ import {
   OID_SNOMED_CT_CODE_SYSTEM,
   OID_SOCIAL_HISTORY_OBSERVATION,
   OID_SOCIAL_HISTORY_OBSERVATION_V2,
+  OID_SOURCE_OF_PAYMENT_TYPOLOGY_CODE_SYSTEM,
   OID_TOBACCO_USE_OBSERVATION,
   OID_TRIBAL_AFFILIATION_OBSERVATION,
   OID_UNII_CODE_SYSTEM,
@@ -61,7 +67,7 @@ import {
   OID_WOUND_MEASURMENTS_OBSERVATION,
   OID_WOUND_OBSERVATION,
 } from './oids';
-import { CcdaCode, CcdaValue } from './types';
+import type { CcdaCode, CcdaValue } from './types';
 
 export interface EnumEntry<TFhirValue extends string = string, TCcdaValue extends string = string> {
   fhirValue: TFhirValue;
@@ -69,23 +75,19 @@ export interface EnumEntry<TFhirValue extends string = string, TCcdaValue extend
   displayName: string;
 }
 
+export interface EnumMapperDetails {
+  readonly ccdaSystemOid?: string;
+  readonly fhirSystemUrl?: string;
+}
+
 export class EnumMapper<TFhirValue extends string, TCcdaValue extends string> {
-  readonly systemName: string;
-  readonly ccdaSystemOid: string;
-  readonly fhirSystemUrl: string;
+  readonly details: EnumMapperDetails;
   readonly entries: EnumEntry<TFhirValue, TCcdaValue>[];
   readonly ccdaToFhirMap: Record<TCcdaValue, EnumEntry<TFhirValue, TCcdaValue>>;
   readonly fhirToCcdaMap: Record<TFhirValue, EnumEntry<TFhirValue, TCcdaValue>>;
 
-  constructor(
-    systemName: string,
-    ccdaSystemOid: string,
-    fhirSystemUrl: string,
-    entries: EnumEntry<TFhirValue, TCcdaValue>[]
-  ) {
-    this.systemName = systemName;
-    this.ccdaSystemOid = ccdaSystemOid;
-    this.fhirSystemUrl = fhirSystemUrl;
+  constructor(details: EnumMapperDetails, entries: EnumEntry<TFhirValue, TCcdaValue>[]) {
+    this.details = details;
     this.entries = entries;
     this.ccdaToFhirMap = {} as Record<TCcdaValue, EnumEntry<TFhirValue, TCcdaValue>>;
     this.fhirToCcdaMap = {} as Record<TFhirValue, EnumEntry<TFhirValue, TCcdaValue>>;
@@ -102,6 +104,10 @@ export class EnumMapper<TFhirValue extends string, TCcdaValue extends string> {
 
   getEntryByFhir(fhir: TFhirValue): EnumEntry<TFhirValue, TCcdaValue> | undefined {
     return this.fhirToCcdaMap[fhir];
+  }
+
+  getEntryByCcda(ccda: TCcdaValue): EnumEntry<TFhirValue, TCcdaValue> | undefined {
+    return this.ccdaToFhirMap[ccda];
   }
 
   mapCcdaToFhir(ccda: TCcdaValue): TFhirValue | undefined {
@@ -128,7 +134,7 @@ export class EnumMapper<TFhirValue extends string, TCcdaValue extends string> {
       return undefined;
     }
     return {
-      coding: [{ system: this.fhirSystemUrl, code: entry.fhirValue, display: entry.displayName }],
+      coding: [{ system: this.details.fhirSystemUrl, code: entry.fhirValue, display: entry.displayName }],
       text: entry.displayName,
     };
   }
@@ -140,7 +146,7 @@ export class EnumMapper<TFhirValue extends string, TCcdaValue extends string> {
     return this.fhirToCcdaMap[fhir]?.ccdaValue;
   }
 
-  mapFhirToCcdaCode(fhir: TFhirValue | undefined): CcdaCode | undefined {
+  mapFhirToCcdaCode(fhir: TFhirValue | undefined): CcdaCode<TCcdaValue> | undefined {
     if (!fhir) {
       return undefined;
     }
@@ -151,8 +157,10 @@ export class EnumMapper<TFhirValue extends string, TCcdaValue extends string> {
     return {
       '@_code': entry.ccdaValue,
       '@_displayName': entry.displayName,
-      '@_codeSystem': this.ccdaSystemOid,
-      '@_codeSystemName': this.systemName,
+      '@_codeSystem': this.details.ccdaSystemOid,
+      '@_codeSystemName': this.details.ccdaSystemOid
+        ? SYSTEM_MAPPER.getEntryByCcda(this.details.ccdaSystemOid)?.displayName
+        : undefined,
     };
   }
 }
@@ -168,6 +176,7 @@ export const HTTP = 'http:';
  * FHIR Code Systems
  */
 
+export const ADMINISTRATIVE_GENDER_CODE_SYSTEM = `${HTTP_HL7_ORG}/fhir/administrative-gender`;
 export const CLINICAL_CONDITION_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/condition-clinical`;
 export const CONDITION_VERIFICATION_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/condition-verification`;
 export const LANGUAGE_MODE_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/v3-LanguageAbilityMode`;
@@ -182,6 +191,7 @@ export const PARTICIPATION_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem
 export const DIAGNOSIS_ROLE_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/diagnosis-role`;
 export const CONFIDENTIALITY_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/v3-Confidentiality`;
 export const OBSERVATION_CATEGORY_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/observation-category`;
+export const ROLE_CODE_CODE_SYSTEM = `${HTTP_TERMINOLOGY_HL7_ORG}/CodeSystem/v3-RoleCode`;
 
 /*
  * FHIR Value Sets
@@ -226,10 +236,55 @@ export const VA_MEDRT_URL = `${HTTP}//va.gov/terminology/medrt`;
 export const NDFRT_URL = `${HTTP}//hl7.org/fhir/ndfrt`;
 export const CVX_URL = `${HTTP}//nucc.org/cvx`;
 export const FHIR_CVX_URL = `${HTTP_HL7_ORG}/fhir/sid/cvx`;
+export const FHIR_ICF_URL = `${HTTP_HL7_ORG}/fhir/sid/icf`;
 export const XSI_URL = `${HTTP}//www.w3.org/2001/XMLSchema-instance`;
 export const CCDA_NARRATIVE_REFERENCE_URL = 'https://medplum.com/fhir/StructureDefinition/ccda-narrative-reference';
 
-export const SYSTEM_MAPPER = new EnumMapper<string, string>('System', '', '', [
+/*
+ * Commonly used LOINC codes
+ */
+
+export const LOINC_ALLERGIES_SECTION = '48765-2';
+export const LOINC_IMMUNIZATIONS_SECTION = '11369-6';
+export const LOINC_MEDICATIONS_SECTION = '10160-0';
+export const LOINC_PROBLEMS_SECTION = '11450-4';
+export const LOINC_RESULTS_SECTION = '30954-2';
+export const LOINC_SOCIAL_HISTORY_SECTION = '29762-2';
+export const LOINC_VITAL_SIGNS_SECTION = '8716-3';
+export const LOINC_PROCEDURES_SECTION = '47519-4';
+export const LOINC_PLAN_OF_TREATMENT_SECTION = '18776-5';
+export const LOINC_ASSESSMENTS_SECTION = '51848-0';
+export const LOINC_DEVICES_SECTION = '46264-8';
+export const LOINC_GOALS_SECTION = '61146-7';
+export const LOINC_HEALTH_CONCERNS_SECTION = '75310-3';
+export const LOINC_ENCOUNTERS_SECTION = '46240-8';
+export const LOINC_REASON_FOR_REFERRAL_SECTION = '42349-1';
+export const LOINC_REFERRAL_NOTE = '57133-1';
+export const LOINC_MENTAL_STATUS_SECTION = '10190-7';
+export const LOINC_CARE_TEAM_SECTION = '85847-2';
+export const LOINC_INSURANCE_SECTION = '48768-6';
+export const LOINC_NOTES_SECTION = '11488-4';
+export const LOINC_NOTE_DOCUMENT = '34109-9';
+export const LOINC_PATIENT_SUMMARY_DOCUMENT = '60591-5';
+export const LOINC_SUMMARY_OF_EPISODE_NOTE = '34133-9';
+export const LOINC_MEDICATION_INSTRUCTIONS = '76662-6';
+export const LOINC_CONDITION = '75323-6';
+export const LOINC_OVERALL_GOAL = '58144-7';
+export const LOINC_TOBACCO_SMOKING_STATUS = '72166-2';
+export const LOINC_HISTORY_OF_TOBACCO_USE = '11367-0';
+export const LOINC_ADMINISTRATIVE_SEX = '46098-0';
+export const LOINC_BIRTH_SEX = '76689-9';
+export const LOINC_HISTORY_OF_SOCIAL_FUNCTION = '8689-2';
+export const LOINC_CLINICAL_FINDING = '75321-0';
+export const LOINC_FUNCTIONAL_STATUS_SECTION = '47420-5';
+export const LOINC_DISABILITY_STATUS = '89571-4';
+export const LOINC_FUNCTIONAL_STATUS_ASSESSMENT_NOTE = '47420-5';
+export const LOINC_HISTORY_OF_OCCUPATION = '11341-5';
+export const LOINC_HISTORY_OF_OCCUPATION_INDUSTRY = '86188-0';
+export const LOINC_PREGNANCY_STATUS = '82810-3';
+export const LOINC_TRIBAL_AFFILIATION = '95370-3';
+
+export const SYSTEM_MAPPER = new EnumMapper<string, string>({}, [
   {
     ccdaValue: OID_PAN_CANADIAN_LOINC_OBSERVATION_CODE_SYSTEM,
     fhirValue: 'https://fhir.infoway-inforoute.ca/CodeSystem/pCLOCD',
@@ -286,12 +341,37 @@ export const SYSTEM_MAPPER = new EnumMapper<string, string>('System', '', '', [
     displayName: 'National Drug File Reference Terminology (NDF-RT)',
   },
   { ccdaValue: OID_CVX_CODE_SYSTEM, fhirValue: CVX_URL, displayName: 'CVX' },
+  {
+    ccdaValue: OID_CONFIDENTIALITY_VALUE_SET,
+    fhirValue: 'Confidentiality',
+    displayName: 'Confidentiality',
+  },
+  {
+    ccdaValue: OID_ADMINISTRATIVE_GENDER_CODE_SYSTEM,
+    fhirValue: ADMINISTRATIVE_GENDER_CODE_SYSTEM,
+    displayName: 'Administrative Sex',
+  },
+  {
+    ccdaValue: OID_ROLE_CODE_CODE_SYSTEM,
+    fhirValue: ROLE_CODE_CODE_SYSTEM,
+    displayName: 'Role Code',
+  },
+  {
+    ccdaValue: OID_SOURCE_OF_PAYMENT_TYPOLOGY_CODE_SYSTEM,
+    fhirValue: '',
+    displayName: 'Insurance Type Code',
+  },
 
   // Alternate FHIR System:
   {
     ccdaValue: OID_CVX_CODE_SYSTEM,
     fhirValue: FHIR_CVX_URL,
     displayName: 'Vaccine Administered Code Set (CVX)',
+  },
+  {
+    ccdaValue: OID_ICF_CODE_SYSTEM,
+    fhirValue: FHIR_ICF_URL,
+    displayName: 'International Classification of Functioning, Disability and Health (ICF)',
   },
 ]);
 
@@ -305,6 +385,43 @@ export function mapCcdaSystemToFhir(ccda: string | undefined): string | undefine
     return undefined;
   }
   return SYSTEM_MAPPER.mapCcdaToFhir(ccda) ?? `urn:oid:${ccda}`;
+}
+
+/**
+ * Maps a C-CDA code to a FHIR CodeableConcept.
+ * @param ccdaCode - The C-CDA code to map.
+ * @returns The FHIR CodeableConcept.
+ */
+export function mapCcdaCodeToCodeableConcept(ccdaCode: CcdaCode | undefined): CodeableConcept | undefined {
+  if (!ccdaCode) {
+    return undefined;
+  }
+
+  const result: CodeableConcept = {
+    coding: [
+      {
+        system: mapCcdaSystemToFhir(ccdaCode['@_codeSystem']),
+        code: ccdaCode['@_code'],
+        display: ccdaCode['@_displayName'],
+      },
+    ],
+    text: ccdaCode['@_displayName'],
+  };
+
+  if (ccdaCode.translation) {
+    for (const translation of ccdaCode.translation) {
+      const translationSystem = mapCcdaSystemToFhir(translation['@_codeSystem']);
+      if (translationSystem) {
+        result.coding?.push({
+          system: translationSystem,
+          code: translation['@_code'],
+          display: translation['@_displayName'],
+        });
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -328,20 +445,38 @@ export function mapFhirSystemToCcda(system: string | undefined): string | undefi
  * @returns The C-CDA code.
  */
 export function mapCodeableConceptToCcdaCode(codeableConcept: CodeableConcept | undefined): CcdaCode | undefined {
-  if (!codeableConcept) {
+  if (!codeableConcept?.coding?.[0]) {
     return undefined;
   }
 
-  const systemEntry = codeableConcept.coding?.[0]?.system
-    ? SYSTEM_MAPPER.getEntryByFhir(codeableConcept.coding[0].system)
-    : undefined;
+  const result: CcdaCode = mapCodingToCcdaCode(codeableConcept.coding[0]);
+
+  if (codeableConcept.coding.length > 1) {
+    result.translation = [];
+    for (let i = 1; i < codeableConcept.coding.length; i++) {
+      result.translation.push(mapCodingToCcdaCode(codeableConcept.coding[i]));
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Map the FHIR coding to the C-CDA code.
+ * @param coding - The FHIR coding to map.
+ * @returns The C-CDA code.
+ */
+export function mapCodingToCcdaCode(coding: Coding): CcdaCode {
+  const systemEntry = coding?.system ? SYSTEM_MAPPER.getEntryByFhir(coding.system) : undefined;
   const system = systemEntry?.ccdaValue;
   const systemName = systemEntry?.displayName;
 
+  const systemOid = coding.system?.startsWith('urn:oid:') ? coding.system.replace('urn:oid:', '') : undefined;
+
   return {
-    '@_code': codeableConcept?.coding?.[0]?.code,
-    '@_displayName': codeableConcept?.coding?.[0]?.display,
-    '@_codeSystem': system,
+    '@_code': coding.code,
+    '@_displayName': coding.display,
+    '@_codeSystem': system ?? systemOid,
     '@_codeSystemName': systemName,
   };
 }
@@ -363,9 +498,10 @@ export function mapCodeableConceptToCcdaValue(codeableConcept: CodeableConcept |
 }
 
 export const CONFIDENTIALITY_MAPPER = new EnumMapper(
-  'Confidentiality',
-  OID_CONFIDENTIALITY_VALUE_SET,
-  CONFIDENTIALITY_CODE_SYSTEM,
+  {
+    ccdaSystemOid: OID_CONFIDENTIALITY_VALUE_SET,
+    fhirSystemUrl: CONFIDENTIALITY_CODE_SYSTEM,
+  },
   [
     { ccdaValue: 'U', fhirValue: 'U', displayName: 'unrestricted' },
     { ccdaValue: 'L', fhirValue: 'L', displayName: 'low' },
@@ -376,37 +512,62 @@ export const CONFIDENTIALITY_MAPPER = new EnumMapper(
   ]
 );
 
-export const HUMAN_NAME_USE_MAPPER = new EnumMapper('HumanNameUse', '', NAME_USE_VALUE_SET, [
-  { ccdaValue: 'C', fhirValue: 'usual', displayName: 'Common/Called by' },
-  { ccdaValue: 'L', fhirValue: 'official', displayName: 'Legal' },
-  { ccdaValue: 'TEMP', fhirValue: 'temp', displayName: 'Temporary' },
-  { ccdaValue: 'N', fhirValue: 'nickname', displayName: 'Nickname' },
-  { ccdaValue: 'ANON', fhirValue: 'anonymous', displayName: 'Anonymous' },
-  { ccdaValue: 'M', fhirValue: 'maiden', displayName: 'Maiden' },
-  { ccdaValue: 'M', fhirValue: 'old', displayName: 'Old' },
-]);
+// FHIR Name Use: https://hl7.org/fhir/R4/valueset-name-use.html
+// CDA Entity Name Use: https://hl7.org/cda/stds/core/2.0.0-sd/ValueSet-CDAEntityNameUse.html
+// CDA does not have any representation of "old" or "maiden" names
+// Instead, it should use "L" for legal with a "validTime" element to indicate the time range of the name
+export const HUMAN_NAME_USE_MAPPER = new EnumMapper(
+  {
+    fhirSystemUrl: NAME_USE_VALUE_SET,
+  },
+  [
+    { ccdaValue: 'C', fhirValue: 'usual', displayName: 'Common/Called by' },
+    { ccdaValue: 'L', fhirValue: 'official', displayName: 'Legal' },
+    { ccdaValue: 'TEMP', fhirValue: 'temp', displayName: 'Temporary' },
+    { ccdaValue: 'P', fhirValue: 'nickname', displayName: 'Nickname' },
+    { ccdaValue: 'ANON', fhirValue: 'anonymous', displayName: 'Anonymous' },
+    { ccdaValue: 'L', fhirValue: 'maiden', displayName: 'Maiden' },
+    { ccdaValue: 'L', fhirValue: 'old', displayName: 'Old' },
+  ]
+);
 
-export const GENDER_MAPPER = new EnumMapper('Gender', '', ADMINISTRATIVE_GENDER_VALUE_SET, [
-  { ccdaValue: 'F', fhirValue: 'female', displayName: 'Female' },
-  { ccdaValue: 'M', fhirValue: 'male', displayName: 'Male' },
-  { ccdaValue: 'UN', fhirValue: 'unknown', displayName: 'Unknown' },
-  { ccdaValue: 'UN', fhirValue: 'other', displayName: 'Other' },
-]);
+export const GENDER_MAPPER = new EnumMapper(
+  {
+    fhirSystemUrl: ADMINISTRATIVE_GENDER_VALUE_SET,
+  },
+  [
+    { ccdaValue: 'F', fhirValue: 'female', displayName: 'Female' },
+    { ccdaValue: 'M', fhirValue: 'male', displayName: 'Male' },
+    { ccdaValue: 'UN', fhirValue: 'unknown', displayName: 'Unknown' },
+    { ccdaValue: 'UN', fhirValue: 'other', displayName: 'Other' },
+  ]
+);
 
-export const ADDRESS_USE_MAPPER = new EnumMapper('AddressUse', '', ADDRESS_USE_VALUE_SET, [
-  { ccdaValue: 'HP', fhirValue: 'home', displayName: 'Home' },
-  { ccdaValue: 'WP', fhirValue: 'work', displayName: 'Work' },
-]);
+export const ADDRESS_USE_MAPPER = new EnumMapper(
+  {
+    fhirSystemUrl: ADDRESS_USE_VALUE_SET,
+  },
+  [
+    { ccdaValue: 'HP', fhirValue: 'home', displayName: 'Home' },
+    { ccdaValue: 'WP', fhirValue: 'work', displayName: 'Work' },
+  ]
+);
 
-export const TELECOM_USE_MAPPER = new EnumMapper('TelecomUse', '', CONTACT_ENTITY_USE_VALUE_SET, [
-  { ccdaValue: 'WP', fhirValue: 'work', displayName: 'Work' },
-  { ccdaValue: 'HP', fhirValue: 'home', displayName: 'Home' },
-]);
+export const TELECOM_USE_MAPPER = new EnumMapper(
+  {
+    fhirSystemUrl: CONTACT_ENTITY_USE_VALUE_SET,
+  },
+  [
+    { ccdaValue: 'WP', fhirValue: 'work', displayName: 'Work' },
+    { ccdaValue: 'HP', fhirValue: 'home', displayName: 'Home' },
+    { ccdaValue: 'MC', fhirValue: 'mobile', displayName: 'Mobile' },
+  ]
+);
 
 export const ALLERGY_STATUS_MAPPER = new EnumMapper<string, string>(
-  'AllergyStatus',
-  '',
-  ALLERGY_VERIFICATION_CODE_SYSTEM,
+  {
+    fhirSystemUrl: ALLERGY_VERIFICATION_CODE_SYSTEM,
+  },
   [
     { ccdaValue: 'unconfirmed', fhirValue: 'unconfirmed', displayName: 'Unconfirmed' },
     { ccdaValue: 'provisional', fhirValue: 'provisional', displayName: 'Provisional' },
@@ -418,10 +579,32 @@ export const ALLERGY_STATUS_MAPPER = new EnumMapper<string, string>(
   ]
 );
 
+export const ALLERGY_CATEGORY_MAPPER = new EnumMapper<string, string>(
+  {
+    ccdaSystemOid: OID_SNOMED_CT_CODE_SYSTEM,
+    fhirSystemUrl: ALLERGY_CLINICAL_CODE_SYSTEM,
+  },
+  [
+    { ccdaValue: '414285001', fhirValue: 'food', displayName: 'Allergy to food (finding)' },
+    {
+      ccdaValue: '419511003',
+      fhirValue: 'medication',
+      displayName: 'Propensity to adverse reactions to drug (finding)',
+    },
+    { ccdaValue: '426232007', fhirValue: 'environment', displayName: 'Environmental allergy (finding)' },
+    {
+      ccdaValue: '418038007',
+      fhirValue: 'biologic',
+      displayName: 'Propensity to adverse reactions to substance (finding)',
+    },
+  ]
+);
+
 export const ALLERGY_SEVERITY_MAPPER = new EnumMapper<'mild' | 'moderate' | 'severe', string>(
-  'AllergySeverity',
-  SNOMED,
-  ALLERGY_CLINICAL_CODE_SYSTEM,
+  {
+    ccdaSystemOid: OID_SNOMED_CT_CODE_SYSTEM,
+    fhirSystemUrl: ALLERGY_CLINICAL_CODE_SYSTEM,
+  },
   [
     { ccdaValue: '255604002', fhirValue: 'mild', displayName: 'Mild' },
     { ccdaValue: '6736007', fhirValue: 'moderate', displayName: 'Moderate' },
@@ -430,9 +613,9 @@ export const ALLERGY_SEVERITY_MAPPER = new EnumMapper<'mild' | 'moderate' | 'sev
 );
 
 export const PROBLEM_STATUS_MAPPER = new EnumMapper<string, string>(
-  'ProblemStatus',
-  '',
-  CONDITION_VER_STATUS_CODE_SYSTEM,
+  {
+    fhirSystemUrl: CONDITION_VER_STATUS_CODE_SYSTEM,
+  },
   [
     { ccdaValue: 'active', fhirValue: 'active', displayName: 'Active' },
     { ccdaValue: 'inactive', fhirValue: 'inactive', displayName: 'Inactive' },
@@ -444,7 +627,20 @@ export const PROBLEM_STATUS_MAPPER = new EnumMapper<string, string>(
   ]
 );
 
-export const ENCOUNTER_STATUS_MAPPER = new EnumMapper('EncounterStatus', '', '', [
+// FHIR Immunization Status: https://hl7.org/fhir/R4/valueset-immunization-status.html
+// C-CDA Act Status: https://terminology.hl7.org/5.5.0/ValueSet-v3-ActStatus.html
+export const IMMUNIZATION_STATUS_MAPPER = new EnumMapper<
+  Immunization['status'],
+  'active' | 'completed' | 'aborted' | 'cancelled' | 'nullified' | 'obsolete'
+>({}, [
+  { ccdaValue: 'completed', fhirValue: 'completed', displayName: 'Completed' },
+  { ccdaValue: 'nullified', fhirValue: 'entered-in-error', displayName: 'Nullified' },
+  { ccdaValue: 'aborted', fhirValue: 'not-done', displayName: 'Aborted' },
+  { ccdaValue: 'cancelled', fhirValue: 'not-done', displayName: 'Cancelled' },
+  { ccdaValue: 'obsolete', fhirValue: 'not-done', displayName: 'Obsolete' },
+]);
+
+export const ENCOUNTER_STATUS_MAPPER = new EnumMapper({}, [
   { ccdaValue: 'active', fhirValue: 'in-progress', displayName: 'In Progress' },
   { ccdaValue: 'completed', fhirValue: 'finished', displayName: 'Finished' },
   { ccdaValue: 'aborted', fhirValue: 'cancelled', displayName: 'Cancelled' },
@@ -452,18 +648,21 @@ export const ENCOUNTER_STATUS_MAPPER = new EnumMapper('EncounterStatus', '', '',
   { ccdaValue: 'unknown', fhirValue: 'unknown', displayName: 'Unknown' },
 ]);
 
-export const PROCEDURE_STATUS_MAPPER = new EnumMapper('ProcedureStatus', '', '', [
+export const PROCEDURE_STATUS_MAPPER = new EnumMapper({}, [
   { ccdaValue: 'completed', fhirValue: 'completed', displayName: 'Completed' },
+  { ccdaValue: 'active', fhirValue: 'active', displayName: 'Active' },
   { ccdaValue: 'aborted', fhirValue: 'stopped', displayName: 'Stopped' },
   { ccdaValue: 'cancelled', fhirValue: 'not-done', displayName: 'Not Done' },
   { ccdaValue: 'new', fhirValue: 'not-done', displayName: 'Draft' },
   { ccdaValue: 'unknown', fhirValue: 'unknown', displayName: 'Unknown' },
 ]);
 
+// C-CDA Medication Activity status: https://vsac.nlm.nih.gov/valueset/2.16.840.1.113762.1.4.1099.11/expansion
+// FHIR MedidcationRequest status: https://hl7.org/fhir/R4/valueset-medicationrequest-status.html
 export const MEDICATION_STATUS_MAPPER = new EnumMapper<
   Required<MedicationRequest['status']>,
-  'active' | 'completed' | 'aborted' | 'cancelled'
->('MedicationStatus', '', MEDICATION_REQUEST_STATUS_VALUE_SET, [
+  'active' | 'completed' | 'aborted' | 'cancelled' | 'nullified' | 'obsolete'
+>({}, [
   { ccdaValue: 'active', fhirValue: 'active', displayName: 'Active' },
   { ccdaValue: 'completed', fhirValue: 'completed', displayName: 'Completed' },
   { ccdaValue: 'aborted', fhirValue: 'stopped', displayName: 'Stopped' },
@@ -471,12 +670,14 @@ export const MEDICATION_STATUS_MAPPER = new EnumMapper<
   { ccdaValue: 'aborted', fhirValue: 'entered-in-error', displayName: 'Entered in Error' },
   { ccdaValue: 'active', fhirValue: 'draft', displayName: 'Draft' },
   { ccdaValue: 'cancelled', fhirValue: 'unknown', displayName: 'Unknown' },
+  { ccdaValue: 'nullified', fhirValue: 'cancelled', displayName: 'Nullified' },
+  { ccdaValue: 'obsolete', fhirValue: 'cancelled', displayName: 'Obsolete' },
 ]);
 
 export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
-  'ObservationCategory',
-  '',
-  OBSERVATION_CATEGORY_CODE_SYSTEM,
+  {
+    fhirSystemUrl: OBSERVATION_CATEGORY_CODE_SYSTEM,
+  },
   [
     // ## social-history
     // FHIR Definition: Social History Observations define the patient's occupational, personal (e.g., lifestyle), social, familial, and environmental history and health risk factors that may impact the patient's health.
@@ -502,17 +703,17 @@ export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
     // ## vital-signs
     // FHIR Definition: Clinical observations measure the body's basic functions such as blood pressure, heart rate, respiratory rate, height, weight, body mass index, head circumference, pulse oximetry, temperature, and body surface area.
     // Mapped C-CDA Templates:
-    { ccdaValue: OID_VITAL_SIGNS_ORGANIZER, fhirValue: 'vital-signs', displayName: 'Vital Signs Organizer' },
-    {
-      ccdaValue: OID_VITAL_SIGNS_ORGANIZER_V2,
-      fhirValue: 'vital-signs',
-      displayName: 'Vital Signs Organizer V2',
-    },
     { ccdaValue: OID_VITAL_SIGNS_OBSERVATION, fhirValue: 'vital-signs', displayName: 'Vital Signs Observation' },
     {
       ccdaValue: OID_VITAL_SIGNS_OBSERVATION_V2,
       fhirValue: 'vital-signs',
       displayName: 'Vital Signs Observation V2',
+    },
+    { ccdaValue: OID_VITAL_SIGNS_ORGANIZER, fhirValue: 'vital-signs', displayName: 'Vital Signs Organizer' },
+    {
+      ccdaValue: OID_VITAL_SIGNS_ORGANIZER_V2,
+      fhirValue: 'vital-signs',
+      displayName: 'Vital Signs Organizer V2',
     },
     {
       ccdaValue: OID_AVERAGE_BLOOD_PRESSURE_ORGANIZER,
@@ -523,8 +724,6 @@ export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
     // ## laboratory
     // FHIR Definition: The results of observations generated by laboratories. Laboratory results are typically generated by laboratories providing analytic services in areas such as chemistry, hematology, serology, histology, cytology, anatomic pathology (including digital pathology), microbiology, and/or virology.
     // Mapped C-CDA Templates:
-    { ccdaValue: OID_RESULT_ORGANIZER, fhirValue: 'laboratory', displayName: 'Result Organizer' },
-    { ccdaValue: OID_RESULT_ORGANIZER_V2, fhirValue: 'laboratory', displayName: 'Result Organizer V2' },
     { ccdaValue: OID_RESULT_OBSERVATION, fhirValue: 'laboratory', displayName: 'Result Observation' },
     { ccdaValue: OID_RESULT_OBSERVATION_V2, fhirValue: 'laboratory', displayName: 'Result Observation V2' },
     { ccdaValue: OID_LABORATORY_BATTERY_ID, fhirValue: 'laboratory', displayName: 'Laboratory Battery (ID)' },
@@ -538,6 +737,8 @@ export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
       fhirValue: 'laboratory',
       displayName: 'Laboratory Result Organizer (ID)',
     },
+    { ccdaValue: OID_RESULT_ORGANIZER, fhirValue: 'laboratory', displayName: 'Result Organizer' },
+    { ccdaValue: OID_RESULT_ORGANIZER_V2, fhirValue: 'laboratory', displayName: 'Result Organizer V2' },
 
     // ## survey
     // FHIR Definition: Assessment tool/survey instrument observations (e.g., Apgar Scores, Montreal Cognitive Assessment (MoCA)).
@@ -572,13 +773,13 @@ export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
     // ## exam
     // FHIR Definition: Observations generated by physical exam findings including direct observations made by a clinician and use of simple instruments and the result of simple maneuvers performed directly on the patient's body.
     // Mapped C-CDA Templates:
+    { ccdaValue: OID_PROCEDURE_ACTIVITY_OBSERVATION, fhirValue: 'exam', displayName: 'Procedure Activity Observation' },
     { ccdaValue: OID_PROBLEM_OBSERVATION, fhirValue: 'exam', displayName: 'Problem Observation' },
     { ccdaValue: OID_PROBLEM_OBSSERVATION_V2, fhirValue: 'exam', displayName: 'Problem Observation V2' },
     { ccdaValue: OID_PRESSURE_ULCER_OBSERVATION, fhirValue: 'exam', displayName: 'Pressure Ulcer Observation' },
     { ccdaValue: OID_WOUND_OBSERVATION, fhirValue: 'exam', displayName: 'Wound Observation' },
     { ccdaValue: OID_WOUND_MEASURMENTS_OBSERVATION, fhirValue: 'exam', displayName: 'Wound Measurements Observation' },
     { ccdaValue: OID_PROCEDURES_SECTION_ENTRIES_REQUIRED, fhirValue: 'exam', displayName: 'Procedure Section' },
-    { ccdaValue: OID_PROCEDURE_ACTIVITY_OBSERVATION, fhirValue: 'exam', displayName: 'Procedure Activity Observation' },
 
     // ## therapy
     // FHIR Definition: Observations generated by non-interventional treatment protocols (e.g. occupational, physical, radiation, nutritional and medication therapy)
@@ -591,5 +792,46 @@ export const OBSERVATION_CATEGORY_MAPPER = new EnumMapper<string, string>(
       fhirValue: 'therapy',
       displayName: 'Monitoring, Evaluation and Outcome (Nutrition)',
     },
+  ]
+);
+
+// Coverage type
+// FHIR uses: https://hl7.org/fhir/R4/valueset-coverage-type.html
+// C-CDA uses: Source of Payment Typology (SOPT)
+// https://www.nahdo.org/sites/default/files/2020-12/SourceofPaymentTypologyVersion9_2%20-Dec%2011_2020_Final2.pdf
+// Analysis: https://docs.google.com/spreadsheets/d/1w69E-SB05sJ2YYWCUzNz1yGd_yGije01Ktui2l-zhWw
+//
+// These are very different code systems with different codes and meanings
+// We're going to implement a basic mapping here, but this will need to be revisited in the future
+// A full mapping would require looking at `Coverage.payor` and `Organization.type` to determine the correct mapping
+//
+// SOPT Codes:
+// 71	HMO
+// 72	PPO
+// 73	POS
+// 79	Other Managed Care
+// 81	Self-pay (Includes applicants for insurance and Medicaid applicants)
+// 82	No Charge
+// 99	No Typology Code available for payment source
+// 9999	Unavailable / No Payer Specified / Blank
+//
+// FHIR ValueSet Codes:
+// pay	Self Pay
+// MCPOL	managed care policy
+// POS	point of service policy
+// HMO	health maintenance organization policy
+// PPO	preferred provider organization policy
+// (blank) Other or Unknown
+export const INSURANCE_COVERAGE_TYPE_MAPPER = new EnumMapper<string, string>(
+  {
+    fhirSystemUrl: ACT_CODE_SYSTEM,
+  },
+  [
+    { ccdaValue: '71', fhirValue: 'HMO', displayName: 'Health Maintenance Organization' },
+    { ccdaValue: '72', fhirValue: 'PPO', displayName: 'Preferred Provider Organization' },
+    { ccdaValue: '73', fhirValue: 'POS', displayName: 'Point of Service' },
+    { ccdaValue: '79', fhirValue: 'MCPOL', displayName: 'Managed Care Policy' },
+    { ccdaValue: '81', fhirValue: 'pay', displayName: 'Self Pay' },
+    { ccdaValue: '9999', fhirValue: '', displayName: 'Unknown' },
   ]
 );

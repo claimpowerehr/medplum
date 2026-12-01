@@ -6,6 +6,31 @@ set -e
 # Echo commands
 set -x
 
+COOLDOWN="3"
+ADDITIONAL_EXCLUDES=""
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cooldown=*)
+            if [[ -n "${1#*=}" ]]; then
+                COOLDOWN="${1#*=}"
+            fi
+            ;;
+        --exclude=*)
+            if [[ -n "${1#*=}" ]]; then
+                ADDITIONAL_EXCLUDES="${1#*=}"
+            fi
+            ;;
+        *)
+            echo "Error: Unknown argument '$1'"
+            echo "Usage: $0 [--cooldown=\"3\"] [--exclude=\"package1 package2 package3\"]"
+            exit 1
+            ;;
+    esac
+    shift
+done
+
 # Use the Github gh tool to make sure the user is logged in
 gh auth status
 
@@ -56,36 +81,42 @@ LAST_STEP=$(get_last_step "$BRANCH_NAME")
 echo "Last completed step: $LAST_STEP"
 
 # Exclude known problem packages
-# @types/express - version 5+ incompatible with express 4, waiting for express 5 upgrade
-# @types/react - version 19+ incompatible with react 18, waiting for fix
-# eslint - version 9+ conflicts with Next.js plugins, holding back until fixed
-# node-fetch - version 3+ requires ESM, holding back until server supports ESM
-# react - version 18.3+ incompatible with react-native, waiting for fix
-# react-router-dom - version 7+ has breaking changes, will fix separately
-# rimraf - version 6+ requires Node 20+, holding back until Medplum v4
-# supertest - version 7+ incompatible with superwstest, waiting for fix
-# @tabler/icons-react - to avoid bad interaction with vite https://github.com/tabler/tabler-icons/issues/1233
-# react-native - 0.76.x is broken with an error caused by flow parser breaking when using `expo-crypto`: `SyntaxError: {..}/react-native/Libraries/vendor/emitter/EventEmitter.js: Unexpected token, expected "]" (39:5)`
-# storybook-addon-mantine - 4.1.0 seems to accidentally backported requirement for React 19 from v5: https://github.com/josiahayres/storybook-addon-mantine/issues/18
-# commander - v13 has backwards-incompatible changes which require a decent amount of refactoring to get our current code to work. We are considering migrating off of commander but for now we should just freeze it
-EXCLUDE="@types/express @types/react @types/react-dom eslint node-fetch react react-dom react-router-dom rimraf supertest @tabler/icons-react react-native storybook-addon-mantine commander"
+EXCLUDE=""
+
+# Append any additional excludes from the command line
+if [ -n "$ADDITIONAL_EXCLUDES" ]; then
+    echo "Adding additional excludes: $ADDITIONAL_EXCLUDES"
+    EXCLUDE="$EXCLUDE $ADDITIONAL_EXCLUDES"
+fi
+
+# @mantine/* - Holding back Mantine 8 until Medplum 5
+# @storybook/* - Holding back Storybook 9 until Medplum 5
+# storybook-mantine-addon - Holding back until Mantine 8 is released
 # @types/node - We specifically don't want to increment major version for Node types since we need to make sure we satisfy backwards compat with the minimum version of Node that we support
-MAJOR_EXCLUDE="@types/node"
+# commander - v13 has backwards-incompatible changes which require a decent amount of refactoring to get our current code to work. We are considering migrating off of commander but for now we should just freeze it
+# eslint - version 9+ conflicts with Next.js plugins, holding back until fixed
+# hibp - version 15 is ESM-only and we can't use it until we configure Jest/Babel to work with ESM packages
+# jose - version 6+ requires ESM (depending on the precise NodeJS version), holding back until server supports ESM
+# node-fetch - version 3+ requires ESM, holding back until server supports ESM
+# zod - version 4+ is incompatible with MCP SDK
+# uuid - version 12+ requires ESM, holding back until server supports ESM
+MAJOR_EXCLUDE="@mantine/* @storybook/* @types/node commander eslint hibp jose node-fetch npm storybook storybook-* zod uuid"
 
 if [ "$LAST_STEP" -lt 1 ]; then
     # First, only upgrade patch and minor versions
     # --workspaces - Run on all workspaces
     # --root - Runs updates on the root project in addition to specified workspaces
     # --upgrade - Overwrite package file with upgraded versions
+    # --cooldown - Minimum age (in days) for packages to be considered for upgrade
     # --reject - Exclude packages matching the given string
     # --target - Determines the version to upgrade to
     # "minor" - Upgrade to the highest minor version without bumping the major version
     # `enginesNode` makes sure that packages can be run against the node requirement specified in the monorepo "engines.node"
-    npx npm-check-updates --workspaces --root --upgrade --reject "$EXCLUDE" --target minor --enginesNode
+    npx npm-check-updates --workspaces --root --upgrade --no-deprecated --cooldown "$COOLDOWN" --reject "$EXCLUDE" --target minor --enginesNode
 
     # Commit and push before running NPM install
     git add -u .
-    git commit -m "Dependency upgrades - step 1"
+    git commit -s -m "Dependency upgrades - step 1"
     git push origin "$BRANCH_NAME"
 fi
 
@@ -113,7 +144,7 @@ if [ "$LAST_STEP" -lt 2 ]; then
 
     # Commit and push after running NPM install
     git add -u .
-    git commit -m "Dependency upgrades - step 2"
+    git commit -s -m "Dependency upgrades - step 2"
     git push origin "$BRANCH_NAME"
     gh pr ready
 fi
@@ -122,7 +153,7 @@ if [ "$LAST_STEP" -lt 3 ]; then
     # Next, optimistically upgrade to the latest versions
     # "latest" - Upgrade to whatever the package's "latest" git tag points to.
     # `enginesNode` makes sure that packages can be run against the node requirement specified in the monorepo "engines.node"
-    npx npm-check-updates --workspaces --root --upgrade --reject "$EXCLUDE $MAJOR_EXCLUDE" --target latest --enginesNode
+    npx npm-check-updates --workspaces --root --upgrade --no-deprecated --cooldown "$COOLDOWN" --reject "$EXCLUDE $MAJOR_EXCLUDE" --target latest --enginesNode
 
     # Check for changes in the working directory
     if git diff --quiet; then
@@ -132,7 +163,7 @@ if [ "$LAST_STEP" -lt 3 ]; then
 
     # Commit and push before running NPM install
     git add -u .
-    git commit -m "Dependency upgrades - step 3"
+    git commit -s -m "Dependency upgrades - step 3"
     git push origin "$BRANCH_NAME"
 fi
 
@@ -142,6 +173,6 @@ if [ "$LAST_STEP" -lt 4 ]; then
 
     # Commit and push after running NPM install
     git add -u .
-    git commit -m "Dependency upgrades - step 4"
+    git commit -s -m "Dependency upgrades - step 4"
     git push origin "$BRANCH_NAME"
 fi

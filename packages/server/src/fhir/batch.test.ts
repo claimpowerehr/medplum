@@ -1,10 +1,8 @@
-import express from 'express';
-import { initApp, shutdownApp } from '../app';
-import { loadTestConfig } from '../config/loader';
-import { initTestAuth, waitForAsyncJob } from '../test.setup';
-import request from 'supertest';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { ContentType, createReference, getReferenceString } from '@medplum/core';
-import {
+import type {
   Bundle,
   BundleEntry,
   BundleEntryResponse,
@@ -17,10 +15,20 @@ import {
   Practitioner,
   RelatedPerson,
   Task,
+  UserConfiguration,
 } from '@medplum/fhirtypes';
+import type { Job } from 'bullmq';
 import { randomUUID } from 'crypto';
-import { BatchJobData, execBatchJob, getBatchQueue } from '../workers/batch';
-import { Job } from 'bullmq';
+import express from 'express';
+import type { RateLimiterRes } from 'rate-limiter-flexible';
+import { RateLimiterRedis } from 'rate-limiter-flexible';
+import request from 'supertest';
+import { initApp, shutdownApp } from '../app';
+import { loadTestConfig } from '../config/loader';
+import { runInAsyncContext } from '../context';
+import { createTestProject, initTestAuth, waitForAsyncJob } from '../test.setup';
+import type { BatchJobData } from '../workers/batch';
+import { execBatchJob, getBatchQueue } from '../workers/batch';
 
 describe('Batch and Transaction processing', () => {
   const app = express();
@@ -30,6 +38,10 @@ describe('Batch and Transaction processing', () => {
     const config = await loadTestConfig();
     await initApp(app, config);
     accessToken = await initTestAuth({ project: { features: ['transaction-bundles'] }, membership: { admin: true } });
+  });
+
+  afterEach(() => {
+    jest.clearAllMocks();
   });
 
   afterAll(async () => {
@@ -48,7 +60,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Practitioner' });
     expect(res1.status).toStrictEqual(201);
     expect(res1.body.resourceType).toStrictEqual('Practitioner');
-    const practitioner = res1.body as Practitioner;
+    const practitioner = res1.body as WithId<Practitioner>;
 
     const res2 = await request(app)
       .post(`/fhir/R4/Patient`)
@@ -57,7 +69,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Patient' });
     expect(res2.status).toStrictEqual(201);
     expect(res2.body.resourceType).toStrictEqual('Patient');
-    const toDelete = res2.body as Patient;
+    const toDelete = res2.body as WithId<Patient>;
 
     const batch: Bundle = {
       resourceType: 'Bundle',
@@ -170,7 +182,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Practitioner' });
     expect(res1.status).toStrictEqual(201);
     expect(res1.body.resourceType).toStrictEqual('Practitioner');
-    const practitioner = res1.body as Practitioner;
+    const practitioner = res1.body as WithId<Practitioner>;
 
     const res2 = await request(app)
       .post(`/fhir/R4/Patient`)
@@ -179,7 +191,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Patient' });
     expect(res2.status).toStrictEqual(201);
     expect(res2.body.resourceType).toStrictEqual('Patient');
-    const toDelete = res2.body as Patient;
+    const toDelete = res2.body as WithId<Patient>;
 
     const res3 = await request(app)
       .post(`/fhir/R4/RelatedPerson`)
@@ -191,7 +203,7 @@ describe('Batch and Transaction processing', () => {
       });
     expect(res3.status).toStrictEqual(201);
     expect(res3.body.resourceType).toStrictEqual('RelatedPerson');
-    const relatedPerson = res3.body as RelatedPerson;
+    const relatedPerson = res3.body as WithId<RelatedPerson>;
 
     const createdPatientIdentity = 'urn:uuid:c5db5c3b-bd41-4c39-aa8e-2d2a9a038167';
     const transaction: Bundle = {
@@ -269,7 +281,7 @@ describe('Batch and Transaction processing', () => {
     expect(results.type).toStrictEqual('transaction-response');
 
     expect(results.entry?.[0]?.response?.status).toStrictEqual('201');
-    const createdPatient = results.entry?.[0]?.resource as Patient;
+    const createdPatient = results.entry?.[0]?.resource as WithId<Patient>;
     expect(createdPatient).toMatchObject<Patient>({
       resourceType: 'Patient',
       identifier: [{ system: idSystem, value: id1 }],
@@ -327,7 +339,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Practitioner' });
     expect(res1.status).toStrictEqual(201);
     expect(res1.body.resourceType).toStrictEqual('Practitioner');
-    const practitioner = res1.body as Practitioner;
+    const practitioner = res1.body as WithId<Practitioner>;
 
     const res2 = await request(app)
       .post(`/fhir/R4/Patient`)
@@ -336,7 +348,7 @@ describe('Batch and Transaction processing', () => {
       .send({ resourceType: 'Patient' });
     expect(res2.status).toStrictEqual(201);
     expect(res2.body.resourceType).toStrictEqual('Patient');
-    const toDelete = res2.body as Patient;
+    const toDelete = res2.body as WithId<Patient>;
 
     const transaction: Bundle = {
       resourceType: 'Bundle',
@@ -864,7 +876,7 @@ describe('Batch and Transaction processing', () => {
     expect(res.status).toBe(200);
     expect(res.body.resourceType).toStrictEqual('Bundle');
 
-    const patient = (res.body as Bundle).entry?.[0]?.resource as Patient;
+    const patient = (res.body as Bundle).entry?.[0]?.resource as WithId<Patient>;
     expect(patient.generalPractitioner?.[0].reference).toStrictEqual(getReferenceString(createdPractitioner.body));
   });
 
@@ -1154,5 +1166,276 @@ describe('Batch and Transaction processing', () => {
     expect(response.entry?.[1].resource?.meta?.compartment).toContainEqual({
       reference: 'Organization/4640af05-8f7b-4abb-905d-ee56b0aef229',
     });
+  });
+
+  test('Nested transaction in batch', async () => {
+    const batch: Bundle = {
+      resourceType: 'Bundle',
+      type: 'batch',
+      entry: [
+        {
+          request: { method: 'POST', url: '/' },
+          resource: {
+            resourceType: 'Bundle',
+            type: 'transaction',
+            entry: [
+              {
+                fullUrl: 'urn:uuid:fd801e1f-0788-4920-9609-33ed84c7b39b',
+                request: { method: 'POST', url: 'Organization' },
+                resource: {
+                  resourceType: 'Organization',
+                  name: { failing: 'this aint valid' } as unknown as string,
+                },
+              },
+              {
+                fullUrl: 'urn:uuid:fd801e1f-0788-4920-9609-33ed84c7b39b',
+                request: { method: 'POST', url: 'Organization' },
+                resource: {
+                  resourceType: 'Organization',
+                  name: 'This is valid but the other isnt so this wont be created (except it does)',
+                },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const res = await request(app)
+      .post(`/fhir/R4/`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('X-Medplum', 'extended')
+      .send(batch);
+    expect(res.status).toBe(200);
+    expect(res.body.resourceType).toStrictEqual('Bundle');
+
+    const response = res.body as Bundle;
+    expect(response).toStrictEqual({
+      resourceType: 'Bundle',
+      type: 'batch-response',
+      entry: [
+        {
+          response: {
+            outcome: {
+              resourceType: 'OperationOutcome',
+              issue: [
+                {
+                  severity: 'error',
+                  code: 'structure',
+                  details: {
+                    text: 'Invalid additional property "failing"',
+                  },
+                  expression: ['Organization.name.failing'],
+                },
+              ],
+            },
+            status: '400',
+          },
+        },
+      ],
+    });
+  });
+
+  test('_include regression test', async () => {
+    const transaction: Bundle = {
+      resourceType: 'Bundle',
+      type: 'transaction',
+      entry: [
+        {
+          request: {
+            method: 'POST',
+            url: 'Observation',
+          },
+          resource: {
+            resourceType: 'Observation',
+            status: 'final',
+            subject: { display: 'Mr. Patient' },
+            code: { coding: [{ system: 'http://snomed.info/sct', code: '1234567890' }] },
+          },
+        },
+      ],
+    };
+    const res = await request(app)
+      .post(`/fhir/R4/`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send(transaction);
+    expect(res.status).toBe(200);
+    expect(res.body.resourceType).toStrictEqual('Bundle');
+
+    const results = res.body as Bundle;
+    expect(results.entry).toHaveLength(1);
+    expect(results.type).toStrictEqual('transaction-response');
+
+    const query = await request(app)
+      .get(`/fhir/R4/Observation?_id=${results.entry?.[0].resource?.id}&_include=Observation:subject`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send();
+
+    expect(query.status).toBe(200);
+    expect(query.body.entry).toHaveLength(1);
+  });
+
+  test('Rate limited during batch execution', async () => {
+    const { accessToken } = await createTestProject({
+      withAccessToken: true,
+      project: {
+        systemSetting: [
+          { name: 'userFhirQuota', valueInteger: 100 },
+          { name: 'enableFhirQuota', valueBoolean: true },
+        ],
+      },
+    });
+
+    const batch: Bundle = {
+      resourceType: 'Bundle',
+      type: 'batch',
+      entry: [
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+      ],
+    };
+
+    const res = await request(app)
+      .post(`/fhir/R4/`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send(batch);
+    expect(res.status).toBe(200);
+    expect(res.body.resourceType).toStrictEqual('Bundle');
+
+    const results = res.body as Bundle;
+    expect(results.entry).toHaveLength(4);
+    expect(results.type).toStrictEqual('batch-response');
+    expect(results.entry?.map((e) => parseInt(e.response?.status ?? '', 10))).toStrictEqual([201, 429, 429, 429]);
+  });
+
+  test('Async batch sleeps over rate limit', async () => {
+    const queue = getBatchQueue() as any;
+    queue.add.mockClear();
+
+    const { accessToken, login, membership, project } = await createTestProject({
+      withAccessToken: true,
+      withClient: true,
+      project: {
+        systemSetting: [
+          { name: 'userFhirQuota', valueInteger: 200 },
+          { name: 'enableFhirQuota', valueBoolean: true },
+        ],
+      },
+    });
+
+    const batch: Bundle = {
+      resourceType: 'Bundle',
+      type: 'batch',
+      entry: [
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+        {
+          request: { method: 'POST', url: 'Patient' },
+          resource: { resourceType: 'Patient' },
+        },
+      ],
+    };
+
+    const res = await request(app)
+      .post(`/fhir/R4/`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .set('Prefer', 'respond-async')
+      .send(batch);
+    expect(res.status).toBe(202);
+    const outcome = res.body as OperationOutcome;
+    expect(outcome.issue[0].diagnostics).toMatch('http://');
+
+    // Manually push through BullMQ job
+    expect(queue.add).toHaveBeenCalledWith(
+      'BatchJobData',
+      expect.objectContaining<Partial<BatchJobData>>({ bundle: batch })
+    );
+
+    const job = { id: 1, data: queue.add.mock.calls[0][1] } as unknown as Job;
+    queue.add.mockClear();
+
+    let count = 0;
+    const consumeMock = jest.spyOn(RateLimiterRedis.prototype, 'consume').mockImplementation(async (key, _points) => {
+      count = (count + 1) % 3;
+      if (!key.toString().includes(membership.id)) {
+        // allowed
+        return {
+          remainingPoints: 100,
+          msBeforeNext: 100,
+          consumedPoints: 100,
+          isFirstInDuration: false,
+        } as RateLimiterRes;
+      }
+
+      return {
+        remainingPoints: 200 - count * 100, // Allow every third call
+        msBeforeNext: 20, // Wait for one fake timers tick before next retry
+        consumedPoints: 100,
+        isFirstInDuration: false,
+      } as RateLimiterRes;
+    });
+
+    const jobResult = runInAsyncContext(
+      { login, membership, project, userConfig: {} as unknown as UserConfiguration },
+      undefined,
+      undefined,
+      () => execBatchJob(job)
+    );
+
+    // Must wait here, but `RateLimiterRedis` uses TTL time from Redis `PTTL` command
+
+    await expect(jobResult).resolves.toBe(undefined);
+    expect(consumeMock).toHaveBeenCalledTimes(10);
+
+    const jobUrl = outcome.issue[0].diagnostics as string;
+    const asyncJob = await waitForAsyncJob(jobUrl, app, accessToken);
+
+    await waitForAsyncJob(res.header['content-location'], app, accessToken);
+
+    expect(asyncJob.output).toMatchObject<Parameters>({
+      resourceType: 'Parameters',
+      parameter: [{ name: 'results', valueReference: { reference: expect.stringMatching(/^Binary\//) } }],
+    });
+
+    const resultsReference = asyncJob.output?.parameter?.find((p) => p.name === 'results')?.valueReference?.reference;
+    const res2 = await request(app)
+      .get(`/fhir/R4/${resultsReference}`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .send();
+    expect(res2.status).toStrictEqual(200);
+    expect(res2.body).toMatchObject<Partial<Bundle>>({ resourceType: 'Bundle', type: 'batch-response' });
+
+    const results = res2.body as Bundle;
+    expect(results.entry).toHaveLength(4);
+    expect(results.type).toStrictEqual('batch-response');
+    expect(results.entry?.map((e) => parseInt(e.response?.status ?? '', 10))).toStrictEqual([201, 201, 201, 201]);
   });
 });

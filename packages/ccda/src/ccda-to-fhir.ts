@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { createReference, generateId, isUUID, LOINC, UCUM } from '@medplum/core';
-import {
+import type {
   Address,
   AllergyIntolerance,
   AllergyIntoleranceReaction,
@@ -18,6 +20,7 @@ import {
   EncounterDiagnosis,
   Extension,
   Goal,
+  GoalTarget,
   HumanName,
   Identifier,
   Immunization,
@@ -33,22 +36,30 @@ import {
   PractitionerRole,
   Procedure,
   Reference,
+  RelatedPerson,
   Resource,
 } from '@medplum/fhirtypes';
 import { mapCcdaToFhirDate, mapCcdaToFhirDateTime } from './datetime';
 import {
+  OID_ALLERGIES_SECTION_ENTRIES_OPTIONAL,
+  OID_ALLERGIES_SECTION_ENTRIES_OPTIONAL_V2,
   OID_ALLERGIES_SECTION_ENTRIES_REQUIRED,
+  OID_ALLERGIES_SECTION_ENTRIES_REQUIRED_V2,
   OID_CARE_TEAMS_SECTION,
   OID_GOAL_OBSERVATION,
   OID_GOALS_SECTION,
   OID_HEALTH_CONCERNS_SECTION,
   OID_IMMUNIZATIONS_SECTION_ENTRIES_OPTIONAL,
   OID_IMMUNIZATIONS_SECTION_ENTRIES_REQUIRED,
+  OID_MEDICATION_FREE_TEXT_SIG,
   OID_MEDICATIONS_SECTION_ENTRIES_REQUIRED,
   OID_NOTES_SECTION,
   OID_PAYERS_SECTION,
   OID_PLAN_OF_CARE_SECTION,
+  OID_PROBLEMS_SECTION_ENTRIES_OPTIONAL,
   OID_PROBLEMS_SECTION_ENTRIES_REQUIRED,
+  OID_PROBLEMS_SECTION_V2_ENTRIES_OPTIONAL,
+  OID_PROBLEMS_SECTION_V2_ENTRIES_REQUIRED,
   OID_PROCEDURES_SECTION_ENTRIES_REQUIRED,
   OID_REASON_FOR_REFERRAL,
 } from './oids';
@@ -57,9 +68,9 @@ import {
   ADDRESS_USE_MAPPER,
   ALLERGY_CLINICAL_CODE_SYSTEM,
   ALLERGY_SEVERITY_MAPPER,
+  ALLERGY_STATUS_MAPPER,
   ALLERGY_VERIFICATION_CODE_SYSTEM,
   CCDA_NARRATIVE_REFERENCE_URL,
-  CCDA_TEMPLATE_CODE_SYSTEM,
   CLINICAL_CONDITION_CODE_SYSTEM,
   CONDITION_CATEGORY_CODE_SYSTEM,
   CONDITION_VER_STATUS_CODE_SYSTEM,
@@ -67,10 +78,14 @@ import {
   DIAGNOSIS_ROLE_CODE_SYSTEM,
   ENCOUNTER_STATUS_MAPPER,
   HUMAN_NAME_USE_MAPPER,
+  IMMUNIZATION_STATUS_MAPPER,
+  LOINC_SUMMARY_OF_EPISODE_NOTE,
+  mapCcdaCodeToCodeableConcept,
   mapCcdaSystemToFhir,
   MEDICATION_STATUS_MAPPER,
   OBSERVATION_CATEGORY_MAPPER,
   PARTICIPATION_CODE_SYSTEM,
+  PROBLEM_STATUS_MAPPER,
   PROCEDURE_STATUS_MAPPER,
   TELECOM_USE_MAPPER,
   US_CORE_CONDITION_URL,
@@ -78,7 +93,7 @@ import {
   US_CORE_MEDICATION_REQUEST_URL,
   US_CORE_RACE_URL,
 } from './systems';
-import {
+import type {
   Ccda,
   CcdaAct,
   CcdaAddr,
@@ -95,6 +110,7 @@ import {
   CcdaObservation,
   CcdaOrganizer,
   CcdaOrganizerComponent,
+  CcdaParticipant,
   CcdaPatientRole,
   CcdaPerformer,
   CcdaProcedure,
@@ -107,6 +123,10 @@ import {
 } from './types';
 import { convertToCompactXml } from './xml';
 
+export interface CcdaToFhirOptions {
+  ignoreUnsupportedSections?: boolean;
+}
+
 /**
  * Converts C-CDA documents to FHIR resources
  * Following Medplum TypeScript rules:
@@ -115,19 +135,22 @@ import { convertToCompactXml } from './xml';
  * - Adds proper metadata and timestamps
  *
  * @param ccda - The C-CDA document to convert
+ * @param options - Optional conversion options
  * @returns The converted FHIR resources
  */
-export function convertCcdaToFhir(ccda: Ccda): Bundle {
-  return new CcdaToFhirConverter(ccda).convert();
+export function convertCcdaToFhir(ccda: Ccda, options?: CcdaToFhirOptions): Bundle {
+  return new CcdaToFhirConverter(ccda, options).convert();
 }
 
 class CcdaToFhirConverter {
   private readonly ccda: Ccda;
+  private readonly options: CcdaToFhirOptions | undefined;
   private readonly resources: Resource[] = [];
   private patient?: Patient;
 
-  constructor(ccda: Ccda) {
+  constructor(ccda: Ccda, options?: CcdaToFhirOptions) {
     this.ccda = ccda;
+    this.options = options;
   }
 
   convert(): Bundle {
@@ -149,14 +172,14 @@ class CcdaToFhirConverter {
     const patientRole = this.ccda.recordTarget?.[0]?.patientRole;
     if (patientRole) {
       this.patient = this.createPatient(patientRole);
+      this.createRelatedPersons();
     }
   }
 
   private createPatient(patientRole: CcdaPatientRole): Patient {
     const patient = patientRole.patient;
     const extensions: Extension[] = [];
-
-    if (patient.raceCode && patient.raceCode.length > 0) {
+    if (patient.raceCode && patient.raceCode.length > 0 && !patient.raceCode[0]['@_nullFlavor']) {
       extensions.push({
         url: US_CORE_RACE_URL,
         extension: patient.raceCode.map((raceCode) => ({
@@ -166,7 +189,7 @@ class CcdaToFhirConverter {
       });
     }
 
-    if (patient.ethnicGroupCode && patient.ethnicGroupCode.length > 0) {
+    if (patient.ethnicGroupCode && patient.ethnicGroupCode.length > 0 && !patient.ethnicGroupCode[0]['@_nullFlavor']) {
       extensions.push({
         url: US_CORE_ETHNICITY_URL,
         extension: patient.ethnicGroupCode.map((ethnicGroupCode) => ({
@@ -186,6 +209,45 @@ class CcdaToFhirConverter {
       address: this.mapAddresses(patientRole.addr),
       telecom: this.mapTelecom(patientRole.telecom),
       extension: extensions.length > 0 ? extensions : undefined,
+    };
+  }
+
+  private createRelatedPersons(): void {
+    const participants = this.ccda.participant;
+    if (!participants) {
+      return;
+    }
+
+    for (const participant of participants) {
+      const relatedPerson = this.mapParticipantToRelatedPerson(participant);
+      if (relatedPerson) {
+        this.resources.push(relatedPerson);
+      }
+    }
+  }
+
+  private mapParticipantToRelatedPerson(participant: CcdaParticipant): RelatedPerson | undefined {
+    const patient = this.patient;
+    if (!patient) {
+      return undefined;
+    }
+
+    const associatedEntity = participant.associatedEntity;
+    if (!associatedEntity) {
+      return undefined;
+    }
+
+    const relationship = mapCcdaCodeToCodeableConcept(associatedEntity.code);
+
+    return {
+      resourceType: 'RelatedPerson',
+      id: this.mapId(associatedEntity.id),
+      patient: createReference(patient),
+      relationship: relationship ? [relationship] : undefined,
+      identifier: this.mapIdentifiers(associatedEntity.id),
+      name: this.mapCcdaNameArrayFhirHumanNameArray(associatedEntity.associatedPerson?.name),
+      address: this.mapAddresses(associatedEntity.addr),
+      telecom: this.mapTelecom(associatedEntity.telecom),
     };
   }
 
@@ -258,7 +320,7 @@ class CcdaToFhirConverter {
       return undefined;
     }
     return addresses?.map((addr) => ({
-      '@_use': addr['@_use'] ? ADDRESS_USE_MAPPER.mapCcdaToFhir(addr['@_use']) : undefined,
+      use: addr['@_use'] ? ADDRESS_USE_MAPPER.mapCcdaToFhir(addr['@_use']) : undefined,
       line: addr.streetAddressLine,
       city: addr.city,
       state: addr.state,
@@ -272,7 +334,7 @@ class CcdaToFhirConverter {
       return undefined;
     }
     return telecoms?.map((tel) => ({
-      '@_use': tel['@_use'] ? TELECOM_USE_MAPPER.mapCcdaToFhir(tel['@_use']) : undefined,
+      use: tel['@_use'] ? TELECOM_USE_MAPPER.mapCcdaToFhir(tel['@_use']) : undefined,
       system: this.getTelecomSystem(tel['@_value']),
       value: this.getTelecomValue(tel['@_value']),
     }));
@@ -305,7 +367,7 @@ class CcdaToFhirConverter {
       status: 'final',
       type: this.ccda.code
         ? (this.mapCode(this.ccda.code) as CodeableConcept)
-        : { coding: [{ system: LOINC, code: '34133-9' }] },
+        : { coding: [{ system: LOINC, code: LOINC_SUMMARY_OF_EPISODE_NOTE }] },
       confidentiality: this.ccda.confidentialityCode?.['@_code'] as Composition['confidentiality'],
       author: this.ccda.author?.[0]
         ? [
@@ -370,8 +432,14 @@ class CcdaToFhirConverter {
     const templateId = section.templateId[0]['@_root'];
     switch (templateId) {
       case OID_ALLERGIES_SECTION_ENTRIES_REQUIRED:
+      case OID_ALLERGIES_SECTION_ENTRIES_OPTIONAL:
+      case OID_ALLERGIES_SECTION_ENTRIES_REQUIRED_V2:
+      case OID_ALLERGIES_SECTION_ENTRIES_OPTIONAL_V2:
         return this.processAllergyIntoleranceAct(act);
       case OID_PROBLEMS_SECTION_ENTRIES_REQUIRED:
+      case OID_PROBLEMS_SECTION_ENTRIES_OPTIONAL:
+      case OID_PROBLEMS_SECTION_V2_ENTRIES_REQUIRED:
+      case OID_PROBLEMS_SECTION_V2_ENTRIES_OPTIONAL:
         return this.processConditionAct(act);
       case OID_PLAN_OF_CARE_SECTION:
         return this.processCarePlanAct(act);
@@ -389,6 +457,9 @@ class CcdaToFhirConverter {
         // This is part of USCDI v3, which is optional, and not yet implemented
         return undefined;
       default:
+        if (this.options?.ignoreUnsupportedSections) {
+          return undefined;
+        }
         throw new Error('Unhandled act templateId: ' + templateId);
     }
   }
@@ -458,7 +529,7 @@ class CcdaToFhirConverter {
         coding: [
           {
             system: CLINICAL_CONDITION_CODE_SYSTEM,
-            code: this.mapStatus(act.statusCode['@_code']),
+            code: PROBLEM_STATUS_MAPPER.mapCcdaToFhirWithDefault(act.statusCode?.['@_code'], 'active'),
           },
         ],
       },
@@ -500,7 +571,7 @@ class CcdaToFhirConverter {
       resourceType: 'CarePlan',
       id: this.mapId(act.id),
       identifier: this.mapIdentifiers(act.id),
-      status: 'active',
+      status: 'completed',
       intent: 'plan',
       title: 'CARE PLAN',
       category: act.code ? [this.mapCode(act.code) as CodeableConcept] : undefined,
@@ -541,6 +612,9 @@ class CcdaToFhirConverter {
       case OID_IMMUNIZATIONS_SECTION_ENTRIES_REQUIRED:
         return this.processImmunizationSubstanceAdministration(substanceAdmin);
       default:
+        if (this.options?.ignoreUnsupportedSections) {
+          return undefined;
+        }
         throw new Error('Unhandled substance administration templateId: ' + templateId);
     }
   }
@@ -551,6 +625,9 @@ class CcdaToFhirConverter {
     const routeCode = substanceAdmin.routeCode;
     const doseQuantity = substanceAdmin.doseQuantity;
     const manufacturerOrg = substanceAdmin.consumable?.manufacturedProduct?.[0]?.manufacturerOrganization?.[0];
+    const instructions = substanceAdmin.entryRelationship?.find(
+      (rel) => rel.substanceAdministration?.[0]?.templateId?.[0]?.['@_root'] === OID_MEDICATION_FREE_TEXT_SIG
+    )?.substanceAdministration?.[0];
 
     let medication: Medication | undefined = undefined;
     let medicationCodeableConcept: CodeableConcept | undefined = undefined;
@@ -588,6 +665,7 @@ class CcdaToFhirConverter {
       meta: {
         profile: [US_CORE_MEDICATION_REQUEST_URL],
       },
+      extension: this.mapTextReference(substanceAdmin.text),
       status: MEDICATION_STATUS_MAPPER.mapCcdaToFhirWithDefault(substanceAdmin.statusCode?.['@_code'], 'active'),
       intent: 'order',
       medicationReference: medication ? { reference: '#med-' + cdaId } : undefined,
@@ -604,13 +682,16 @@ class CcdaToFhirConverter {
         : undefined,
       dosageInstruction: [
         {
-          text: substanceAdmin.text?.reference?.['@_value'],
-          extension: this.mapTextReference(substanceAdmin.text),
+          text: typeof substanceAdmin.text === 'string' ? substanceAdmin.text : undefined,
+          extension: this.mapTextReference(instructions?.text),
           route: routeCode ? this.mapCode(routeCode) : undefined,
           timing: {
-            repeat: {
-              when: ['HS'],
-            },
+            repeat: substanceAdmin.effectiveTime?.[1]?.period
+              ? {
+                  period: Number(substanceAdmin.effectiveTime?.[1]?.period['@_value']),
+                  periodUnit: substanceAdmin.effectiveTime?.[1]?.period['@_unit'],
+                }
+              : undefined,
           },
           doseAndRate: doseQuantity
             ? [
@@ -641,7 +722,7 @@ class CcdaToFhirConverter {
       resourceType: 'Immunization',
       id: this.mapId(substanceAdmin.id),
       identifier: this.mapIdentifiers(substanceAdmin.id),
-      status: 'completed',
+      status: IMMUNIZATION_STATUS_MAPPER.mapCcdaToFhirWithDefault(substanceAdmin.statusCode?.['@_code'], 'completed'),
       vaccineCode: this.mapCode(
         consumable.manufacturedProduct?.[0]?.manufacturedMaterial?.[0]?.code?.[0]
       ) as CodeableConcept,
@@ -700,6 +781,9 @@ class CcdaToFhirConverter {
     if (effectiveTime?.['@_value']) {
       return mapCcdaToFhirDateTime(effectiveTime['@_value']);
     }
+    if (effectiveTime?.low?.['@_value']) {
+      return mapCcdaToFhirDateTime(effectiveTime.low['@_value']);
+    }
     return undefined;
   }
 
@@ -745,22 +829,12 @@ class CcdaToFhirConverter {
     return value.replace(/^(tel:|mailto:)/, '');
   }
 
-  private mapStatus(status: string): string {
-    const map: { [key: string]: string } = {
-      active: 'active',
-      suspended: 'inactive',
-      aborted: 'inactive',
-      completed: 'resolved',
-    };
-    return map[status] ?? 'active';
-  }
-
   private mapCode(code: CcdaCode | undefined): CodeableConcept | undefined {
     if (!code) {
       return undefined;
     }
 
-    return {
+    const result = {
       coding: [
         {
           system: mapCcdaSystemToFhir(code['@_codeSystem']),
@@ -768,9 +842,20 @@ class CcdaToFhirConverter {
           display: code['@_displayName'],
         },
       ],
-
       text: code['@_displayName'],
     };
+
+    if (code.translation) {
+      for (const translation of code.translation) {
+        result.coding.push({
+          system: mapCcdaSystemToFhir(translation['@_codeSystem']),
+          code: translation['@_code'],
+          display: translation['@_displayName'],
+        });
+      }
+    }
+
+    return result;
   }
 
   private mapCodeToCoding(code: CcdaCode | undefined): Coding | undefined {
@@ -790,7 +875,7 @@ class CcdaToFhirConverter {
       coding: [
         {
           system: ALLERGY_CLINICAL_CODE_SYSTEM,
-          code: this.mapStatus(act.statusCode['@_code']),
+          code: ALLERGY_STATUS_MAPPER.mapCcdaToFhirWithDefault(act.statusCode?.['@_code'], 'active'),
         },
       ],
     };
@@ -1038,26 +1123,46 @@ class CcdaToFhirConverter {
   }
 
   private processGoalObservation(observation: CcdaObservation): Goal {
+    const category: CodeableConcept[] = [];
+    if (observation.code) {
+      category.push(this.mapCode(observation.code) as CodeableConcept);
+    }
+
+    const target: GoalTarget[] = [];
+
+    let description: CodeableConcept | undefined = undefined;
+    const ccdaValue = observation.value;
+    if (ccdaValue) {
+      const type = ccdaValue['@_xsi:type'];
+      if (type === 'CD') {
+        description = mapCcdaCodeToCodeableConcept(ccdaValue);
+      } else if (type === 'ST') {
+        description = { text: ccdaValue['#text'] ?? '' };
+      }
+    }
+
+    if (observation.entryRelationship) {
+      for (const entryRelationship of observation.entryRelationship) {
+        target.push({
+          measure: this.mapCode(entryRelationship.act?.[0]?.code) as CodeableConcept,
+          detailCodeableConcept: this.mapCode(entryRelationship.act?.[0]?.code) as CodeableConcept,
+          dueDate: mapCcdaToFhirDateTime(entryRelationship.act?.[0]?.effectiveTime?.[0]?.low?.['@_value']),
+        });
+      }
+    }
+
     const result: Goal = {
       resourceType: 'Goal',
       id: this.mapId(observation.id),
+      extension: this.mapTextReference(observation.text),
       identifier: this.mapIdentifiers(observation.id),
       lifecycleStatus: this.mapGoalLifecycleStatus(observation),
-      description: this.mapCode(observation.code) as CodeableConcept,
+      category,
+      description: description ?? { text: 'Unknown goal' },
       subject: createReference(this.patient as Patient),
       startDate: mapCcdaToFhirDate(observation.effectiveTime?.[0]?.['@_value']),
-      // note: this.mapNote(observation.text),
+      target,
     };
-
-    result.target = observation.entryRelationship?.map((entryRelationship) => {
-      return {
-        measure: this.mapCode(entryRelationship.act?.[0]?.code) as CodeableConcept,
-        detailCodeableConcept: this.mapCode(entryRelationship.act?.[0]?.code) as CodeableConcept,
-        dueDate: mapCcdaToFhirDateTime(entryRelationship.act?.[0]?.effectiveTime?.[0]?.low?.['@_value']),
-      };
-    });
-
-    result.extension = this.mapTextReference(observation.text);
 
     return result;
   }
@@ -1115,6 +1220,10 @@ class CcdaToFhirConverter {
           result.valueString = observation.value['#text'] ?? '';
           break;
 
+        case 'INT': // Integer
+          result.valueInteger = observation.value['@_value'] ? parseInt(observation.value['@_value'], 10) : undefined;
+          break;
+
         default:
           console.warn(`Unhandled observation value type: ${observation.value['@_xsi:type']}`);
       }
@@ -1125,6 +1234,24 @@ class CcdaToFhirConverter {
     }
 
     result.extension = this.mapTextReference(observation.text);
+
+    // Look for child observations
+    const relationships = observation.entryRelationship;
+    if (relationships) {
+      for (const relationship of relationships) {
+        const childObservation = relationship.observation;
+        if (childObservation) {
+          for (const child of childObservation) {
+            const childResource = this.processVitalsObservation(child);
+            this.resources.push(childResource);
+            if (!result.hasMember) {
+              result.hasMember = [];
+            }
+            result.hasMember.push(createReference(childResource));
+          }
+        }
+      }
+    }
 
     return result;
   }
@@ -1145,18 +1272,6 @@ class CcdaToFhirConverter {
         codes.add(category.coding[0].code);
         result.push(category);
       }
-    }
-
-    for (const templateId of templateIds) {
-      result.push({
-        coding: [
-          {
-            system: CCDA_TEMPLATE_CODE_SYSTEM,
-            code: templateId['@_root'],
-            version: templateId['@_extension'],
-          },
-        ],
-      });
     }
 
     return Array.from(result.values());
@@ -1293,10 +1408,12 @@ class CcdaToFhirConverter {
       resourceType: 'Procedure',
       id: this.mapId(procedure.id),
       identifier: this.mapIdentifiers(procedure.id),
-      status: PROCEDURE_STATUS_MAPPER.mapCcdaToFhirWithDefault(procedure.statusCode?.['@_code'], 'completed'),
+      status: PROCEDURE_STATUS_MAPPER.mapCcdaToFhirWithDefault(
+        procedure.statusCode?.['@_code'],
+        'completed'
+      ) as Procedure['status'],
       code: this.mapCode(procedure.code),
       subject: createReference(this.patient as Patient),
-      performedDateTime: this.mapEffectiveTimeToDateTime(procedure.effectiveTime?.[0]),
       performedPeriod: this.mapEffectiveTimeToPeriod(procedure.effectiveTime?.[0]),
       bodySite: procedure.targetSiteCode ? [this.mapCode(procedure.targetSiteCode) as CodeableConcept] : undefined,
       extension: this.mapTextReference(procedure.text),
@@ -1305,7 +1422,11 @@ class CcdaToFhirConverter {
     return result;
   }
 
-  private mapTextReference(text: CcdaText | undefined): Extension[] | undefined {
+  private mapTextReference(text: string | CcdaText | undefined): Extension[] | undefined {
+    if (!text || typeof text !== 'object') {
+      return undefined;
+    }
+
     if (!text?.reference?.['@_value']) {
       return undefined;
     }

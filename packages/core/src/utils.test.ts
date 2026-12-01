@@ -1,4 +1,6 @@
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type {
   Attachment,
   Bundle,
   CodeableConcept,
@@ -12,8 +14,8 @@ import {
 import { ContentType } from './contenttype';
 import { OperationOutcomeError } from './outcomes';
 import { PropertyType } from './types';
+import type { ResourceWithCode } from './utils';
 import {
-  ResourceWithCode,
   addProfileToResource,
   arrayBufferToBase64,
   arrayBufferToHex,
@@ -25,8 +27,11 @@ import {
   deepClone,
   deepEquals,
   deepIncludes,
+  escapeHtml,
+  findCodeBySystem,
   findObservationInterval,
   findObservationReferenceRange,
+  findObservationReferenceRanges,
   findResourceByCode,
   flatMapFilter,
   getAllQuestionnaireAnswers,
@@ -65,6 +70,7 @@ import {
   sortStringArray,
   splitN,
   stringify,
+  trimTrailingEmptyElements,
 } from './utils';
 
 if (typeof btoa === 'undefined') {
@@ -261,6 +267,16 @@ describe('Core Utils', () => {
 
     expect(isEmpty(input)).toBe(emptyExpected);
     expect(isPopulated(input)).toBe(populatedExpected);
+  });
+
+  test('trimTrailingEmptyElements', () => {
+    expect(trimTrailingEmptyElements(undefined)).toBeUndefined();
+    expect(trimTrailingEmptyElements([])).toBeUndefined();
+    expect(trimTrailingEmptyElements([null, undefined, ''])).toBeUndefined();
+    expect(trimTrailingEmptyElements([1, 2, 3])).toStrictEqual([1, 2, 3]);
+    expect(trimTrailingEmptyElements([1, 2, 3, null, undefined, ''])).toStrictEqual([1, 2, 3]);
+    expect(trimTrailingEmptyElements([1, 2, 3, 0])).toStrictEqual([1, 2, 3, 0]);
+    expect(trimTrailingEmptyElements([1, null, 2, null])).toStrictEqual([1, null, 2]);
   });
 
   test('getImageSrc', () => {
@@ -675,6 +691,9 @@ describe('Core Utils', () => {
 
     // Make sure we preserve "false", even though falsy
     expect(stringify({ low: false, high: true })).toStrictEqual('{"low":false,"high":true}');
+
+    // empty objects within arrays should be translated to null, but NOT removed
+    expect(stringify({ address: [{}, { use: 'home' }, {}] })).toStrictEqual('{"address":[null,{"use":"home"},null]}');
   });
 
   test('Deep equals', () => {
@@ -816,6 +835,21 @@ describe('Core Utils', () => {
     expect(output).not.toBe(input);
 
     expect(deepClone(undefined)).toBeUndefined();
+  });
+
+  test('findCodeBySystem', () => {
+    const categories: CodeableConcept[] = [
+      {},
+      { text: 'test' },
+      { coding: [{ system: 'x', code: '1' }] },
+      { coding: [{ system: 'y', code: '2' }] },
+      { coding: [{ system: 'x', code: '3' }] },
+    ];
+    expect(findCodeBySystem(undefined, 'x')).toBeUndefined();
+    expect(findCodeBySystem([], 'x')).toBeUndefined();
+    expect(findCodeBySystem(categories, 'x')).toStrictEqual('1');
+    expect(findCodeBySystem(categories, 'y')).toStrictEqual('2');
+    expect(findCodeBySystem(categories, 'z')).toStrictEqual(undefined);
   });
 
   test('Capitalize', () => {
@@ -1079,6 +1113,12 @@ describe('Core Utils', () => {
     expect(findObservationReferenceRange(def, homer, ['N'])?.range?.low?.value).toBe(7);
     expect(findObservationReferenceRange(def, marge, ['N'])?.range?.low?.value).toBe(7);
     expect(findObservationReferenceRange(def, bart, ['N'])?.range?.low?.value).toBe(3);
+
+    expect(findObservationReferenceRanges(def, homer)).toHaveLength(2);
+    expect(findObservationReferenceRanges(def, marge)).toHaveLength(2);
+    expect(findObservationReferenceRanges(def, bart)).toHaveLength(2);
+
+    expect(findObservationReferenceRanges(def, { resourceType: 'Patient' })).toHaveLength(0);
   });
 
   test('preciseRound', () => {
@@ -1589,7 +1629,7 @@ describe('flatMapFilter', () => {
 
   test('flattens nested arrays', () => {
     const input = [1, 2, 3];
-    expect(flatMapFilter(input, (x) => (x % 2 !== 1 ? [x, [x, x]] : undefined))).toStrictEqual([2, 2, 2]);
+    expect(flatMapFilter(input, (x) => (x % 2 !== 1 ? [x, x] : x))).toStrictEqual([1, 2, 2, 3]);
   });
 });
 
@@ -1605,4 +1645,18 @@ describe('singularize', () => {
     expect(singularize([false])).toStrictEqual(false);
     expect(singularize([])).toBeUndefined();
   });
+});
+
+describe('escapeHtml', () => {
+  test('Escapes &', () => expect(escapeHtml('&')).toStrictEqual('&amp;'));
+  test('Escapes <', () => expect(escapeHtml('<')).toStrictEqual('&lt;'));
+  test('Escapes >', () => expect(escapeHtml('>')).toStrictEqual('&gt;'));
+  test('Escapes "', () => expect(escapeHtml('"')).toStrictEqual('&quot;'));
+  test('Escapes “', () => expect(escapeHtml('“')).toStrictEqual('&ldquo;'));
+  test('Escapes ”', () => expect(escapeHtml('”')).toStrictEqual('&rdquo;'));
+  test('Escapes ‘', () => expect(escapeHtml('‘')).toStrictEqual('&lsquo;'));
+  test('Escapes ’', () => expect(escapeHtml('’')).toStrictEqual('&rsquo;'));
+  test('Escapes …', () => expect(escapeHtml('…')).toStrictEqual('&hellip;'));
+
+  test('Escapes tag', () => expect(escapeHtml('<foo>')).toStrictEqual('&lt;foo&gt;'));
 });

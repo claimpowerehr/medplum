@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 /*
  * This is a generated file
  * Do not edit manually.
@@ -168,9 +170,15 @@ export interface AccessPolicyResource {
   criteria?: string;
 
   /**
-   * Optional flag to indicate that the resource type is read-only.
+   * @deprecated Use AccessPolicy.resource.interaction = ['search', 'read',
+   * 'vread', 'history']
    */
   readonly?: boolean;
+
+  /**
+   * Permitted FHIR interactions with this resource type
+   */
+  interaction?: ('read' | 'vread' | 'update' | 'delete' | 'history' | 'create' | 'search')[];
 
   /**
    * Optional list of hidden fields.  Hidden fields are not readable or

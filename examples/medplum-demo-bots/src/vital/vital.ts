@@ -1,5 +1,13 @@
-import { BotEvent, MedplumClient } from '@medplum/core';
-import { ProjectSetting, Questionnaire, QuestionnaireItem, QuestionnaireItemAnswerOption } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { isObject } from '@medplum/core';
+import type { BotEvent, MedplumClient } from '@medplum/core';
+import type {
+  ProjectSetting,
+  Questionnaire,
+  QuestionnaireItem,
+  QuestionnaireItemAnswerOption,
+} from '@medplum/fhirtypes';
 
 type GetLabTestEvent = {
   endpoint: 'get_lab_tests';
@@ -38,9 +46,9 @@ type Event = GetLabTestEvent | GetLabEvent | GetMarkersEvent | GetAoEQuestionnai
  */
 export async function handler(
   medplum: MedplumClient,
-  event: BotEvent
+  event: BotEvent<Event>
 ): Promise<LabTest[] | Lab[] | Marker[] | Questionnaire | undefined> {
-  if (typeof event.input !== 'object' || !('endpoint' in event.input)) {
+  if (!isObject(event.input)) {
     return undefined;
   }
 

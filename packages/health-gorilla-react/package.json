@@ -1,6 +1,6 @@
 {
   "name": "@medplum/health-gorilla-react",
-  "version": "3.3.1",
+  "version": "4.5.2",
   "description": "Medplum Health Gorilla React SDK",
   "keywords": [
     "medplum",
@@ -54,37 +54,37 @@
     "build": "npm run clean && tsc --project tsconfig.build.json && node esbuild.mjs && npm run api-extractor",
     "clean": "rimraf dist",
     "lint": "eslint src/",
+    "lint:fix": "eslint src/ --fix",
     "test": "vitest run",
     "test:watch": "vitest watch"
   },
   "devDependencies": {
-    "@medplum/core": "3.3.1",
-    "@medplum/definitions": "3.3.1",
-    "@medplum/fhirtypes": "3.3.1",
-    "@medplum/health-gorilla-core": "3.3.1",
-    "@medplum/mock": "3.3.1",
-    "@medplum/react": "3.3.1",
-    "@testing-library/jest-dom": "6.6.3",
-    "@testing-library/react": "16.2.0",
-    "@types/node": "20.17.17",
-    "@types/react": "18.3.12",
-    "@types/react-dom": "18.3.1",
-    "@vitejs/plugin-react": "4.3.4",
-    "jsdom": "26.0.0",
-    "react": "18.2.0",
-    "react-dom": "18.2.0",
-    "react-router-dom": "6.28.0",
-    "rimraf": "5.0.9",
-    "vitest": "3.0.5"
+    "@medplum/core": "4.5.2",
+    "@medplum/definitions": "4.5.2",
+    "@medplum/fhirtypes": "4.5.2",
+    "@medplum/health-gorilla-core": "4.5.2",
+    "@medplum/mock": "4.5.2",
+    "@medplum/react": "4.5.2",
+    "@testing-library/jest-dom": "6.9.1",
+    "@testing-library/react": "16.3.0",
+    "@types/node": "20.19.23",
+    "@types/react": "19.2.2",
+    "@types/react-dom": "19.2.2",
+    "@vitejs/plugin-react": "5.1.0",
+    "jsdom": "27.0.1",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-router": "7.9.4",
+    "vitest": "4.0.3"
   },
   "peerDependencies": {
-    "@medplum/core": "3.3.1",
-    "@medplum/fhirtypes": "3.3.1",
-    "@medplum/health-gorilla-core": "3.3.1",
-    "@medplum/react": "3.3.1",
-    "react": "^18.0.0"
+    "@medplum/core": "4.5.2",
+    "@medplum/fhirtypes": "4.5.2",
+    "@medplum/health-gorilla-core": "4.5.2",
+    "@medplum/react": "4.5.2",
+    "react": "^18.0.0 || ^19.0.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": "^20.19.0 || >=22.12.0"
   }
 }

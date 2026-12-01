@@ -1,8 +1,9 @@
-import { ProjectMembership } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ProjectMembership } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
-import { act } from 'react-dom/test-utils';
-import { fireEvent, render, screen } from '../test-utils/render';
+import { act, fireEvent, render, screen } from '../test-utils/render';
 import { ChooseProfileForm } from './ChooseProfileForm';
 
 describe('ChooseProfileForm', () => {

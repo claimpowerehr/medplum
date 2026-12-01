@@ -1,7 +1,9 @@
-import { Bundle, Questionnaire, QuestionnaireResponse } from '@medplum/fhirtypes';
-import { getMissingRequiredQuestionnaireItems, questionnaireItemIterator } from './aoe';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { indexStructureDefinitionBundle } from '@medplum/core';
 import { readJson } from '@medplum/definitions';
+import type { Bundle, Questionnaire, QuestionnaireResponse } from '@medplum/fhirtypes';
+import { getMissingRequiredQuestionnaireItems, questionnaireItemIterator } from './aoe';
 
 const AoeTestingLinkIds = [
   'date',

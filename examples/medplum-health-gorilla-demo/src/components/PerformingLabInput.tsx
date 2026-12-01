@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { getDisplayString, getReferenceString } from '@medplum/core';
-import { Patient, Resource } from '@medplum/fhirtypes';
-import { LabOrderInputErrors, LabOrganization } from '@medplum/health-gorilla-core';
+import type { Patient, Resource } from '@medplum/fhirtypes';
+import type { LabOrderInputErrors, LabOrganization } from '@medplum/health-gorilla-core';
 import { useHealthGorillaLabOrderContext } from '@medplum/health-gorilla-react';
-import { AsyncAutocomplete, AsyncAutocompleteOption } from '@medplum/react';
+import { AsyncAutocomplete } from '@medplum/react';
+import type { AsyncAutocompleteOption } from '@medplum/react';
+import type { JSX } from 'react';
 
 export type PractitionerInputProps = {
   patient: Patient | undefined;
@@ -33,7 +37,7 @@ export function PerformingLabInput({ patient, error }: PractitionerInputProps): 
 
 function resourceToOption<T extends Resource>(resource: T): AsyncAutocompleteOption<T> {
   return {
-    value: getReferenceString(resource),
+    value: getReferenceString(resource) ?? '',
     label: getDisplayString(resource),
     resource,
   };

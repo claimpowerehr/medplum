@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 
-set -xe
-
-TAG=''
-if [ ! -z "$1" ]; then
-  TAG="--tag $1"
-fi
-
 PACKAGES=(
+  "agent"
   "app"
   "bot-layer"
   "ccda"
   "cdk"
   "cli"
+  "cli-wrapper"
   "core"
   "create-medplum"
   "definitions"
@@ -31,6 +26,8 @@ PACKAGES=(
 for package in ${PACKAGES[@]}; do
   echo "Publish $package"
   pushd packages/$package
-  npm publish --provenance --access public $TAG
+  cp ../../LICENSE.txt .
+  cp ../../NOTICE .
+  npm publish --provenance --access public
   popd
 done

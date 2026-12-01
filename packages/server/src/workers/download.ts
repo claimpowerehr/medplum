@@ -1,16 +1,20 @@
-import { arrayify, crawlResource, isGone, normalizeOperationOutcome, TypedValue } from '@medplum/core';
-import { Attachment, Binary, Meta, Resource, ResourceType } from '@medplum/fhirtypes';
-import { Job, Queue, QueueBaseOptions, Worker } from 'bullmq';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { BackgroundJobContext, TypedValue, WithId } from '@medplum/core';
+import { arrayify, crawlTypedValue, isGone, normalizeOperationOutcome, toTypedValue } from '@medplum/core';
+import type { Attachment, Binary, Meta, Project, Resource, ResourceType } from '@medplum/fhirtypes';
+import type { Job, QueueBaseOptions } from 'bullmq';
+import { Queue, Worker } from 'bullmq';
 import fetch from 'node-fetch';
-import { Readable } from 'stream';
+import type { Readable } from 'stream';
 import { getConfig } from '../config/loader';
-import { MedplumServerConfig } from '../config/types';
 import { tryGetRequestContext, tryRunInRequestContext } from '../context';
 import { getSystemRepo } from '../fhir/repo';
-import { getBinaryStorage } from '../fhir/storage';
 import { getLogger, globalLogger } from '../logger';
-import { reconnectOnError } from '../redis';
+import { getBinaryStorage } from '../storage/loader';
 import { parseTraceparent } from '../traceparent';
+import type { WorkerInitializer } from './utils';
+import { queueRegistry } from './utils';
 
 /*
  * The download worker inspects resources,
@@ -33,21 +37,13 @@ export interface DownloadJobData {
 
 const queueName = 'DownloadQueue';
 const jobName = 'DownloadJobData';
-let queue: Queue<DownloadJobData> | undefined = undefined;
-let worker: Worker<DownloadJobData> | undefined = undefined;
 
-/**
- * Initializes the download worker.
- * Sets up the BullMQ job queue.
- * Sets up the BullMQ worker.
- * @param config - The Medplum server config to use.
- */
-export function initDownloadWorker(config: MedplumServerConfig): void {
+export const initDownloadWorker: WorkerInitializer = (config) => {
   const defaultOptions: QueueBaseOptions = {
-    connection: { ...config.redis, reconnectOnError },
+    connection: config.redis,
   };
 
-  queue = new Queue<DownloadJobData>(queueName, {
+  const queue = new Queue<DownloadJobData>(queueName, {
     ...defaultOptions,
     defaultJobOptions: {
       attempts: 3,
@@ -58,7 +54,7 @@ export function initDownloadWorker(config: MedplumServerConfig): void {
     },
   });
 
-  worker = new Worker<DownloadJobData>(
+  const worker = new Worker<DownloadJobData>(
     queueName,
     (job) => tryRunInRequestContext(job.data.requestId, job.data.traceId, () => execDownloadJob(job)),
     {
@@ -68,24 +64,9 @@ export function initDownloadWorker(config: MedplumServerConfig): void {
   );
   worker.on('completed', (job) => globalLogger.info(`Completed job ${job.id} successfully`));
   worker.on('failed', (job, err) => globalLogger.info(`Failed job ${job?.id} with ${err}`));
-}
 
-/**
- * Shuts down the download worker.
- * Closes the BullMQ job queue.
- * Closes the BullMQ worker.
- */
-export async function closeDownloadWorker(): Promise<void> {
-  if (worker) {
-    await worker.close();
-    worker = undefined;
-  }
-
-  if (queue) {
-    await queue.close();
-    queue = undefined;
-  }
-}
+  return { queue, worker, name: queueName };
+};
 
 /**
  * Returns the download queue instance.
@@ -93,7 +74,7 @@ export async function closeDownloadWorker(): Promise<void> {
  * @returns The download queue (if available).
  */
 export function getDownloadQueue(): Queue<DownloadJobData> | undefined {
-  return queue;
+  return queueRegistry.get(queueName);
 }
 
 /**
@@ -109,19 +90,30 @@ export function getDownloadQueue(): Queue<DownloadJobData> | undefined {
  * The only purpose of the job is to make the outbound HTTP request,
  * not to re-evaluate the download.
  * @param resource - The resource that was created or updated.
+ * @param context - The background job context.
  */
-export async function addDownloadJobs(resource: Resource): Promise<void> {
+export async function addDownloadJobs(resource: WithId<Resource>, context: BackgroundJobContext): Promise<void> {
+  if (!getConfig().autoDownloadEnabled) {
+    return;
+  }
+
+  const project = context?.project;
+  if (!project) {
+    return;
+  }
+
   const ctx = tryGetRequestContext();
   for (const attachment of getAttachments(resource)) {
-    if (isExternalUrl(attachment.url)) {
-      await addDownloadJobData({
-        resourceType: resource.resourceType,
-        id: resource.id as string,
-        url: attachment.url,
-        requestId: ctx?.requestId,
-        traceId: ctx?.traceId,
-      });
+    if (!isExternalUrl(attachment.url) || !isUrlAllowedByProject(project, attachment.url)) {
+      continue;
     }
+    await addDownloadJobData({
+      resourceType: resource.resourceType,
+      id: resource.id,
+      url: attachment.url,
+      requestId: ctx?.requestId,
+      traceId: ctx?.traceId,
+    });
   }
 }
 
@@ -138,6 +130,7 @@ export async function addDownloadJobs(resource: Resource): Promise<void> {
 function isExternalUrl(url: string | undefined): url is string {
   return !!(
     url &&
+    url.startsWith('https://') &&
     !url.startsWith(getConfig().baseUrl + 'fhir/R4/Binary/') &&
     !url.startsWith(getConfig().storageBaseUrl) &&
     !url.startsWith('Binary/')
@@ -145,10 +138,40 @@ function isExternalUrl(url: string | undefined): url is string {
 }
 
 /**
+ * Determines if a URL is allowed for auto-download.
+ * @param project - The project settings.
+ * @param url - The URL to check.
+ * @returns True if the URL is allowed for auto-download.
+ */
+function isUrlAllowedByProject(project: Project, url: string): boolean {
+  if (project.setting?.find((s) => s.name === 'autoDownloadEnabled')?.valueBoolean === false) {
+    // If the project has auto-download disabled, then ignore all URLs.
+    return false;
+  }
+
+  const allowedUrlPrefixes =
+    project.setting?.find((s) => s.name === 'autoDownloadAllowedUrlPrefixes')?.valueString?.split(',') ?? [];
+  if (allowedUrlPrefixes.length > 0 && !allowedUrlPrefixes.some((prefix) => url.startsWith(prefix))) {
+    // If allowed URLs are specified and the URL does not match an allowed prefix, then ignore it.
+    return false;
+  }
+
+  const ignoredUrlPrefixes =
+    project.setting?.find((s) => s.name === 'autoDownloadIgnoredUrlPrefixes')?.valueString?.split(',') ?? [];
+  if (ignoredUrlPrefixes.some((prefix) => url.startsWith(prefix))) {
+    // If the URL matches an ignored prefix, then ignore it.
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Adds a download job to the queue.
  * @param job - The download job details.
  */
 async function addDownloadJobData(job: DownloadJobData): Promise<void> {
+  const queue = getDownloadQueue();
   if (queue) {
     await queue.add(jobName, job);
   }
@@ -177,6 +200,16 @@ export async function execDownloadJob<T extends Resource = Resource>(job: Job<Do
 
   if (!JSON.stringify(resource).includes(url)) {
     // If the resource no longer includes the URL, then stop processing it.
+    return;
+  }
+
+  const projectId = resource.meta?.project;
+  if (!projectId) {
+    return;
+  }
+
+  const project = await systemRepo.readResource<Project>('Project', projectId);
+  if (!isUrlAllowedByProject(project, url)) {
     return;
   }
 
@@ -224,15 +257,15 @@ export async function execDownloadJob<T extends Resource = Resource>(job: Job<Do
     (updated.meta as Meta).author = { reference: 'system' };
     await systemRepo.updateResource(updated);
     log.info('Downloaded content successfully');
-  } catch (ex) {
-    log.info('Download exception: ' + ex);
+  } catch (ex: any) {
+    log.info('Download exception: ' + ex, ex);
     throw ex;
   }
 }
 
 function getAttachments(resource: Resource): Attachment[] {
   const attachments: Attachment[] = [];
-  crawlResource(resource, {
+  crawlTypedValue(toTypedValue(resource), {
     visitProperty: (_parent, _key, _path, propertyValues) => {
       for (const propertyValue of propertyValues) {
         if (propertyValue) {

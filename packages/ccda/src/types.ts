@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 export interface Ccda {
   id?: CcdaId[];
   realmCode: CcdaRealmCode;
@@ -8,6 +10,8 @@ export interface Ccda {
   author?: CcdaAuthor[];
   effectiveTime?: CcdaEffectiveTime[];
   custodian?: CcdaCustodian;
+  informationRecipient?: CcdaInformationRecipient;
+  participant?: CcdaParticipant[];
   documentationOf?: CcdaDocumentationOf;
   title?: string;
   code?: CcdaCode;
@@ -45,18 +49,19 @@ export interface CcdaPatient {
   administrativeGenderCode?: CcdaCode;
   birthTime?: CcdaTimeStamp;
   raceCode?: CcdaCode[];
+  'sdtc:raceCode'?: CcdaCode[];
   ethnicGroupCode?: CcdaCode[];
   languageCommunication?: CcdaLanguageCommunication[];
 }
 
 export interface CcdaTelecom {
-  '@_use'?: 'HP' | 'WP';
+  '@_use'?: 'HP' | 'WP' | 'MC';
   '@_value'?: string;
   '@_nullFlavor'?: 'UNK';
 }
 
 export interface CcdaName {
-  '@_use'?: 'ANON' | 'C' | 'L' | 'M' | 'N' | 'TEMP';
+  '@_use'?: 'ANON' | 'C' | 'L' | 'P' | 'TEMP';
   family?: string;
   given?: string[];
   suffix?: string[];
@@ -81,7 +86,8 @@ export interface CcdaSection {
   code?: CcdaCode;
   title?: string;
   text?: CcdaNarrative | string;
-  entry: CcdaEntry[];
+  author?: CcdaAuthor[];
+  entry?: CcdaEntry[];
 }
 
 export interface CcdaTemplateId {
@@ -89,13 +95,15 @@ export interface CcdaTemplateId {
   '@_extension'?: string;
 }
 
-export interface CcdaCode {
+export interface CcdaCode<T extends string = string> {
   '@_xsi:type'?: 'CD' | 'CE';
-  '@_code'?: string;
+  '@_code'?: T;
   '@_codeSystem'?: string;
   '@_codeSystemName'?: string;
   '@_displayName'?: string;
   originalText?: CcdaText;
+  translation?: CcdaCode[];
+  '@_nullFlavor'?: 'UNK' | 'NA';
 }
 
 export interface CcdaText {
@@ -128,7 +136,7 @@ export interface CcdaEncounter {
   templateId: CcdaTemplateId[];
   id?: CcdaId[];
   code?: CcdaCode;
-  statusCode?: CcdaStatusCode<'active' | 'completed' | 'aborted' | 'cancelled' | 'unknown'>;
+  statusCode?: CcdaCode<'active' | 'completed' | 'aborted' | 'cancelled' | 'unknown'>;
   effectiveTime?: CcdaEffectiveTime[];
   performer?: CcdaPerformer[];
   participant?: CcdaParticipant[];
@@ -142,25 +150,28 @@ export interface CcdaProcedure {
   templateId: CcdaTemplateId[];
   id?: CcdaId[];
   code: CcdaCode;
-  statusCode: CcdaStatusCode<'completed' | 'aborted' | 'cancelled' | 'new' | 'unknown'>;
+  statusCode: CcdaCode<'completed' | 'active' | 'aborted' | 'cancelled' | 'new' | 'unknown'>;
   effectiveTime?: CcdaEffectiveTime[];
   methodCode?: CcdaCode;
   targetSiteCode?: CcdaCode;
   text?: CcdaText;
+  participant?: CcdaParticipant[];
 }
 
 export interface CcdaAct {
   '@_classCode': string;
   '@_moodCode': string;
-  templateId: CcdaTemplateId[];
+  templateId?: CcdaTemplateId[];
   id?: CcdaId[];
   code: CcdaCode;
-  statusCode: CcdaStatusCode;
+  statusCode?: CcdaCode;
   effectiveTime?: CcdaEffectiveTime[];
+  priorityCode?: CcdaCode;
   entryRelationship?: CcdaEntryRelationship[];
   author?: CcdaAuthor[];
   text?: CcdaText;
   performer?: CcdaPerformer[];
+  participant?: CcdaParticipant[];
 }
 
 export interface CcdaAuthor {
@@ -173,8 +184,11 @@ export interface CcdaAssignedAuthor {
   id?: CcdaId[];
   code?: CcdaCode;
   assignedPerson?: CcdaAssignedPerson;
+  associatedPerson?: CcdaAssignedPerson;
   addr: CcdaAddr[];
   telecom: CcdaTelecom[];
+  assignedAuthoringDevice?: CcdaAssignedAuthoringDevice;
+  representedOrganization?: CcdaOrganization;
 }
 
 export interface CcdaAssignedPerson {
@@ -182,13 +196,20 @@ export interface CcdaAssignedPerson {
   name?: CcdaName[];
 }
 
+export interface CcdaAssignedAuthoringDevice {
+  id?: CcdaId[];
+  manufacturerModelName?: string;
+  softwareName?: string;
+}
+
 export interface CcdaObservation {
   '@_classCode': string;
   '@_moodCode': string;
+  '@_negationInd'?: string;
   templateId: CcdaTemplateId[];
   id?: CcdaId[];
   code?: CcdaCode;
-  statusCode: CcdaStatusCode;
+  statusCode: CcdaCode;
   effectiveTime?: CcdaEffectiveTime[];
   value?: CcdaValue;
   participant?: CcdaParticipant[];
@@ -210,19 +231,44 @@ export interface CcdaObservationRange {
 export interface CcdaParticipant {
   '@_classCode'?: string;
   '@_typeCode'?: string;
+  templateId?: CcdaTemplateId[];
   participantRole?: CcdaParticipantRole;
+  associatedEntity?: CcdaAssignedAuthor;
 }
 
 export interface CcdaParticipantRole {
   '@_classCode'?: string;
   '@_typeCode'?: string;
+  templateId?: CcdaTemplateId[];
+  id?: CcdaId[];
+  code?: CcdaCode;
+  addr?: CcdaAddr[];
+  telecom?: CcdaTelecom[];
   playingEntity?: CcdaPlayingEntity;
+  playingDevice?: CcdaPlayingDevice;
+  scopingEntity?: CcdaScopingEntity;
 }
 
 export interface CcdaPlayingEntity {
   '@_classCode'?: string;
   '@_typeCode'?: string;
   code?: CcdaCode;
+  name?: CcdaName[] | string[];
+}
+
+export interface CcdaPlayingDevice {
+  '@_classCode'?: string;
+  '@_typeCode'?: string;
+  code?: CcdaCode;
+  name?: string[];
+}
+
+export interface CcdaScopingEntity {
+  '@_classCode'?: string;
+  '@_typeCode'?: string;
+  id?: CcdaId[];
+  code?: CcdaCode;
+  name?: string[];
 }
 
 export interface CcdaSubstanceAdministration {
@@ -231,8 +277,8 @@ export interface CcdaSubstanceAdministration {
   '@_negationInd'?: string;
   templateId: CcdaTemplateId[];
   id?: CcdaId[];
-  text?: CcdaText;
-  statusCode?: CcdaStatusCode<'active' | 'completed' | 'aborted' | 'cancelled'>;
+  text?: string | CcdaText;
+  statusCode?: CcdaCode<'active' | 'completed' | 'aborted' | 'cancelled' | 'nullified' | 'obsolete'>;
   effectiveTime?: CcdaEffectiveTime[];
   routeCode?: CcdaCode;
   doseQuantity?: CcdaQuantity;
@@ -249,12 +295,17 @@ export interface CcdaQuantity {
   '@_unit'?: string;
 }
 
-export type CcdaValue = CcdaCode | CcdaText | CcdaQuantity | CcdaReference;
+export interface CcdaInteger {
+  '@_xsi:type': 'INT';
+  '@_value': string;
+}
+
+export type CcdaValue = CcdaCode | CcdaText | CcdaQuantity | CcdaReference | CcdaInteger;
 
 export interface CcdaPeriod {
   '@_xsi:type'?: 'PIVL_TS';
-  '@_value': string;
-  '@_unit': string;
+  '@_value'?: string;
+  '@_unit'?: 's' | 'min' | 'h' | 'd' | 'wk' | 'mo' | 'a';
 }
 
 export interface CcdaEvent {
@@ -262,7 +313,7 @@ export interface CcdaEvent {
 }
 
 export interface CcdaEffectiveTime {
-  '@_xsi:type'?: 'IVL_TS' | 'TS';
+  '@_xsi:type'?: 'IVL_TS' | 'TS' | 'PIVL_TS';
   '@_institutionSpecified'?: string;
   '@_operator'?: string;
   '@_value'?: string;
@@ -281,14 +332,8 @@ export interface CcdaManufacturedProduct {
   '@_classCode'?: string;
   templateId?: CcdaTemplateId[];
   manufacturedMaterial?: CcdaManufacturedMaterial[];
-  manufacturerOrganization?: CcdaManufacturerOrganization[];
+  manufacturerOrganization?: CcdaOrganization[];
   manufacturedLabeledDrug?: CcdaManufacturedLabeledDrug[];
-}
-
-export interface CcdaManufacturerOrganization {
-  '@_classCode'?: string;
-  id?: CcdaId[];
-  name: string[];
 }
 
 export interface CcdaManufacturedMaterial {
@@ -299,10 +344,7 @@ export interface CcdaManufacturedMaterial {
 export interface CcdaId {
   '@_root'?: string;
   '@_extension'?: string;
-}
-
-export interface CcdaStatusCode<T extends string = string> {
-  '@_code': T;
+  '@_assigningAuthorityName'?: string;
 }
 
 export interface CcdaTimeStamp {
@@ -313,6 +355,7 @@ export interface CcdaTimeStamp {
 export interface CcdaEntryRelationship {
   '@_typeCode': string;
   '@_inversionInd'?: string;
+  sequenceNumber?: CcdaInteger;
   observation?: CcdaObservation[];
   act?: CcdaAct[];
   substanceAdministration?: CcdaSubstanceAdministration[];
@@ -327,24 +370,27 @@ export interface CcdaManufacturedLabeledDrug {
 }
 
 export interface CcdaLanguageCommunication {
-  '@_languageCode'?: string;
+  languageCode?: CcdaCode;
 }
 
 export interface CcdaPerformer {
   '@_typeCode'?: string;
+  templateId?: CcdaTemplateId[];
   assignedEntity: CcdaAssignedEntity;
   functionCode?: CcdaCode;
 }
 
 export interface CcdaAssignedEntity {
   id: CcdaId[];
+  code?: CcdaCode;
   addr: CcdaAddr[];
   telecom: CcdaTelecom[];
   assignedPerson?: CcdaAssignedPerson;
-  representedOrganization?: CcdaRepresentedOrganization;
+  representedOrganization?: CcdaOrganization;
 }
 
-export interface CcdaRepresentedOrganization {
+export interface CcdaOrganization {
+  '@_classCode'?: string;
   id?: CcdaId[];
   name?: string[];
   telecom?: CcdaTelecom[];
@@ -352,12 +398,12 @@ export interface CcdaRepresentedOrganization {
 }
 
 export interface CcdaOrganizer {
-  '@_classCode': 'CLUSTER';
+  '@_classCode': 'CLUSTER' | 'OBS';
   '@_moodCode': 'EVN';
   templateId: CcdaTemplateId[];
   id: CcdaId[];
   code?: CcdaCode;
-  statusCode?: CcdaStatusCode;
+  statusCode?: CcdaCode;
   effectiveTime?: CcdaEffectiveTime[];
   component: CcdaOrganizerComponent[];
 }
@@ -372,14 +418,19 @@ export interface CcdaCustodian {
 }
 
 export interface CcdaAssignedCustodian {
-  representedCustodianOrganization: CcdaRepresentedCustodianOrganization;
+  representedCustodianOrganization: CcdaOrganization;
 }
 
-export interface CcdaRepresentedCustodianOrganization {
-  id?: CcdaId[];
-  name?: string[];
-  telecom?: CcdaTelecom[];
-  addr?: CcdaAddr[];
+export interface CcdaInformationRecipient {
+  intendedRecipient: CcdaIntendedRecipient;
+}
+
+export interface CcdaIntendedRecipient {
+  informationRecipient: CcdaInformationRecipientEntry;
+}
+
+export interface CcdaInformationRecipientEntry {
+  name?: CcdaName[];
 }
 
 export interface CcdaDocumentationOf {

@@ -1,7 +1,9 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import express from 'express';
 import request from 'supertest';
-import { loadTestConfig } from '../config/loader';
 import { initApp, shutdownApp } from '../app';
+import { loadTestConfig } from '../config/loader';
 
 describe('OAuth2 UserInfo', () => {
   const app = express();

@@ -1,13 +1,16 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ContentType } from '@medplum/core';
-import { Binary, Bundle, DocumentReference, OperationOutcomeIssue } from '@medplum/fhirtypes';
+import type { Binary, Bundle, DocumentReference, OperationOutcomeIssue } from '@medplum/fhirtypes';
 import express from 'express';
-import { Duplex, Readable } from 'stream';
+import type { Duplex } from 'stream';
+import { Readable } from 'stream';
 import request from 'supertest';
 import zlib from 'zlib';
 import { initApp, shutdownApp } from '../app';
 import { loadTestConfig } from '../config/loader';
+import { getBinaryStorage } from '../storage/loader';
 import { initTestAuth, streamToString } from '../test.setup';
-import { getBinaryStorage } from './storage';
 
 const app = express();
 let accessToken: string;

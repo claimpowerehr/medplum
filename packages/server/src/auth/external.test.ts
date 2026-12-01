@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { OAuthTokenAuthMethod } from '@medplum/core';
-import { ClientApplication, DomainConfiguration, Project, ProjectMembership, User } from '@medplum/fhirtypes';
+import type { ClientApplication, DomainConfiguration, Project, ProjectMembership, User } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import express from 'express';
 import fetch from 'node-fetch';
@@ -28,14 +31,14 @@ const identityProvider = {
   clientSecret: '456',
 };
 
-let project: Project;
+let project: WithId<Project>;
 let defaultClient: ClientApplication;
 let externalAuthClient: ClientApplication;
 
 describe('External', () => {
-  beforeAll(() =>
-    withTestContext(async () => {
-      const config = await loadTestConfig();
+  beforeAll(async () => {
+    const config = await loadTestConfig();
+    await withTestContext(async () => {
       await initApp(app, config);
 
       // Create a new project
@@ -87,8 +90,8 @@ describe('External', () => {
         firstName: 'External',
         lastName: 'User',
       });
-    })
-  );
+    });
+  });
 
   afterAll(async () => {
     await shutdownApp();
@@ -531,7 +534,7 @@ describe('External', () => {
       // Update client application with external auth
       const client2 = await systemRepo.updateResource<ClientApplication>({
         ...client,
-        redirectUri,
+        redirectUris: [redirectUri],
         identityProvider: {
           authorizeUrl: 'https://example.com/oauth2/authorize',
           tokenUrl: 'https://example.com/oauth2/token',

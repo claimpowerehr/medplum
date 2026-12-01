@@ -1,12 +1,17 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Table } from '@mantine/core';
-import { ResourceDiffRow, ResourceDiffRowProps } from './ResourceDiffRow';
 import { act, render, screen } from '../test-utils/render';
+import type { ResourceDiffRowProps } from './ResourceDiffRow';
+import { ResourceDiffRow } from './ResourceDiffRow';
 
 describe('ResourceDiffRow', () => {
   function setup(props: ResourceDiffRowProps): void {
     render(
       <Table>
-        <ResourceDiffRow {...props} />
+        <Table.Tbody>
+          <ResourceDiffRow {...props} />
+        </Table.Tbody>
       </Table>
     );
   }

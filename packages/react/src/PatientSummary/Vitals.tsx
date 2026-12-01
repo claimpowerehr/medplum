@@ -1,12 +1,15 @@
-import { Anchor, Button, Grid, Group, Modal, SimpleGrid, Text, Textarea, TextInput, Tooltip } from '@mantine/core';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { Group, Modal, SimpleGrid, Stack, Text, Textarea, TextInput } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { formatQuantity } from '@medplum/core';
-import { Encounter, Observation, Patient } from '@medplum/fhirtypes';
+import type { Encounter, Observation, Patient } from '@medplum/fhirtypes';
 import { useMedplum } from '@medplum/react-hooks';
-import { Fragment, useCallback, useState } from 'react';
+import type { JSX } from 'react';
+import { useCallback, useState } from 'react';
 import { Form } from '../Form/Form';
-import { killEvent } from '../utils/dom';
-import { ConceptBadge } from './ConceptBadge';
+import { SubmitButton } from '../Form/SubmitButton';
+import { CollapsibleSection } from './CollapsibleSection';
 import {
   createCompoundObservation,
   createLoincCode,
@@ -149,7 +152,6 @@ export function Vitals(props: VitalsProps): JSX.Element {
         );
       }
 
-      // Execute all create requests in parallel to take advantage of autobatching
       Promise.all(newObservations.filter(Boolean).map((obs) => medplum.createResource<Observation>(obs as Observation)))
         .then((newVitals) => setVitals([...newVitals, ...vitals]))
         .catch(console.error);
@@ -161,48 +163,25 @@ export function Vitals(props: VitalsProps): JSX.Element {
 
   return (
     <>
-      <Group justify="space-between">
-        <Text fz="md" fw={700}>
-          Vitals
-        </Text>
-        <Anchor
-          href="#"
-          onClick={(e) => {
-            killEvent(e);
-            open();
-          }}
-        >
-          + Add
-        </Anchor>
-      </Group>
-      <Grid>
-        {LOINC_CODES.map((meta) => {
-          const obs = vitals.find((o) => o.code?.coding?.[0].code === meta.code);
-          return (
-            <Fragment key={meta.name}>
-              <Grid.Col span={2} ta="right">
-                <Tooltip label={meta.title}>
-                  <Text c="dimmed" size="xs">
-                    {meta.short}
-                  </Text>
-                </Tooltip>
-              </Grid.Col>
-              <Grid.Col span={4}>
-                <Text size="xs">
-                  {obs && (
-                    <ConceptBadge<Observation>
-                      key={meta.name}
-                      resource={obs}
-                      display={formatQuantity(getObservationValue(obs, meta.component))}
-                      onClick={props.onClickResource}
-                    />
-                  )}
-                </Text>
-              </Grid.Col>
-            </Fragment>
-          );
-        })}
-      </Grid>
+      <CollapsibleSection
+        title="Vitals"
+        onAdd={() => {
+          open();
+        }}
+      >
+        <Stack>
+          {LOINC_CODES.map((meta) => {
+            const obs = vitals.find((o) => o.code?.coding?.[0].code === meta.code);
+            return (
+              <Group align="center" key={meta.name}>
+                <Text c="dimmed">{meta.short}</Text>
+                {obs && <Text>{formatQuantity(getObservationValue(obs, meta.component))}</Text>}
+              </Group>
+            );
+          })}
+        </Stack>
+      </CollapsibleSection>
+
       <Modal opened={opened} onClose={close} title="Add Vitals">
         <Form onSubmit={handleSubmit}>
           <SimpleGrid cols={2}>
@@ -211,7 +190,7 @@ export function Vitals(props: VitalsProps): JSX.Element {
                 key={meta.name}
                 name={meta.name}
                 label={meta.short}
-                description={meta.title}
+                description={`${meta.title} (${meta.unit})`}
                 data-autofocus={index === 0}
                 autoFocus={index === 0}
               />
@@ -219,7 +198,7 @@ export function Vitals(props: VitalsProps): JSX.Element {
           </SimpleGrid>
           <Textarea name="notes" label="Notes" />
           <Group justify="flex-end" gap={4} mt="md">
-            <Button type="submit">Save</Button>
+            <SubmitButton>Save</SubmitButton>
           </Group>
         </Form>
       </Modal>

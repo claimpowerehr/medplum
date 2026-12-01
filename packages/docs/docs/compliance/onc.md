@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 4
 ---
 
 # ONC Certification
@@ -11,9 +11,9 @@ Medplum is ONC Certified. Below are certification resources and documentation.
 | Item                           | Description                                                                    |
 | ------------------------------ | ------------------------------------------------------------------------------ |
 | Developer Organization Name    | Medplum                                                                        |
-| Date the product was certified | 07/31/2024                                                                     |
-| Product Name and Version       | Medplum, 3                                                                     |
-| Unique Certification Number    | [15.04.04.3147.Medp.03.01.1.240731](https://chpl.healthit.gov/#/listing/11496) |
+| Date the product was certified | 07/31/2025                                                                     |
+| Product Name and Version       | Medplum, 4                                                                     |
+| Unique Certification Number    | [15.04.04.3147.Medp.04.02.1.250731](https://chpl.healthit.gov/#/listing/11676) |
 | Certification Criteria         | [Criteria link](#criteria-certified)                                           |
 | Pricing                        | [Offering Grid](/pricing)                                                      |
 | Registration Process           | [Instructions](/docs/tutorials/register)                                       |
@@ -37,6 +37,7 @@ This is the list of certified criteria. Related to this criteria these scripts a
 | [a2](/docs/careplans/diagnostic-catalog) | CPOE - Laboratory  |
 | [a5](/docs/charting/patient-demographics) | Demographics  |
 | [a14](/docs/charting/implantable-devices) | Implantable Device List  |
+| [b1](/docs/integration/c-cda)                                                  | Transitions of Care                        |
 | [b10](/docs/api/fhir/operations/patient-everything) | Electronic Health Information Export (Cures Update)  |
 | [d1](/docs/auth)                                    | Authentication, Access Control, Authorization        |
 | [d2](/docs/api/fhir/resources/auditevent) | Auditable Events and Tamper Resistance  |
@@ -51,6 +52,9 @@ This is the list of certified criteria. Related to this criteria these scripts a
 | g3                      | Safety Enhanced Design                            |
 | [g4](/docs/compliance/iso9001)                      | Quality Management System                            |
 | g5                                                  | Accessibility-Centered Design                        |
+| [g6](/docs/integration/c-cda)                                                  | Consolidated CDA Creation Performance                        |
+| [g7](/docs/integration/c-cda)                                                  | Application Access - Patient Selection                        |
+| [g9](/docs/integration/c-cda)                                                  | Application Access - Patient Selection                        |
 | [g10](/docs/api)                                    | Standardized API for Patient and Population Services |
 
 The following criteria are required for CHPL listing: d12, d13, [g4](/docs/compliance/iso9001), g5.

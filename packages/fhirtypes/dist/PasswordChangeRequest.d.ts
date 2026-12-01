@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 /*
  * This is a generated file
  * Do not edit manually.
@@ -12,7 +14,7 @@ import { User } from './User';
 
 /**
  * @deprecated Password change request for the 'forgot password' flow.
- * Use UserSecurityCheck instead.
+ * Use UserSecurityRequest instead.
  */
 export interface PasswordChangeRequest {
 

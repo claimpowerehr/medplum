@@ -1,10 +1,14 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Button, Menu, Tabs } from '@mantine/core';
-import { formatSearchQuery, Operator, SearchRequest } from '@medplum/core';
-import { Coding, Patient } from '@medplum/fhirtypes';
+import { formatSearchQuery, Operator } from '@medplum/core';
+import type { SearchRequest } from '@medplum/core';
+import type { Coding, Patient } from '@medplum/fhirtypes';
 import { SearchControl } from '@medplum/react';
 import { IconMenu2 } from '@tabler/icons-react';
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import type { JSX } from 'react';
+import { useNavigate } from 'react-router';
 import { ObservationGraph } from './graphs/ObservationGraph';
 
 interface PatientObservationsProps {
@@ -75,9 +79,9 @@ export function PatientObservations(props: PatientObservationsProps): JSX.Elemen
             search={search}
             hideFilters={true}
             hideToolbar={true}
-            onClick={(e) => navigate(`/${e.resource.resourceType}/${e.resource.id}`)}
+            onClick={(e) => navigate(`/${e.resource.resourceType}/${e.resource.id}`)?.catch(console.error)}
             onChange={(e) => {
-              navigate(`/${search.resourceType}${formatSearchQuery(e.definition)}`);
+              navigate(`/${search.resourceType}${formatSearchQuery(e.definition)}`)?.catch(console.error);
             }}
           />
         </Tabs.Panel>

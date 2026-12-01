@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { allOk, operationOutcomeToString, sleep } from '@medplum/core';
 import { MockClient } from '@medplum/mock';
 import { act, render, renderHook, screen } from '@testing-library/react';
-import { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import type { JSX, ReactNode } from 'react';
+import { MemoryRouter } from 'react-router';
 import { MedplumProvider } from '../MedplumProvider/MedplumProvider';
 import { useSearch } from './useSearch';
 

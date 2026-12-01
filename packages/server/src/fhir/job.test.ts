@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ContentType } from '@medplum/core';
-import { AsyncJob } from '@medplum/fhirtypes';
+import type { AsyncJob } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import express from 'express';
 import request from 'supertest';
@@ -29,7 +31,7 @@ describe('Job status', () => {
     accessToken = testProject.accessToken;
     asyncJobManager = new AsyncJobExecutor(
       new Repository({
-        projects: [testProject.project.id as string],
+        projects: [testProject.project],
         author: { reference: 'User/' + randomUUID() },
       })
     );
@@ -103,7 +105,7 @@ describe('Job status', () => {
 
       // Check if AsyncJob.status === 'cancelled'
       const res3 = await request(app)
-        .get(`/fhir/R4/AsyncJob/${job.id as string}`)
+        .get(`/fhir/R4/AsyncJob/${job.id}`)
         .set('Authorization', 'Bearer ' + accessToken)
         .set('Content-Type', ContentType.FHIR_JSON);
 

@@ -1,35 +1,40 @@
-import { ElementDefinitionType, SearchParameter } from '@medplum/fhirtypes';
-import { Atom } from '../fhirlexer/parse';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ElementDefinitionType, SearchParameter } from '@medplum/fhirtypes';
+import type { Atom } from '../fhirlexer/parse';
 import {
   AsAtom,
   BooleanInfixOperatorAtom,
   DotAtom,
+  FhirPathAtom,
   FunctionAtom,
   IndexerAtom,
   IsAtom,
   UnionAtom,
 } from '../fhirpath/atoms';
 import { parseFhirPath } from '../fhirpath/parse';
-import { PropertyType, getElementDefinition, globalSchema } from '../types';
-import { InternalSchemaElement } from '../typeschema/types';
+import { getElementDefinition, globalSchema, PropertyType } from '../types';
+import type { InternalSchemaElement } from '../typeschema/types';
 import { lazy } from '../utils';
 
-export enum SearchParameterType {
-  BOOLEAN = 'BOOLEAN',
-  NUMBER = 'NUMBER',
-  QUANTITY = 'QUANTITY',
-  TEXT = 'TEXT',
-  REFERENCE = 'REFERENCE',
-  CANONICAL = 'CANONICAL',
-  DATE = 'DATE',
-  DATETIME = 'DATETIME',
-  PERIOD = 'PERIOD',
-  UUID = 'UUID',
-}
+export const SearchParameterType = {
+  BOOLEAN: 'BOOLEAN',
+  NUMBER: 'NUMBER',
+  QUANTITY: 'QUANTITY',
+  TEXT: 'TEXT',
+  REFERENCE: 'REFERENCE',
+  CANONICAL: 'CANONICAL',
+  DATE: 'DATE',
+  DATETIME: 'DATETIME',
+  PERIOD: 'PERIOD',
+  UUID: 'UUID',
+} as const;
+export type SearchParameterType = (typeof SearchParameterType)[keyof typeof SearchParameterType];
 
 export interface SearchParameterDetails {
   readonly type: SearchParameterType;
   readonly elementDefinitions?: InternalSchemaElement[];
+  readonly parsedExpression: FhirPathAtom;
   readonly array?: boolean;
 }
 
@@ -102,6 +107,7 @@ function buildSearchParameterDetails(resourceType: string, searchParam: SearchPa
       flattenedExpression().endsWith('extension.value.coding.code')
     ) {
       builder.array = true;
+      builder.propertyTypes.clear();
       builder.propertyTypes.add('code');
     } else {
       crawlSearchParameterDetails(builder, atomArray, resourceType, 1);
@@ -114,12 +120,17 @@ function buildSearchParameterDetails(resourceType: string, searchParam: SearchPa
     // extension were parsed since it specifies a cardinality of 0..1.
     if (flattenedExpression().endsWith('extension.valueDateTime')) {
       builder.array = false;
+      builder.propertyTypes.clear();
+      builder.propertyTypes.add('dateTime');
     }
   }
 
   const result: SearchParameterDetails = {
     type: getSearchParameterType(searchParam, builder.propertyTypes),
-    elementDefinitions: builder.elementDefinitions,
+    elementDefinitions: builder.elementDefinitions
+      .map((ed) => ({ ...ed, type: ed.type?.filter((t) => builder.propertyTypes.has(t.code)) }))
+      .filter((ed) => ed.type && ed.type.length > 0),
+    parsedExpression: getParsedExpressionForResourceType(resourceType, searchParam.expression as string),
     array: builder.array,
   };
   setSearchParameterDetails(resourceType, code, result);
@@ -157,8 +168,18 @@ function crawlSearchParameterDetails(
     nextIndex++;
   }
 
+  const nextAtom = atoms[nextIndex];
+
   if (elementDefinition.isArray && !hasArrayIndex) {
     details.array = true;
+  }
+
+  if (nextIndex === atoms.length - 1 && nextAtom instanceof AsAtom) {
+    // This is the 2nd to last atom in the expression
+    // And the last atom is an "as" expression
+    details.elementDefinitions.push(elementDefinition);
+    details.propertyTypes.add(nextAtom.right.toString());
+    return;
   }
 
   if (nextIndex >= atoms.length) {
@@ -258,13 +279,29 @@ export function getExpressionForResourceType(resourceType: string, expression: s
   return atoms.map((atom) => atom.toString()).join(' | ');
 }
 
+export function getParsedExpressionForResourceType(resourceType: string, expression: string): FhirPathAtom {
+  const atoms: Atom[] = [];
+  const fhirPathExpression = parseFhirPath(expression);
+  buildExpressionsForResourceType(resourceType, fhirPathExpression.child, atoms);
+
+  if (atoms.length === 0) {
+    return fhirPathExpression;
+  }
+
+  let result: Atom = atoms[0];
+  for (let i = 1; i < atoms.length; i++) {
+    result = new UnionAtom(result, atoms[i]);
+  }
+  return new FhirPathAtom('<original-not-available>', result);
+}
+
 function buildExpressionsForResourceType(resourceType: string, atom: Atom, result: Atom[]): void {
   if (atom instanceof UnionAtom) {
     buildExpressionsForResourceType(resourceType, atom.left, result);
     buildExpressionsForResourceType(resourceType, atom.right, result);
   } else {
     const str = atom.toString();
-    if (str.startsWith(resourceType + '.')) {
+    if (str.includes(resourceType + '.')) {
       result.push(atom);
     }
   }

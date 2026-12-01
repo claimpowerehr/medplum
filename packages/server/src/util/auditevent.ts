@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { append, createReference, isResource } from '@medplum/core';
-import {
+import type {
   AuditEvent,
   AuditEventAgentNetwork,
   AuditEventEntity,
@@ -10,7 +12,7 @@ import {
   Resource,
 } from '@medplum/fhirtypes';
 import { getConfig } from '../config/loader';
-import { MedplumServerConfig } from '../config/types';
+import type { MedplumServerConfig } from '../config/types';
 import { buildTracingExtension } from '../context';
 import { CloudWatchLogger } from './cloudwatch';
 
@@ -122,15 +124,16 @@ export type AuditEventSubtype =
  * AuditEvent action code.
  * See: https://www.hl7.org/fhir/valueset-audit-event-action.html
  */
-export enum AuditEventAction {
-  Create = 'C',
-  Read = 'R',
-  Update = 'U',
-  Delete = 'D',
-  Execute = 'E',
-}
+export const AuditEventAction = {
+  Create: 'C',
+  Read: 'R',
+  Update: 'U',
+  Delete: 'D',
+  Execute: 'E',
+} as const;
+export type AuditEventAction = (typeof AuditEventAction)[keyof typeof AuditEventAction];
 
-const AuditEventActionLookup: Record<AuditEventSubtype['code'], 'C' | 'R' | 'U' | 'D' | 'E' | undefined> = {
+const AuditEventActionLookup: Record<AuditEventSubtype['code'], AuditEventAction | undefined> = {
   create: 'C',
   read: 'R',
   vread: 'R',
@@ -150,12 +153,13 @@ const AuditEventActionLookup: Record<AuditEventSubtype['code'], 'C' | 'R' | 'U' 
  * AuditEvent outcome code.
  * See: https://www.hl7.org/fhir/valueset-audit-event-outcome.html
  */
-export enum AuditEventOutcome {
-  Success = '0',
-  MinorFailure = '4',
-  SeriousFailure = '8',
-  MajorFailure = '12',
-}
+export const AuditEventOutcome = {
+  Success: '0',
+  MinorFailure: '4',
+  SeriousFailure: '8',
+  MajorFailure: '12',
+} as const;
+export type AuditEventOutcome = (typeof AuditEventOutcome)[keyof typeof AuditEventOutcome];
 
 export function createAuditEvent(
   type: AuditEventType,

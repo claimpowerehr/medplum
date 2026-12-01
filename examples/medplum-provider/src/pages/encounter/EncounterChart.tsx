@@ -1,158 +1,269 @@
-import { Button, Text, Stack, Group, Box, Select } from '@mantine/core';
-import { Encounter, QuestionnaireResponse, Task } from '@medplum/fhirtypes';
-import { CodeInput, ResourceInput, useMedplum } from '@medplum/react';
-import { Outlet, useLocation, useParams } from 'react-router-dom';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { Box, Card, Stack, Textarea, Title } from '@mantine/core';
+import type { ClinicalImpression, Encounter, Practitioner, Provenance, Reference, Task } from '@medplum/fhirtypes';
+import { Loading, useMedplum } from '@medplum/react';
 import { useCallback, useEffect, useState } from 'react';
-import { showNotification } from '@mantine/notifications';
-import { getReferenceString, normalizeErrorString } from '@medplum/core';
-import { IconCircleOff } from '@tabler/icons-react';
-import { AddPlanDefinition } from '../components/AddPlanDefinitions/AddPlanDefinition';
-import { TaskPanel } from '../components/Task/TaskPanel';
+import type { JSX } from 'react';
+import { Outlet, useParams } from 'react-router';
+import { SAVE_TIMEOUT_MS } from '../../config/constants';
+import { useEncounterChart } from '../../hooks/useEncounterChart';
+import { usePatient } from '../../hooks/usePatient';
+import { showErrorNotification } from '../../utils/notifications';
+import { updateEncounterStatus } from '../../utils/encounter';
+import { EncounterHeader } from '../../components/encounter/EncounterHeader';
+import { TaskPanel } from '../../components/encountertasks/TaskPanel';
+import { useDebouncedUpdateResource } from '../../hooks/useDebouncedUpdateResource';
+import { BillingTab } from './BillingTab';
+import { createReference, getReferenceString } from '@medplum/core';
+import { ChartNoteStatus } from '../../types/encounter';
+import { SignAddendumCard } from '../../components/encounter/SignAddemdum';
+
+const FHIR_ACT_REASON_SYSTEM = 'http://terminology.hl7.org/CodeSystem/v3-ActReason';
+const FHIR_PROVENANCE_PARTICIPANT_TYPE_SYSTEM = 'http://terminology.hl7.org/CodeSystem/provenance-participant-type';
+const FHIR_DOCUMENT_COMPLETION_SYSTEM = 'http://terminology.hl7.org/CodeSystem/v3-DocumentCompletion';
+
+const TASK_COMPLETED_STATUSES = new Set<Task['status']>([
+  'completed',
+  'cancelled',
+  'failed',
+  'rejected',
+  'entered-in-error',
+]);
 
 export const EncounterChart = (): JSX.Element => {
   const { patientId, encounterId } = useParams();
   const medplum = useMedplum();
-  const [encounter, setEncounter] = useState<Encounter | null>(null);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [status, setStatus] = useState<Task['status'] | undefined>();
-  const location = useLocation();
-
-  const fetchTasks = useCallback(async (): Promise<void> => {
-    const encounterResult = await medplum.readResource('Encounter', encounterId as string);
-    setEncounter(encounterResult);
-    console.log(encounterResult);
-    setStatus(encounterResult.status as typeof status);
-
-    const taskResult = await medplum.searchResources('Task', `encounter=Encounter/${encounterId}`, {
-      cache: 'no-cache',
-    });
-
-    taskResult.sort((a: Task, b: Task) => {
-      const dateA = new Date(a.authoredOn || '').getTime();
-      const dateB = new Date(b.authoredOn || '').getTime();
-      return dateA - dateB;
-    });
-
-    setTasks(taskResult);
-  }, [medplum, encounterId]);
+  const patient = usePatient();
+  const [activeTab, setActiveTab] = useState<string>('notes');
+  const {
+    encounter,
+    claim,
+    practitioner,
+    tasks,
+    clinicalImpression,
+    chargeItems,
+    appointment,
+    setEncounter,
+    setClaim,
+    setPractitioner,
+    setTasks,
+    setChargeItems,
+  } = useEncounterChart(patientId, encounterId);
+  const [chartNote, setChartNote] = useState<string | undefined>(clinicalImpression?.note?.[0]?.text);
+  const debouncedUpdateResource = useDebouncedUpdateResource(medplum, SAVE_TIMEOUT_MS);
+  const [provenances, setProvenances] = useState<Provenance[]>([]);
+  const [chartNoteStatus, setChartNoteStatus] = useState<ChartNoteStatus>(ChartNoteStatus.Unsigned);
 
   useEffect(() => {
-    fetchTasks().catch((err) => {
-      showNotification({
-        color: 'red',
-        icon: <IconCircleOff />,
-        title: 'Error',
-        message: normalizeErrorString(err),
-      });
-    });
-  }, [medplum, encounterId, fetchTasks, location.pathname]);
+    if (!encounter) {
+      return;
+    }
+
+    const fetchProvenance = async (): Promise<void> => {
+      const provenance = await medplum.searchResources('Provenance', `target=${getReferenceString(encounter)}`);
+      setProvenances(provenance);
+      if (provenance.length > 0 && clinicalImpression?.status === 'completed') {
+        setChartNoteStatus(ChartNoteStatus.SignedAndLocked);
+      } else if (provenance.length > 0) {
+        setChartNoteStatus(ChartNoteStatus.Signed);
+      } else {
+        setChartNoteStatus(ChartNoteStatus.Unsigned);
+      }
+    };
+
+    fetchProvenance().catch((err) => showErrorNotification(err));
+  }, [clinicalImpression, encounter, medplum]);
 
   const updateTaskList = useCallback(
     (updatedTask: Task): void => {
       setTasks(tasks.map((task) => (task.id === updatedTask.id ? updatedTask : task)));
     },
-    [tasks]
+    [tasks, setTasks]
   );
 
-  const handleSaveChanges = useCallback(
-    async (task: Task, questionnaireResponse: QuestionnaireResponse): Promise<void> => {
+  const handleEncounterStatusChange = useCallback(
+    async (newStatus: Encounter['status']): Promise<void> => {
+      if (!encounter) {
+        return;
+      }
+
       try {
-        const response = await medplum.createResource<QuestionnaireResponse>(questionnaireResponse);
-        const updatedTask = await medplum.updateResource<Task>({
-          ...task,
-          output: [
-            {
-              type: {
-                text: 'QuestionnaireResponse',
-              },
-              valueReference: {
-                reference: getReferenceString(response),
-              },
-            },
-          ],
-        });
-        updateTaskList(updatedTask);
+        const updatedEncounter = await updateEncounterStatus(medplum, encounter, appointment, newStatus);
+        setEncounter(updatedEncounter);
       } catch (err) {
-        showNotification({
-          color: 'red',
-          icon: <IconCircleOff />,
-          title: 'Error',
-          message: normalizeErrorString(err),
-        });
+        showErrorNotification(err);
       }
     },
-    [medplum, updateTaskList]
+    [encounter, medplum, setEncounter, appointment]
   );
+
+  const handleTabChange = (tab: string): void => {
+    setActiveTab(tab);
+  };
+
+  const handleChartNoteChange = async (e: React.ChangeEvent<HTMLTextAreaElement>): Promise<void> => {
+    setChartNote(e.target.value);
+
+    if (!clinicalImpression) {
+      return;
+    }
+
+    try {
+      if (!e.target.value || e.target.value === '') {
+        const { note: _, ...restOfClinicalImpression } = clinicalImpression;
+        const updatedClinicalImpression: ClinicalImpression = restOfClinicalImpression;
+        await debouncedUpdateResource(updatedClinicalImpression);
+      } else {
+        const updatedClinicalImpression: ClinicalImpression = {
+          ...clinicalImpression,
+          note: [{ text: e.target.value }],
+        };
+        await debouncedUpdateResource(updatedClinicalImpression);
+      }
+    } catch (err) {
+      showErrorNotification(err);
+    }
+  };
+
+  const handleSign = async (practitioner: Reference<Practitioner>, lock: boolean): Promise<void> => {
+    if (!encounter) {
+      return;
+    }
+
+    if (lock) {
+      // Complete all incomplete tasks
+      const tasksToUpdate = tasks.filter((task) => !TASK_COMPLETED_STATUSES.has(task.status));
+      const updatedTasks = await Promise.all(
+        tasksToUpdate.map((task) =>
+          medplum.updateResource({
+            ...task,
+            status: 'completed',
+          })
+        )
+      );
+
+      setTasks(
+        tasks.map((task) => {
+          const updated = updatedTasks.find((t) => t.id === task.id);
+          return updated || task;
+        })
+      );
+    }
+
+    // Create provenance record with signature
+    const newProvenance = await medplum.createResource<Provenance>({
+      resourceType: 'Provenance',
+      target: [createReference(encounter)],
+      recorded: new Date().toISOString(),
+      reason: [
+        {
+          coding: [
+            {
+              system: FHIR_ACT_REASON_SYSTEM,
+              code: 'SIGN',
+              display: 'Signed',
+            },
+          ],
+        },
+      ],
+      agent: [
+        {
+          type: {
+            coding: [
+              {
+                system: FHIR_PROVENANCE_PARTICIPANT_TYPE_SYSTEM,
+                code: 'author',
+              },
+            ],
+          },
+          who: practitioner,
+        },
+      ],
+      signature: [
+        {
+          type: [
+            {
+              system: FHIR_DOCUMENT_COMPLETION_SYSTEM,
+              code: 'LA',
+              display: 'legally authenticated',
+            },
+          ],
+          when: new Date().toISOString(),
+          who: practitioner,
+        },
+      ],
+    });
+
+    setProvenances([...provenances, newProvenance]);
+
+    if (lock) {
+      setChartNoteStatus(ChartNoteStatus.SignedAndLocked);
+    } else {
+      setChartNoteStatus(ChartNoteStatus.Signed);
+    }
+  };
+
+  if (!patient || !encounter) {
+    return <Loading />;
+  }
 
   return (
     <>
-      <Box p="md">
-        <Text size="lg" color="dimmed" mb="lg">
-          Encounter {encounter?.period?.start ?? ''}
-        </Text>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 300px', gap: '24px' }}>
-          <Stack gap="md">
+      <Stack justify="space-between" gap={0}>
+        <EncounterHeader
+          encounter={encounter}
+          chartNoteStatus={chartNoteStatus}
+          practitioner={practitioner}
+          onStatusChange={handleEncounterStatusChange}
+          onTabChange={handleTabChange}
+          onSign={handleSign}
+        />
+        <Box p="md">
+          {activeTab === 'notes' && (
             <Stack gap="md">
-              {tasks?.map((task: Task) => (
+              <SignAddendumCard encounter={encounter} provenances={provenances} chartNoteStatus={chartNoteStatus} />
+
+              {clinicalImpression && (
+                <Card withBorder shadow="sm" mt="md">
+                  <Title>Fill chart note</Title>
+                  <Textarea
+                    defaultValue={clinicalImpression.note?.[0]?.text}
+                    value={chartNote}
+                    onChange={handleChartNoteChange}
+                    autosize
+                    minRows={4}
+                    maxRows={8}
+                    disabled={chartNoteStatus === ChartNoteStatus.SignedAndLocked}
+                  />
+                </Card>
+              )}
+              {tasks.map((task: Task) => (
                 <TaskPanel
                   key={task.id}
                   task={task}
-                  onSaveQuestionnaire={handleSaveChanges}
-                  onCompleteTask={updateTaskList}
+                  onUpdateTask={updateTaskList}
+                  enabled={chartNoteStatus !== ChartNoteStatus.SignedAndLocked}
                 />
               ))}
             </Stack>
-          </Stack>
-
-          <Stack gap="lg">
-            {encounterId && patientId && (
-              <AddPlanDefinition encounterId={encounterId} patientId={patientId} onApply={fetchTasks} />
-            )}
-
-            <Stack gap="md">
-              <div>
-                <CodeInput
-                  name="status"
-                  label="Status"
-                  binding="http://hl7.org/fhir/ValueSet/encounter-status|4.0.1"
-                  maxValues={1}
-                  defaultValue={status}
-                  onChange={(value) => {
-                    if (value) {
-                      setStatus(value as typeof status);
-                    }
-                  }}
-                />
-              </div>
-
-              <div>
-                <ResourceInput name="practitioner" resourceType="Practitioner" label="Assigned practitioner" />
-              </div>
-
-              <div>
-                <Text fw={500} mb="xs">
-                  Encounter Time
-                </Text>
-                <Select placeholder="1 hour" data={['30 minutes', '1 hour', '2 hours']} />
-              </div>
-
-              <Stack gap="md">
-                <Button fullWidth>Save changes</Button>
-
-                <Group gap="sm">
-                  <Button variant="light" color="gray" fullWidth>
-                    Mark as finished
-                  </Button>
-                </Group>
-
-                <Text size="sm">Complete all the tasks in encounter before finishing it</Text>
-              </Stack>
-            </Stack>
-          </Stack>
-        </div>
-        <Outlet />
-      </Box>
+          )}
+          {activeTab === 'details' && (
+            <BillingTab
+              encounter={encounter}
+              setEncounter={setEncounter}
+              claim={claim}
+              patient={patient}
+              practitioner={practitioner}
+              setPractitioner={setPractitioner}
+              chargeItems={chargeItems}
+              setChargeItems={setChargeItems}
+              setClaim={setClaim}
+            />
+          )}
+        </Box>
+      </Stack>
+      <Outlet />
     </>
   );
 };

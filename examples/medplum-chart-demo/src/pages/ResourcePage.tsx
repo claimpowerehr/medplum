@@ -1,11 +1,14 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Tabs, Title } from '@mantine/core';
 import { showNotification } from '@mantine/notifications';
 import { getDisplayString, getReferenceString, normalizeErrorString } from '@medplum/core';
-import { Resource, ResourceType } from '@medplum/fhirtypes';
+import type { Resource, ResourceType } from '@medplum/fhirtypes';
 import { Document, ResourceForm, ResourceHistoryTable, ResourceTable, useMedplum } from '@medplum/react';
 import { IconCircleCheck, IconCircleOff } from '@tabler/icons-react';
 import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import type { JSX } from 'react';
+import { useNavigate, useParams } from 'react-router';
 import { cleanResource } from '../utils';
 
 /**
@@ -24,7 +27,7 @@ export function ResourcePage(): JSX.Element | null {
   const currentTab = tab && tabs.map((t) => t.toLowerCase()).includes(tab) ? tab : tabs[0];
 
   function handleTabChange(newTab: string | null): void {
-    navigate(`/${resourceType}/${id}/${newTab ?? ''}`);
+    navigate(`/${resourceType}/${id}/${newTab ?? ''}`)?.catch(console.error);
   }
 
   useEffect(() => {
@@ -47,7 +50,7 @@ export function ResourcePage(): JSX.Element | null {
           title: 'Success',
           message: 'Resource edited.',
         });
-        navigate(`/${resourceType}/${id}/details`);
+        navigate(`/${resourceType}/${id}/details`)?.catch(console.error);
         window.scroll(0, 0);
       })
       .catch((err) => {

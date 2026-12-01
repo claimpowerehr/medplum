@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Table } from '@mantine/core';
-import { List, MedicationKnowledge } from '@medplum/fhirtypes';
+import type { List, MedicationKnowledge } from '@medplum/fhirtypes';
 import { Loading, useMedplum } from '@medplum/react';
-import { useNavigate } from 'react-router-dom';
+import type { JSX } from 'react';
+import { useNavigate } from 'react-router';
 
 interface FormularyDisplayProps {
   readonly formulary?: List;
@@ -21,7 +24,7 @@ export function FormularyDisplay(props: FormularyDisplayProps): JSX.Element {
     });
 
   function handleRowClick(_e: React.MouseEvent, resource: MedicationKnowledge): void {
-    navigate(`/MedicationKnowledge/${resource.id}`);
+    navigate(`/MedicationKnowledge/${resource.id}`)?.catch(console.error);
   }
 
   return (

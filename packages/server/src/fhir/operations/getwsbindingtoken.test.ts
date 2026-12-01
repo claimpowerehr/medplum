@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ContentType } from '@medplum/core';
-import { OperationOutcome, Parameters, Subscription } from '@medplum/fhirtypes';
+import type { OperationOutcome, Parameters, Subscription } from '@medplum/fhirtypes';
 import express from 'express';
 import request from 'supertest';
 import { initApp, shutdownApp } from '../../app';
@@ -103,7 +105,7 @@ describe('Get WebSocket binding token', () => {
       expect(createdSub.id).toBeDefined();
 
       const res2 = await request(app)
-        .delete(`/fhir/R4/Subscription/${createdSub.id as string}`)
+        .delete(`/fhir/R4/Subscription/${createdSub.id}`)
         .set('Authorization', 'Bearer ' + accessToken);
 
       expect(res2.body).toMatchObject<OperationOutcome>({

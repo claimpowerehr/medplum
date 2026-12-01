@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 /*
  * This is a generated file
  * Do not edit manually.
@@ -120,16 +122,28 @@ export interface ClientApplication {
   secret?: string;
 
   /**
+   * Old version of the client secret that is being rotated out.  Instances
+   * of the client using this value should update to use the value in
+   * ClientApplication.secret
+   */
+  retiringSecret?: string;
+
+  /**
    * Optional JWKS URI for public key verification of JWTs issued by the
    * authorization server (client_secret_jwt).
    */
   jwksUri?: string;
 
   /**
-   * Optional redirect URI used when redirecting a client back to the
-   * client application.
+   * @deprecated This field is deprecated. Use redirectUris instead.
    */
   redirectUri?: string;
+
+  /**
+   * Optional redirect URI array used when redirecting a client back to the
+   * client application.
+   */
+  redirectUris?: string[];
 
   /**
    * Optional launch URI for SMART EHR launch sequence.
@@ -157,6 +171,19 @@ export interface ClientApplication {
    * Optional configuration to set the refresh token duration
    */
   refreshTokenLifetime?: string;
+
+  /**
+   * Optional CORS allowed origin for the client application.  By default,
+   * all origins are allowed.
+   */
+  allowedOrigin?: string[];
+
+  /**
+   * Optional default OAuth scope for the client application. This scope is
+   * used when the client application does not specify a scope in the
+   * authorization request.
+   */
+  defaultScope?: string[];
 }
 
 /**

@@ -1,6 +1,8 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { useContext } from 'react';
-import { UseHealthGorillaLabOrderReturn } from './useHealthGorillaLabOrder';
-import { HealthGorillaLabOrderContext } from './HealthGorillaLabOrderProvider';
+import type { UseHealthGorillaLabOrderReturn } from './HealthGorillaLabOrderContext';
+import { HealthGorillaLabOrderContext } from './HealthGorillaLabOrderContext';
 
 export function useHealthGorillaLabOrderContext(): UseHealthGorillaLabOrderReturn {
   const context = useContext(HealthGorillaLabOrderContext);

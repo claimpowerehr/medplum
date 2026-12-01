@@ -1,7 +1,10 @@
-import { Meta } from '@storybook/react';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { QuestionnaireItem, QuestionnaireResponse } from '@medplum/fhirtypes';
+import type { Meta } from '@storybook/react';
+import type { JSX } from 'react';
 import { Document } from '../Document/Document';
 import { QuestionnaireForm } from './QuestionnaireForm';
-import { QuestionnaireResponse } from '@medplum/fhirtypes';
 
 export default {
   title: 'Medplum/QuestionnaireForm',
@@ -86,7 +89,7 @@ export const Groups = (): JSX.Element => (
   </Document>
 );
 
-export const Choices = (): JSX.Element => (
+export const NestedGroups = (): JSX.Element => (
   <Document>
     <QuestionnaireForm
       questionnaire={{
@@ -266,7 +269,7 @@ export const LabOrdering = (): JSX.Element => {
     };
   }
 
-  const vendors: any = {
+  const vendors: QuestionnaireItem = {
     id: 'question2',
     linkId: 'question2',
     text: 'Vendor',
@@ -302,7 +305,7 @@ export const LabOrdering = (): JSX.Element => {
     ],
   };
 
-  const orders: any = {
+  const orders: QuestionnaireItem = {
     id: 'the-big',
     linkId: 'q2',
     type: 'group',
@@ -945,7 +948,7 @@ export const PageAndNonPageSequence = (): JSX.Element => (
   </Document>
 );
 
-export const MultipleChoice = (): JSX.Element => (
+export const Choices = (): JSX.Element => (
   <Document>
     <QuestionnaireForm
       questionnaire={{
@@ -955,7 +958,7 @@ export const MultipleChoice = (): JSX.Element => (
         item: [
           {
             linkId: 'q1',
-            text: 'Question 1',
+            text: 'Question 1 - Default Radio',
             type: 'choice',
             answerOption: [
               {
@@ -966,6 +969,123 @@ export const MultipleChoice = (): JSX.Element => (
               },
               {
                 valueString: 'Yellow',
+              },
+            ],
+          },
+          {
+            linkId: 'q2',
+            text: 'Question 2 - Checkbox',
+            type: 'choice',
+            answerOption: [
+              {
+                valueString: 'Red',
+              },
+              {
+                valueString: 'Blue',
+              },
+              {
+                valueString: 'Yellow',
+              },
+            ],
+            extension: [
+              {
+                url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+                valueCodeableConcept: {
+                  coding: [
+                    {
+                      system: 'http://hl7.org/fhir/questionnaire-item-control',
+                      code: 'check-box',
+                      display: 'Check box',
+                    },
+                  ],
+                  text: 'Check box',
+                },
+              },
+            ],
+          },
+          {
+            linkId: 'q3',
+            text: 'Question 3 - Dropdown',
+            type: 'choice',
+            answerOption: [
+              {
+                valueString: 'Red',
+              },
+              {
+                valueString: 'Blue',
+              },
+              {
+                valueString: 'Yellow',
+              },
+            ],
+            extension: [
+              {
+                url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+                valueCodeableConcept: {
+                  coding: [
+                    {
+                      system: 'http://hl7.org/fhir/questionnaire-item-control',
+                      code: 'drop-down',
+                      display: 'Drop down',
+                    },
+                  ],
+                  text: 'Drop down',
+                },
+              },
+            ],
+          },
+          {
+            linkId: 'q4',
+            type: 'choice',
+            text: 'Question 4 - Value Set Checkbox Choice',
+            answerValueSet: 'http://loinc.org/vs/LL4436-3',
+            extension: [
+              {
+                url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+                valueCodeableConcept: {
+                  coding: [
+                    {
+                      system: 'http://hl7.org/fhir/questionnaire-item-control',
+                      code: 'check-box',
+                      display: 'Check box',
+                    },
+                  ],
+                  text: 'Check box',
+                },
+              },
+            ],
+          },
+          {
+            linkId: 'q5',
+            text: 'Question 5 - Value Set Multiselect Dropdown',
+            type: 'choice',
+            answerValueSet: 'http://loinc.org/vs/LL4436-3',
+            extension: [
+              {
+                url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+                valueCodeableConcept: {
+                  coding: [
+                    {
+                      system: 'http://hl7.org/fhir/questionnaire-item-control',
+                      code: 'drop-down',
+                      display: 'Drop down',
+                    },
+                  ],
+                  text: 'Drop down',
+                },
+              },
+              {
+                url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+                valueCodeableConcept: {
+                  coding: [
+                    {
+                      system: 'http://hl7.org/fhir/questionnaire-item-control',
+                      code: 'multi-select',
+                      display: 'Multi select',
+                    },
+                  ],
+                  text: 'Multi select',
+                },
               },
             ],
           },
@@ -6945,6 +7065,47 @@ export const AHCHRSNScreening = (): JSX.Element => (
                 ],
               },
             ],
+          },
+        ],
+      }}
+      onSubmit={(formData: any) => {
+        console.log('submit', formData);
+      }}
+    />
+  </Document>
+);
+
+export const SignatureRequired = (): JSX.Element => (
+  <Document>
+    <QuestionnaireForm
+      questionnaire={{
+        resourceType: 'Questionnaire',
+        id: 'basic-example',
+        title: 'Basic Example',
+        extension: [
+          {
+            url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-signatureRequired',
+            valueCodeableConcept: {
+              coding: [
+                {
+                  system: 'urn:iso-astm:E1762-95:2013',
+                  code: '1.2.840.10065.1.12.1.1',
+                  display: "Author's Signature",
+                },
+              ],
+            },
+          },
+        ],
+        item: [
+          {
+            linkId: 'titleDisplay',
+            text: 'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.',
+            type: 'display',
+          },
+          {
+            linkId: 'abc',
+            text: 'Question',
+            type: 'string',
           },
         ],
       }}

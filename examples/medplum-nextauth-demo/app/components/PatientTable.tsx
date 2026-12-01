@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 'use client';
 
-import React from 'react';
-import { Bundle, Patient } from '@medplum/fhirtypes';
 import { Table } from '@mantine/core';
+import type { Bundle, Patient } from '@medplum/fhirtypes';
+import React from 'react';
 
 type PatientTableProps = {
   patients: Bundle<Patient>;

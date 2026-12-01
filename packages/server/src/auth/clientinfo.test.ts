@@ -1,9 +1,11 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ClientApplication } from '@medplum/fhirtypes';
 import express from 'express';
-import { ClientApplication } from '@medplum/fhirtypes';
-import { initApp, initAppServices, shutdownApp } from '../app';
+import request from 'supertest';
+import { initApp, shutdownApp } from '../app';
 import { loadTestConfig } from '../config/loader';
 import { createTestClient } from '../test.setup';
-import request from 'supertest';
 
 const app = express();
 let client: ClientApplication;
@@ -11,9 +13,8 @@ let client: ClientApplication;
 describe('OAuth utils', () => {
   beforeAll(async () => {
     const config = await loadTestConfig();
-    await initAppServices(config);
-    client = await createTestClient();
     await initApp(app, config);
+    client = await createTestClient();
   });
 
   afterAll(async () => {

@@ -1,6 +1,9 @@
-import { ContentType, MedplumClient, isCoding, isResource } from '@medplum/core';
-import { Identifier, Questionnaire } from '@medplum/fhirtypes';
-import { HGAutocompleteBotResponse, LabOrganization, TestCoding } from '@medplum/health-gorilla-core';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { MedplumClient } from '@medplum/core';
+import { ContentType, isCoding, isResource } from '@medplum/core';
+import type { Identifier, Questionnaire } from '@medplum/fhirtypes';
+import type { HGAutocompleteBotResponse, LabOrganization, TestCoding } from '@medplum/health-gorilla-core';
 
 export type LabSearchParams = { type: 'lab'; query: string };
 export type TestSearchParams = { type: 'test'; query: string; labId: string };
@@ -30,7 +33,7 @@ export function getAutocompleteSearchFunction(
     const { result } = botResponse;
     switch (botResponse.type) {
       case 'lab': {
-        if (Array.isArray(result) && result.every((item) => isResource(item) && item.resourceType === 'Organization')) {
+        if (Array.isArray(result) && result.every((item) => isResource(item, 'Organization'))) {
           return { type: 'lab', result } as LabSearchResult;
         }
         break;

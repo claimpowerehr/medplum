@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { getReferenceString, indexSearchParameterBundle, indexStructureDefinitionBundle } from '@medplum/core';
-import { Bundle, SearchParameter } from '@medplum/fhirtypes';
 import { SEARCH_PARAMETER_BUNDLE_FILES, readJson } from '@medplum/definitions';
+import type { Bundle, SearchParameter } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
+import { vi } from 'vitest';
+import { handler } from './obstetric-encounter-note';
 import {
   encounter,
   fullResponse,
@@ -10,8 +14,6 @@ import {
   onlyCondition,
   responseWithNoAssessment,
 } from './test-data/obstetric-encounter-note-test-data';
-import { handler } from './obstetric-encounter-note';
-import { vi } from 'vitest';
 
 describe('Obstetric Encounter Note', async () => {
   const bot = { reference: 'Bot/123' };
@@ -84,10 +86,10 @@ describe('Obstetric Encounter Note', async () => {
     const responseBundle = await handler(medplum, { bot, input: onlyCondition, contentType, secrets: {} });
 
     const observations = await medplum.searchResources('Observation', {
-      encounter: getReferenceString(encounter),
+      encounter: getReferenceString(testEncounter),
     });
     const clinicalImpressions = await medplum.searchResources('ClinicalImpression', {
-      encounter: getReferenceString(encounter),
+      encounter: getReferenceString(testEncounter),
     });
 
     expect(responseBundle.entry?.length).toBe(1);

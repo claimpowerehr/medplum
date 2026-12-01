@@ -1,14 +1,31 @@
-import { Logger, ProfileResource, isUUID, parseLogLevel } from '@medplum/core';
-import { Bot, ClientApplication, Extension, Login, Project, ProjectMembership, Reference } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ProfileResource, WithId } from '@medplum/core';
+import { Logger, isUUID, parseLogLevel } from '@medplum/core';
+import type {
+  Bot,
+  ClientApplication,
+  Extension,
+  Login,
+  Project,
+  ProjectMembership,
+  Reference,
+} from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
-import { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { getConfig } from './config/loader';
 import { getRepoForLogin } from './fhir/accesspolicy';
-import { Repository, getSystemRepo } from './fhir/repo';
-import { AuthState, authenticateTokenImpl, isExtendedMode } from './oauth/middleware';
-import { IRequestContext, requestContextStore } from './request-context-store';
+import { FhirRateLimiter } from './fhir/fhirquota';
+import type { Repository } from './fhir/repo';
+import { getSystemRepo } from './fhir/repo';
+import { ResourceCap } from './fhir/resource-cap';
+import { globalLogger, systemLogger } from './logger';
+import type { AuthState } from './oauth/middleware';
+import { authenticateTokenImpl, isExtendedMode } from './oauth/middleware';
+import { getRedis } from './redis';
+import type { IRequestContext } from './request-context-store';
+import { requestContextStore } from './request-context-store';
 import { parseTraceparent } from './traceparent';
-import { systemLogger } from './logger';
 
 export class RequestContext implements IRequestContext {
   readonly requestId: string;
@@ -32,26 +49,50 @@ export class RequestContext implements IRequestContext {
   }
 }
 
+export type AuthenticatedContextOptions = {
+  logger?: Logger;
+  async?: boolean;
+};
+
 export class AuthenticatedRequestContext extends RequestContext {
+  readonly authState: Readonly<AuthState>;
+  readonly repo: Repository;
+  readonly isAsync: boolean;
+  readonly fhirRateLimiter?: FhirRateLimiter;
+  readonly resourceCap?: ResourceCap;
+
   constructor(
     requestId: string,
     traceId: string,
-    readonly authState: Readonly<AuthState>,
-    readonly repo: Repository,
-    logger?: Logger
+    authState: Readonly<AuthState>,
+    repo: Repository,
+    options?: AuthenticatedContextOptions
   ) {
     let loggerMetadata: Record<string, any> | undefined;
-    if (repo.currentProject()?.id) {
-      loggerMetadata = { projectId: repo.currentProject()?.id };
+    const projectId = repo.currentProject()?.id;
+    if (projectId) {
+      let profile = authState.membership.profile.reference;
+      const asUserProfile = authState.onBehalfOfMembership?.profile.reference;
+      if (asUserProfile && asUserProfile !== profile) {
+        profile += ` (as ${asUserProfile})`;
+      }
+      loggerMetadata = { projectId, profile };
     }
-    super(requestId, traceId, logger, loggerMetadata);
+    super(requestId, traceId, options?.logger, loggerMetadata);
+
+    this.fhirRateLimiter = getFhirRateLimiter(authState, this.logger, options?.async);
+    this.resourceCap = getResourceCap(authState, this.logger);
+
+    this.authState = authState;
+    this.repo = repo;
+    this.isAsync = options?.async ?? false;
   }
 
-  get project(): Project {
+  get project(): WithId<Project> {
     return this.authState.project;
   }
 
-  get membership(): ProjectMembership {
+  get membership(): WithId<ProjectMembership> {
     return this.authState.onBehalfOfMembership ?? this.authState.membership;
   }
 
@@ -63,6 +104,10 @@ export class AuthenticatedRequestContext extends RequestContext {
     return this.membership.profile;
   }
 
+  get authentication(): Readonly<AuthState> {
+    return this.authState;
+  }
+
   [Symbol.dispose](): void {
     this.repo[Symbol.dispose]();
   }
@@ -71,9 +116,9 @@ export class AuthenticatedRequestContext extends RequestContext {
     return new AuthenticatedRequestContext(
       ctx?.requestId ?? '',
       ctx?.traceId ?? '',
-      {} as unknown as AuthState,
+      { userConfig: {} } as unknown as AuthState,
       getSystemRepo(),
-      systemLogger
+      { logger: systemLogger }
     );
   }
 }
@@ -100,9 +145,8 @@ export function getAuthenticatedContext(): AuthenticatedRequestContext {
 
 export async function attachRequestContext(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { requestId, traceId } = requestIds(req);
-
     let ctx: RequestContext;
+    const { requestId, traceId } = requestIds(req);
     const authState = await authenticateTokenImpl(req);
     if (authState) {
       const repo = await getRepoForLogin(authState, isExtendedMode(req));
@@ -110,7 +154,6 @@ export async function attachRequestContext(req: Request, res: Response, next: Ne
     } else {
       ctx = new RequestContext(requestId, traceId);
     }
-
     requestContextStore.run(ctx, () => next());
   } catch (err) {
     next(err);
@@ -130,6 +173,22 @@ export function tryRunInRequestContext<T>(requestId: string | undefined, traceId
   } else {
     return fn();
   }
+}
+
+export async function runInAsyncContext<T>(
+  authState: Readonly<AuthState>,
+  requestId: string | undefined,
+  traceId: string | undefined,
+  fn: () => T
+): Promise<T> {
+  const repo = await getRepoForLogin(authState, true);
+  requestId ??= randomUUID();
+  traceId ??= randomUUID();
+
+  return requestContextStore.run(
+    new AuthenticatedRequestContext(requestId, traceId, authState, repo, { async: true }),
+    fn
+  );
 }
 
 export function getTraceId(req: Request): string | undefined {
@@ -199,4 +258,24 @@ function requestIds(req: Request): { requestId: string; traceId: string } {
 
 function write(msg: string): void {
   process.stdout.write(msg + '\n');
+}
+
+function getFhirRateLimiter(authState: AuthState, logger?: Logger, async?: boolean): FhirRateLimiter | undefined {
+  const defaultUserLimit = authState.project?.systemSetting?.find((s) => s.name === 'userFhirQuota')?.valueInteger;
+  const userSpecificLimit = authState.userConfig.option?.find((o) => o.id === 'fhirQuota')?.valueInteger;
+  const userLimit = userSpecificLimit ?? defaultUserLimit ?? getConfig().defaultFhirQuota;
+
+  const perProjectLimit = authState.project?.systemSetting?.find((s) => s.name === 'totalFhirQuota')?.valueInteger;
+  const projectLimit = perProjectLimit ?? userLimit * 10;
+
+  return authState.membership
+    ? new FhirRateLimiter(getRedis(), authState, userLimit, projectLimit, logger ?? globalLogger, async)
+    : undefined;
+}
+
+function getResourceCap(authState: AuthState, logger?: Logger): ResourceCap | undefined {
+  const projectLimit = authState.project?.systemSetting?.find((s) => s.name === 'resourceCap')?.valueInteger;
+  return authState.membership && projectLimit
+    ? new ResourceCap(getRedis(), authState, projectLimit, logger ?? globalLogger)
+    : undefined;
 }

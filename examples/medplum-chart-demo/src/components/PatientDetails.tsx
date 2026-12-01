@@ -1,10 +1,14 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Tabs } from '@mantine/core';
 import { showNotification } from '@mantine/notifications';
-import { normalizeErrorString, Operator, SearchRequest } from '@medplum/core';
-import { Patient, Resource } from '@medplum/fhirtypes';
+import { normalizeErrorString, Operator } from '@medplum/core';
+import type { SearchRequest } from '@medplum/core';
+import type { Patient, Resource } from '@medplum/fhirtypes';
 import { Document, ResourceForm, ResourceHistoryTable, ResourceTable, SearchControl, useMedplum } from '@medplum/react';
 import { IconCircleCheck, IconCircleOff } from '@tabler/icons-react';
-import { useNavigate } from 'react-router-dom';
+import type { JSX } from 'react';
+import { useNavigate } from 'react-router';
 import { cleanResource } from '../utils';
 import { ClinicalImpressionDisplay } from './ClinicalImpressionDisplay';
 import { PatientObservations } from './PatientObservations';
@@ -32,7 +36,7 @@ export function PatientDetails(props: PatientDetailsProps): JSX.Element {
   const currentTab = tab && tabs.map((t) => t[0]).includes(tab) ? tab : tabs[0][0];
 
   function handleTabChange(newTab: string | null): void {
-    navigate(`/Patient/${id}/${newTab ?? ''}`);
+    navigate(`/Patient/${id}/${newTab ?? ''}`)?.catch(console.error);
   }
 
   function handlePatientEdit(resource: Resource): void {
@@ -46,7 +50,7 @@ export function PatientDetails(props: PatientDetailsProps): JSX.Element {
           title: 'Success',
           message: 'Patient edited',
         });
-        navigate(`/Patient/${id}/details`);
+        navigate(`/Patient/${id}/details`)?.catch(console.error);
         window.scrollTo(0, 0);
       })
       .catch((err) => {
@@ -89,7 +93,7 @@ export function PatientDetails(props: PatientDetailsProps): JSX.Element {
             search={encounterSearch}
             hideFilters={true}
             hideToolbar={true}
-            onClick={(e) => navigate(`/${e.resource.resourceType}/${e.resource.id}`)}
+            onClick={(e) => navigate(`/${e.resource.resourceType}/${e.resource.id}`)?.catch(console.error)}
           />
         </Tabs.Panel>
         <Tabs.Panel value="clinical">

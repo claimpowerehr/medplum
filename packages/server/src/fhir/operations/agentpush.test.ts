@@ -1,12 +1,8 @@
-import {
-  AgentTransmitRequest,
-  AgentTransmitResponse,
-  allOk,
-  ContentType,
-  getReferenceString,
-  sleep,
-} from '@medplum/core';
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { AgentTransmitRequest, AgentTransmitResponse, WithId } from '@medplum/core';
+import { allOk, ContentType, getReferenceString, sleep } from '@medplum/core';
+import type {
   Agent,
   AsyncJob,
   Device,
@@ -17,21 +13,21 @@ import {
 } from '@medplum/fhirtypes';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
-import { Server } from 'node:http';
-import { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import request from 'supertest';
 import { initApp, shutdownApp } from '../../app';
 import { loadTestConfig } from '../../config/loader';
 import { getRedis } from '../../redis';
 import { initTestAuth, waitForAsyncJob } from '../../test.setup';
-import { AgentPushParameters } from './agentpush';
+import type { AgentPushParameters } from './agentpush';
 import { cleanupMockAgents, configMockAgents, mockAgentResponse } from './utils/agenttestutils';
 
 describe('Agent Push', () => {
   const app = express();
   let accessToken: string;
-  let agent: Agent;
-  let device: Device;
+  let agent: WithId<Agent>;
+  let device: WithId<Device>;
   let server: Server;
   let port: number;
 
@@ -41,7 +37,7 @@ describe('Agent Push', () => {
     accessToken = await initTestAuth();
 
     await new Promise<void>((resolve) => {
-      server.listen(0, 'localhost', 511, () => {
+      server.listen(0, 'localhost', 8514, () => {
         port = (server.address() as AddressInfo).port;
         resolve();
       });
@@ -59,7 +55,7 @@ describe('Agent Push', () => {
         status: 'active',
       });
     expect(res1.status).toBe(201);
-    agent = res1.body as Agent;
+    agent = res1.body as WithId<Agent>;
 
     const res2 = await request(app)
       .post(`/fhir/R4/Device`)
@@ -71,7 +67,7 @@ describe('Agent Push', () => {
         url: 'mllp://192.168.50.10:56001',
       });
     expect(res2.status).toBe(201);
-    device = res2.body as Device;
+    device = res2.body as WithId<Device>;
 
     configMockAgents(port);
   });
@@ -252,7 +248,7 @@ describe('Agent Push', () => {
       .send({ resourceType: 'Device' });
     expect(res1.status).toBe(201);
 
-    const device2 = res1.body as Device;
+    const device2 = res1.body as WithId<Device>;
 
     const res2 = await request(app)
       .post(`/fhir/R4/Agent/${agent.id}/$push`)
@@ -579,7 +575,7 @@ round-trip min/avg/max/stddev = 0.081/0.081/0.081/nan ms`,
       } satisfies Agent);
     expect(res1.status).toBe(201);
 
-    const agent = res1.body as Agent;
+    const agent = res1.body as WithId<Agent>;
 
     const { cleanup } = await mockAgentResponse<AgentTransmitRequest, AgentTransmitResponse>(
       agent,
@@ -593,7 +589,7 @@ round-trip min/avg/max/stddev = 0.081/0.081/0.081/nan ms`,
       'MSA|AA|9B38584D|Everything was okay dokay!|';
 
     const res = await request(app)
-      .post(`/fhir/R4/Agent/${agent.id as string}/$push`)
+      .post(`/fhir/R4/Agent/${agent.id}/$push`)
       .set('Authorization', 'Bearer ' + accessToken)
       .send({
         contentType: ContentType.HL7_V2,
@@ -633,7 +629,7 @@ round-trip min/avg/max/stddev = 0.081/0.081/0.081/nan ms`,
       } satisfies Agent);
     expect(res1.status).toBe(201);
 
-    const agent = res1.body as Agent;
+    const agent = res1.body as WithId<Agent>;
 
     const { cleanup } = await mockAgentResponse<AgentTransmitRequest, AgentTransmitResponse>(
       agent,
@@ -648,7 +644,7 @@ round-trip min/avg/max/stddev = 0.081/0.081/0.081/nan ms`,
     );
 
     const res = await request(app)
-      .post(`/fhir/R4/Agent/${agent.id as string}/$push`)
+      .post(`/fhir/R4/Agent/${agent.id}/$push`)
       .set('Authorization', 'Bearer ' + accessToken)
       .send({
         contentType: ContentType.PING,

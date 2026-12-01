@@ -1,4 +1,6 @@
-import { MedplumInfraConfig } from '@medplum/core';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { MedplumInfraConfig } from '@medplum/core';
 import { color } from '../util/color';
 import { getConfigFileName, readConfig, readServerConfig } from '../utils';
 import { closeTerminal, initTerminal, print, yesOrNo } from './terminal';
@@ -59,11 +61,7 @@ export async function updateConfigCommand(tag: string, options: UpdateConfigOpti
     if (options.dryrun) {
       console.log(color.yellow('Dry run - skipping updates!'));
     } else if (options.yes || (await yesOrNo('Do you want to store these values in AWS Parameter Store?'))) {
-      await writeParameters(
-        infraConfig.region,
-        `/medplum/${infraConfig.name}/`,
-        serverConfig as Record<string, string | number>
-      );
+      await writeParameters(infraConfig.region, `/medplum/${infraConfig.name}/`, serverConfig);
     }
   } finally {
     closeTerminal();

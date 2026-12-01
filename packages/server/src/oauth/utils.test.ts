@@ -1,5 +1,7 @@
-import { OperationOutcomeError } from '@medplum/core';
-import { ClientApplication, Login } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { OperationOutcomeError, WithId } from '@medplum/core';
+import type { ClientApplication, Login } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import { initAppServices, shutdownApp } from '../app';
 import { loadTestConfig } from '../config/loader';
@@ -8,6 +10,7 @@ import {
   getAuthTokens,
   getClientApplication,
   getMembershipsForLogin,
+  normalizeUserInfoUrl,
   tryLogin,
   validateLoginRequest,
   validatePkce,
@@ -48,7 +51,7 @@ describe('OAuth utils', () => {
   test('Login with missing email', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'password',
         email: '',
         password: 'medplum_admin',
@@ -66,7 +69,7 @@ describe('OAuth utils', () => {
   test('Login with missing password', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'password',
         email: 'admin@example.com',
         password: '',
@@ -84,7 +87,7 @@ describe('OAuth utils', () => {
   test('User not found', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'password',
         email: 'user-not-found@example.com',
         password: 'medplum_admin',
@@ -102,7 +105,7 @@ describe('OAuth utils', () => {
   test('Blank authentication method', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: '' as unknown as 'password',
         email: 'admin@example.com',
         password: 'medplum_admin',
@@ -120,7 +123,7 @@ describe('OAuth utils', () => {
   test('Invalid authentication method', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'xyz' as unknown as 'password',
         email: 'admin@example.com',
         scope: 'openid',
@@ -137,7 +140,7 @@ describe('OAuth utils', () => {
   test('Invalid google credentials', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'google',
         email: 'admin@example.com',
         scope: 'openid',
@@ -154,7 +157,7 @@ describe('OAuth utils', () => {
   test('Invalid scope', async () => {
     try {
       await tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'password',
         email: 'admin@example.com',
         password: 'medplum_admin',
@@ -205,7 +208,7 @@ describe('OAuth utils', () => {
   test('Login successfully', async () => {
     const login = await withTestContext(() =>
       tryLogin({
-        clientId: client.id as string,
+        clientId: client.id,
         authMethod: 'password',
         email: 'admin@example.com',
         password: 'medplum_admin',
@@ -251,7 +254,7 @@ describe('OAuth utils', () => {
     try {
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -273,7 +276,7 @@ describe('OAuth utils', () => {
     try {
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -294,7 +297,7 @@ describe('OAuth utils', () => {
     try {
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -317,7 +320,7 @@ describe('OAuth utils', () => {
     expect(() =>
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -335,7 +338,7 @@ describe('OAuth utils', () => {
     expect(() =>
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -359,7 +362,7 @@ describe('OAuth utils', () => {
     expect(() =>
       validatePkce(
         {
-          clientId: client.id as string,
+          clientId: client.id,
           authMethod: 'password',
           email: 'admin@example.com',
           password: 'medplum_admin',
@@ -415,7 +418,7 @@ describe('OAuth utils', () => {
     try {
       await getAuthTokens(
         { resourceType: 'User', id: '123', firstName: 'John', lastName: 'Doe' },
-        { resourceType: 'Login', user: { reference: 'User/123' } } as Login,
+        { resourceType: 'Login', id: '456', user: { reference: 'User/123' } } as WithId<Login>,
         {
           reference: 'Patient/123',
         }
@@ -431,6 +434,28 @@ describe('OAuth utils', () => {
     const client = await getClientApplication('medplum-cli');
     expect(client).toBeDefined();
     expect(client.id).toStrictEqual('medplum-cli');
+  });
+
+  describe('normalizeUserInfoUrl', () => {
+    test.each([
+      ['http://example.com/oauth2/userinfo', false],
+      [' http://example.com/oauth2/userinfo ', false],
+      ['https://example.com/oauth2/userinfo', false],
+      [' https://example.com/oauth2/userinfo ', false],
+      ['file://example.com/oauth2/userinfo', true],
+      [' file://example.com/oauth2/userinfo ', true],
+    ])('with URL [%s]', (userInfoUrl, expectError) => {
+      try {
+        normalizeUserInfoUrl(userInfoUrl);
+        if (expectError) {
+          fail('Expected error');
+        }
+      } catch (err) {
+        if (!expectError) {
+          throw err;
+        }
+      }
+    });
   });
 });
 

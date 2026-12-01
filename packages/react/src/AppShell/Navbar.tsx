@@ -1,8 +1,11 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Button, AppShell as MantineAppShell, ScrollArea, Space, Text } from '@mantine/core';
 import { useMedplumNavigate } from '@medplum/react-hooks';
 import { IconPlus } from '@tabler/icons-react';
 import cx from 'clsx';
-import { Fragment, MouseEventHandler, ReactNode, SyntheticEvent, useState } from 'react';
+import type { JSX, MouseEventHandler, ReactNode, SyntheticEvent } from 'react';
+import { Fragment, useState } from 'react';
 import { BookmarkDialog } from '../BookmarkDialog/BookmarkDialog';
 import { MedplumLink } from '../MedplumLink/MedplumLink';
 import { ResourceTypeInput } from '../ResourceTypeInput/ResourceTypeInput';
@@ -74,7 +77,7 @@ export function Navbar(props: NavbarProps): JSX.Element {
                     active={link.href === activeLink?.href}
                     onClick={(e) => onLinkClick(e, link.href)}
                   >
-                    <NavLinkIcon to={link.href} icon={link.icon} />
+                    <NavLinkIcon icon={link.icon} />
                     <span>{link.label}</span>
                   </NavbarLink>
                 ))}
@@ -127,7 +130,6 @@ function NavbarLink(props: NavbarLinkProps): JSX.Element {
 }
 
 interface NavLinkIconProps {
-  readonly to: string;
   readonly icon?: JSX.Element;
 }
 

@@ -1,17 +1,19 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { InternalSchemaElement, InternalTypeSchema } from '@medplum/core';
 import {
   buildTypeName,
   capitalize,
+  escapeHtml,
   FileBuilder,
   getAllDataTypes,
   indexStructureDefinitionBundle,
-  InternalSchemaElement,
-  InternalTypeSchema,
   isLowerCase,
   isResourceTypeSchema,
   wordWrap,
 } from '@medplum/core';
 import { readJson } from '@medplum/definitions';
-import { Bundle, ElementDefinitionType } from '@medplum/fhirtypes';
+import type { Bundle, ElementDefinitionType } from '@medplum/fhirtypes';
 import { mkdirSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { getValueSetValues } from './valuesets';
@@ -369,19 +371,6 @@ function getTypeScriptTypeForProperty(
     return baseType + '[]';
   }
   return baseType;
-}
-
-function escapeHtml(unsafe: string): string {
-  return unsafe
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/“/g, '&ldquo;')
-    .replace(/”/g, '&rdquo;')
-    .replace(/‘/g, '&lsquo;')
-    .replace(/’/g, '&rsquo;')
-    .replace(/…/g, '&hellip;');
 }
 
 if (process.argv[1].endsWith('index.ts')) {

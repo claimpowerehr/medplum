@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { Button, Group, Modal } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { showNotification } from '@mantine/notifications';
 import { createReference, getQuestionnaireAnswers, normalizeErrorString } from '@medplum/core';
-import {
+import type {
   Appointment,
   Coding,
   Patient,
@@ -14,8 +16,9 @@ import {
 } from '@medplum/fhirtypes';
 import { QuestionnaireForm, useMedplum, useMedplumProfile } from '@medplum/react';
 import { IconCircleCheck, IconCircleOff, IconEdit, IconTrash } from '@tabler/icons-react';
-import { Event } from 'react-big-calendar';
-import { useNavigate } from 'react-router-dom';
+import type { JSX } from 'react';
+import type { Event } from 'react-big-calendar';
+import { useNavigate } from 'react-router';
 import { CreateUpdateSlot } from './CreateUpdateSlot';
 
 interface CreateAppointmentProps {
@@ -101,7 +104,7 @@ export function CreateAppointment(props: CreateAppointmentProps): JSX.Element | 
       appointment = await medplum.executeBot({ system: 'http://example.com', value: 'book-appointment' }, appointment);
 
       // Navigate to the appointment detail page
-      navigate(`/Appointment/${appointment.id}`);
+      navigate(`/Appointment/${appointment.id}`)?.catch(console.error);
       onAppointmentsUpdated();
       showNotification({
         icon: <IconCircleCheck />,

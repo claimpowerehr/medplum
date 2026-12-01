@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { TypedEventTarget } from '../eventtarget';
 
 /*!
@@ -200,7 +202,7 @@ export class ReconnectingWebSocket<WS extends IWebSocket = WebSocket>
   private _closeCalled = false;
   private _messageQueue: Message[] = [];
 
-  private _debugLogger = console.log.bind(console);
+  private readonly _debugLogger = console.log.bind(console);
 
   protected _url: string;
   protected _protocols?: ProtocolsProvider;
@@ -515,7 +517,7 @@ export class ReconnectingWebSocket<WS extends IWebSocket = WebSocket>
     this._retryCount = 0;
   }
 
-  private _handleOpen = (event: Event): void => {
+  private readonly _handleOpen = (event: Event): void => {
     this._debug('open event');
     const { minUptime = DEFAULT.minUptime } = this._options;
 
@@ -536,7 +538,7 @@ export class ReconnectingWebSocket<WS extends IWebSocket = WebSocket>
     this.dispatchEvent(cloneEvent(event));
   };
 
-  private _handleMessage = (event: MessageEvent): void => {
+  private readonly _handleMessage = (event: MessageEvent): void => {
     this._debug('message event');
 
     if (this.onmessage) {
@@ -545,7 +547,7 @@ export class ReconnectingWebSocket<WS extends IWebSocket = WebSocket>
     this.dispatchEvent(cloneEvent(event));
   };
 
-  private _handleError = (event: ErrorEvent): void => {
+  private readonly _handleError = (event: ErrorEvent): void => {
     this._debug('error event', event.message);
     this._disconnect(undefined, event.message === 'TIMEOUT' ? 'timeout' : undefined);
 
@@ -558,7 +560,7 @@ export class ReconnectingWebSocket<WS extends IWebSocket = WebSocket>
     this._connect();
   };
 
-  private _handleClose = (event: CloseEvent): void => {
+  private readonly _handleClose = (event: CloseEvent): void => {
     this._debug('close event');
     this._clearTimeouts();
 

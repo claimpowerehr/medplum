@@ -1,4 +1,6 @@
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type {
   Bundle,
   CodeableConcept,
   Coding,
@@ -10,9 +12,10 @@ import {
   StructureDefinition,
 } from '@medplum/fhirtypes';
 import { formatHumanName } from './format';
-import { SearchParameterDetails } from './search/details';
-import { InternalSchemaElement, InternalTypeSchema, getAllDataTypes, tryGetDataType } from './typeschema/types';
-import { capitalize, createReference } from './utils';
+import type { SearchParameterDetails } from './search/details';
+import type { InternalSchemaElement, InternalTypeSchema } from './typeschema/types';
+import { getAllDataTypes, tryGetDataType } from './typeschema/types';
+import { capitalize, getReferenceString, isResourceWithId } from './utils';
 
 export type TypeName<T> = T extends string
   ? 'string'
@@ -170,7 +173,8 @@ function getOrInitTypeSchema(resourceType: string): TypeInfo {
     globalSchema.types[resourceType] = typeSchema;
   }
 
-  if (!typeSchema.searchParams) {
+  // Binary has no search parameters; not even those inherited from Resource
+  if (!typeSchema.searchParams && resourceType !== 'Binary') {
     typeSchema.searchParams = {
       _id: {
         base: [resourceType],
@@ -418,21 +422,53 @@ export function getElementDefinitionFromElements(
 }
 
 /**
- * Typeguard to validate that an object is a FHIR resource
- * @param value - The object to check
- * @returns True if the input is of type 'object' and contains property 'resourceType'
+ * Returns true if the value is a TypedValue.
+ * @param value - The unknown value to check.
+ * @returns True if the value is a TypedValue.
  */
-export function isResource(value: unknown): value is Resource {
-  return !!(value && typeof value === 'object' && 'resourceType' in value);
+export function isTypedValue(value: unknown): value is TypedValue {
+  return !!(value && typeof value === 'object' && 'type' in value && 'value' in value);
 }
 
 /**
- * Typeguard to validate that an object is a FHIR resource
+ * Type guard to validate that an object is a FHIR resource
  * @param value - The object to check
+ * @param resourceType - Checks that the resource is of the given type
+ * @returns True if the input is of type 'object' and contains property 'resourceType'
+ */
+export function isResource<T extends Resource>(value: unknown, resourceType?: T['resourceType']): value is T {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  if (!('resourceType' in value)) {
+    return false;
+  }
+  if (resourceType && value.resourceType !== resourceType) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Type guard to validate that an object is a FHIR reference
+ * @param value - The object to check
+ * @param resourceType - Checks that the reference is of the given type
  * @returns True if the input is of type 'object' and contains property 'reference'
  */
-export function isReference(value: unknown): value is Reference & { reference: string } {
-  return !!(value && typeof value === 'object' && 'reference' in value && typeof value.reference === 'string');
+
+export function isReference<T extends Resource = Resource>(
+  value: unknown,
+  resourceType?: T['resourceType']
+): value is Reference<T> & { reference: string } {
+  // if the value is an object with a reference property and the reference is a string, then it is a reference
+  if (value && typeof value === 'object' && 'reference' in value && typeof value.reference === 'string') {
+    // if resourceType is provided, check if the reference matches the resource type
+    if (resourceType) {
+      return value.reference.match(new RegExp(`^${resourceType}(/|\\?)`)) !== null;
+    }
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -493,8 +529,8 @@ export function stringifyTypedValue(v: TypedValue): string {
     case PropertyType.Reference:
       return v.value.reference;
     default:
-      if (isResource(v.value)) {
-        return createReference(v.value).reference;
+      if (isResourceWithId(v.value)) {
+        return getReferenceString(v.value);
       }
       return JSON.stringify(v);
   }

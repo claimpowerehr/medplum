@@ -1,10 +1,12 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { ProfileResource, WithId } from '@medplum/core';
 import {
   ContentType,
   OAuthClientAssertionType,
   OAuthGrantType,
   OAuthTokenType,
   Operator,
-  ProfileResource,
   createReference,
   getStatus,
   isJwt,
@@ -13,23 +15,26 @@ import {
   parseJWTPayload,
   resolveId,
 } from '@medplum/core';
-import { ClientApplication, Login, Project, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
-import { createHash, randomUUID } from 'crypto';
-import { Request, RequestHandler, Response } from 'express';
-import { JWTVerifyOptions, createRemoteJWKSet, jwtVerify } from 'jose';
-import { asyncWrap } from '../async';
+import type { ClientApplication, Login, Project, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
+import { randomUUID } from 'crypto';
+import type { Request, RequestHandler, Response } from 'express';
+import type { JWTVerifyOptions } from 'jose';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { getUserConfiguration } from '../auth/me';
 import { getProjectIdByClientId } from '../auth/utils';
 import { getConfig } from '../config/loader';
 import { getAccessPolicyForLogin } from '../fhir/accesspolicy';
 import { getSystemRepo } from '../fhir/repo';
 import { getTopicForUser } from '../fhircast/utils';
-import { MedplumRefreshTokenClaims, generateSecret, verifyJwt } from './keys';
+import type { MedplumRefreshTokenClaims } from './keys';
+import { generateSecret, verifyJwt } from './keys';
 import {
   checkIpAccessRules,
   getAuthTokens,
   getClientApplication,
   getClientApplicationMembership,
   getExternalUserInfo,
+  hashCode,
   revokeLogin,
   timingSafeEqualStr,
   tryLogin,
@@ -48,8 +53,10 @@ type FhircastProps = { 'hub.topic': string; 'hub.url': string };
  *  3) Refresh - for "remember me" long term access
  *
  * See: https://openid.net/specs/openid-connect-core-1_0.html#TokenEndpoint
+ * @param req - The request object
+ * @param res - The response object
  */
-export const tokenHandler: RequestHandler = asyncWrap(async (req: Request, res: Response) => {
+export const tokenHandler: RequestHandler = async (req: Request, res: Response): Promise<void> => {
   if (!req.is(ContentType.FORM_URL_ENCODED)) {
     res.status(400).send('Unsupported content type');
     return;
@@ -77,7 +84,7 @@ export const tokenHandler: RequestHandler = asyncWrap(async (req: Request, res: 
     default:
       sendTokenError(res, 'invalid_request', 'Unsupported grant_type');
   }
-});
+};
 
 /**
  * Handles the "Client Credentials" OAuth flow.
@@ -103,7 +110,7 @@ async function handleClientCredentials(req: Request, res: Response): Promise<voi
   }
 
   const systemRepo = getSystemRepo();
-  let client: ClientApplication;
+  let client: WithId<ClientApplication>;
   try {
     client = await systemRepo.readResource<ClientApplication>('ClientApplication', clientId);
   } catch (_err) {
@@ -145,7 +152,8 @@ async function handleClientCredentials(req: Request, res: Response): Promise<voi
   // TODO: build full AuthState object, including on-behalf-of
 
   try {
-    const accessPolicy = await getAccessPolicyForLogin({ project, login, membership });
+    const userConfig = await getUserConfiguration(systemRepo, project, membership);
+    const accessPolicy = await getAccessPolicyForLogin({ project, login, membership, userConfig });
     await checkIpAccessRules(login, accessPolicy);
   } catch (err) {
     sendTokenError(res, 'invalid_request', normalizeErrorString(err));
@@ -191,7 +199,7 @@ async function handleAuthorizationCode(req: Request, res: Response): Promise<voi
     return;
   }
 
-  const login = searchResult.entry[0].resource as Login;
+  const login = searchResult.entry[0].resource as WithId<Login>;
 
   if (clientId && login.client?.reference !== 'ClientApplication/' + clientId) {
     sendTokenError(res, 'invalid_request', 'Invalid client');
@@ -226,11 +234,7 @@ async function handleAuthorizationCode(req: Request, res: Response): Promise<voi
     return;
   }
 
-  if (clientSecret) {
-    if (!(await validateClientIdAndSecret(res, client, clientSecret))) {
-      return;
-    }
-  } else if (!client?.pkceOptional) {
+  if (!client?.pkceOptional) {
     if (login.codeChallenge) {
       const codeVerifier = req.body.code_verifier;
       if (!codeVerifier) {
@@ -244,6 +248,10 @@ async function handleAuthorizationCode(req: Request, res: Response): Promise<voi
       }
     } else {
       sendTokenError(res, 'invalid_request', 'Missing verification context');
+      return;
+    }
+  } else if (clientSecret) {
+    if (!(await validateClientIdAndSecret(res, client, clientSecret))) {
       return;
     }
   }
@@ -275,9 +283,9 @@ async function handleRefreshToken(req: Request, res: Response): Promise<void> {
   const systemRepo = getSystemRepo();
   const login = await systemRepo.readResource<Login>('Login', claims.login_id);
 
-  if (login.refreshSecret === undefined) {
+  if (login.refreshSecret === undefined || !claims.refresh_secret) {
     // This token does not have a refresh available
-    sendTokenError(res, 'invalid_request', 'Invalid token');
+    sendTokenError(res, 'invalid_request', 'Invalid refresh token');
     return;
   }
 
@@ -343,7 +351,14 @@ async function handleRefreshToken(req: Request, res: Response): Promise<void> {
  * @returns Promise to complete.
  */
 async function handleTokenExchange(req: Request, res: Response): Promise<void> {
-  return exchangeExternalAuthToken(req, res, req.body.client_id, req.body.subject_token, req.body.subject_token_type);
+  return exchangeExternalAuthToken(
+    req,
+    res,
+    req.body.client_id,
+    req.body.subject_token,
+    req.body.subject_token_type,
+    req.body.membership_id
+  );
 }
 
 /**
@@ -354,13 +369,15 @@ async function handleTokenExchange(req: Request, res: Response): Promise<void> {
  * @param clientId - The client application ID.
  * @param subjectToken - The subject token. Only access tokens are currently supported.
  * @param subjectTokenType - The subject token type as defined in Section 3.  Only "urn:ietf:params:oauth:token-type:access_token" is currently supported.
+ * @param membershipId - Optional membership ID to restrict the exchange to.
  */
 export async function exchangeExternalAuthToken(
   req: Request,
   res: Response,
   clientId: string,
   subjectToken: string,
-  subjectTokenType: OAuthTokenType
+  subjectTokenType: OAuthTokenType,
+  membershipId?: string
 ): Promise<void> {
   if (!clientId) {
     sendTokenError(res, 'invalid_request', 'Invalid client');
@@ -388,7 +405,7 @@ export async function exchangeExternalAuthToken(
 
   let userInfo;
   try {
-    userInfo = await getExternalUserInfo(idp, subjectToken);
+    userInfo = await getExternalUserInfo(idp.userInfoUrl, subjectToken, idp);
   } catch (err: any) {
     const outcome = normalizeOperationOutcome(err);
     sendTokenError(res, 'invalid_request', normalizeErrorString(err), getStatus(outcome));
@@ -413,6 +430,8 @@ export async function exchangeExternalAuthToken(
     nonce: req.body.nonce || randomUUID(),
     remoteAddress: req.ip,
     userAgent: req.get('User-Agent'),
+    forceUseFirstMembership: true,
+    membershipId,
   });
 
   await sendTokenResponse(res, login, client);
@@ -550,14 +569,26 @@ async function validateClientIdAndSecret(
     return false;
   }
 
+  let failed = false;
+
   // Use a timing-safe-equal here so that we don't expose timing information which could be
   // used to infer the secret value
   if (!timingSafeEqualStr(client.secret, clientSecret)) {
-    sendTokenError(res, 'invalid_request', 'Invalid secret');
-    return false;
+    failed = true;
+  }
+  // Always perform a second comparison, in order to not leak timing information about the presence or absence of
+  // a retiring secret
+  const secondarySecret = client.retiringSecret ?? client.secret;
+  if (timingSafeEqualStr(secondarySecret, clientSecret)) {
+    failed = false;
   }
 
-  return true;
+  if (failed) {
+    sendTokenError(res, 'invalid_request', 'Invalid secret');
+    return false;
+  } else {
+    return true;
+  }
 }
 
 /**
@@ -566,7 +597,7 @@ async function validateClientIdAndSecret(
  * @param login - The user login.
  * @param client - The client application. Optional.
  */
-async function sendTokenResponse(res: Response, login: Login, client?: ClientApplication): Promise<void> {
+async function sendTokenResponse(res: Response, login: WithId<Login>, client?: ClientApplication): Promise<void> {
   const config = getConfig();
 
   const systemRepo = getSystemRepo();
@@ -606,8 +637,7 @@ async function sendTokenResponse(res: Response, login: Login, client?: ClientApp
     fhircastProps['hub.topic'] = topic;
   }
 
-  const decodedAccessToken = await verifyJwt(tokens.accessToken);
-  const { exp, iat } = decodedAccessToken.payload;
+  const { exp, iat } = parseJWTPayload(tokens.accessToken);
 
   res.status(200).json({
     token_type: 'Bearer',
@@ -658,22 +688,4 @@ function verifyCode(challenge: string, method: string, verifier: string): boolea
   }
 
   return false;
-}
-
-/**
- * Returns the base64-url-encoded SHA256 hash of the code.
- * The details around '+', '/', and '=' are important for compatibility.
- * See: https://auth0.com/docs/flows/call-your-api-using-the-authorization-code-flow-with-pkce
- * See: packages/client/src/crypto.ts
- * @param code - The input code.
- * @returns The base64-url-encoded SHA256 hash.
- */
-export function hashCode(code: string): string {
-  return createHash('sha256')
-    .update(code)
-    .digest()
-    .toString('base64')
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replaceAll('=', '');
 }

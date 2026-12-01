@@ -1,4 +1,6 @@
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type {
   Address,
   CodeableConcept,
   Coding,
@@ -13,7 +15,7 @@ import {
   Timing,
   TimingRepeat,
 } from '@medplum/fhirtypes';
-import { TypedValue } from './types';
+import type { TypedValue } from './types';
 import { capitalize, stringify } from './utils';
 
 export interface AddressFormatOptions {
@@ -54,7 +56,7 @@ export function typedValueToString(typedValue: TypedValue | undefined): string {
     case 'Reference':
       return formatReferenceString(typedValue.value);
     default:
-      return typedValue.value.toString();
+      return typedValue.value?.toString() ?? '';
   }
 }
 
@@ -76,7 +78,11 @@ export function formatReferenceString(value: Reference | undefined): string {
  * @param options - Optional address format options.
  * @returns The formatted address string.
  */
-export function formatAddress(address: Address, options?: AddressFormatOptions): string {
+export function formatAddress(address: Address | undefined, options?: AddressFormatOptions): string {
+  if (!address) {
+    return '';
+  }
+
   const builder = [];
 
   if (address.line) {
@@ -110,7 +116,11 @@ export function formatAddress(address: Address, options?: AddressFormatOptions):
  * @param options - Optional name format options.
  * @returns The formatted name string.
  */
-export function formatHumanName(name: HumanName, options?: HumanNameFormatOptions): string {
+export function formatHumanName(name: HumanName | undefined, options?: HumanNameFormatOptions): string {
+  if (!name) {
+    return '';
+  }
+
   const builder = [];
 
   if (name.prefix && options?.prefix !== false) {

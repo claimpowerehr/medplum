@@ -28,7 +28,7 @@ If you want to run bots locally, you should use a VM Context. For more details s
 
 The first thing we'll do is set up a Git repository to host your Bot code. While you can set up bots in any git repository, we provide a [template Git repository](https://github.com/medplum/medplum-demo-bots) to help you get started.
 
-The Medplum Bot SDK requires [Node.js](https://docs.npmjs.com/downloading-and-installing-node-js-and-npm). Version 18+ required, but version 20+ is recommended.
+The Medplum Bot SDK requires [Node.js](https://docs.npmjs.com/downloading-and-installing-node-js-and-npm). Version 20+ is required.
 
 Clone the repo and install the dependencies
 
@@ -40,9 +40,9 @@ npm install
 
 ## Setting up your Permissions
 
-Because Bots contain important or sensitive code, it's important to prevent unauthorized users from modifying your Bots. Medplum uses the [client credentials workflow](/docs/auth/methods/client-credentials) authenticate the [Medplum CLI](https://github.com/medplum/medplum/tree/main/packages/cli).
+Because Bots contain important or sensitive code, it's important to prevent unauthorized users from modifying your Bots. Medplum uses the [client credentials workflow](/docs/auth/client-credentials) authenticate the [Medplum CLI](https://github.com/medplum/medplum/tree/main/packages/cli).
 
-First, you should create a Client Application on the Medplum Server by following [these directions](/docs/auth/methods/client-credentials).
+First, you should create a Client Application on the Medplum Server by following [these directions](/docs/auth/client-credentials).
 
 The [Medplum CLI](https://github.com/medplum/medplum/tree/main/packages/cli) looks for two environment variables when authenticating: `MEDPLUM_CLIENT_ID` and `MEDPLUM_CLIENT_SECRET`.
 

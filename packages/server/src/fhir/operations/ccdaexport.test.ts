@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { ContentType, LOINC, createReference } from '@medplum/core';
-import { Condition, Observation, Organization, Patient, Practitioner } from '@medplum/fhirtypes';
+import type { Condition, Observation, Organization, Patient, Practitioner } from '@medplum/fhirtypes';
 import express from 'express';
 import request from 'supertest';
 import { initApp, shutdownApp } from '../../app';
@@ -70,9 +73,10 @@ describe('C-CDA Export', () => {
         code: { coding: [{ system: LOINC, code: '12345-6' }] },
         subject: createReference(patient),
         performer: [createReference(practitioner), createReference(organization)],
+        effectiveDateTime: new Date().toISOString(),
       } satisfies Observation);
     expect(res2.status).toBe(201);
-    const observation = res2.body as Observation;
+    const observation = res2.body as WithId<Observation>;
 
     // Create condition
     // This condition references the patient twice, once as subject and once as asserter
@@ -87,9 +91,10 @@ describe('C-CDA Export', () => {
         asserter: createReference(patient),
         subject: createReference(patient),
         recorder: createReference(practitioner),
+        recordedDate: new Date().toISOString(),
       } satisfies Condition);
     expect(res3.status).toBe(201);
-    const condition = res3.body as Condition;
+    const condition = res3.body as WithId<Condition>;
 
     // Execute the operation
     const res4 = await request(app)
@@ -100,7 +105,7 @@ describe('C-CDA Export', () => {
 
     const result = res4.text;
     expect(result.includes('<given>Alice</given>')).toBe(true);
-    expect(result.includes(observation.id as string)).toBe(true);
-    expect(result.includes(condition.id as string)).toBe(true);
+    expect(result.includes(observation.id)).toBe(true);
+    expect(result.includes(condition.id)).toBe(true);
   });
 });

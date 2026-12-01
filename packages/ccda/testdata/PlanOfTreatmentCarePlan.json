@@ -6,6 +6,7 @@
       "resource": {
         "resourceType": "Composition",
         "id": "3db70aff-83f5-4caf-91dc-d23fcc5e03bb",
+        "language": "en-US",
         "status": "final",
         "type": {
           "coding": [
@@ -73,7 +74,7 @@
       "resource": {
         "resourceType": "CarePlan",
         "id": "3f8b4e4c-7abc-40eb-b8d0-df32e46c086a",
-        "status": "active",
+        "status": "completed",
         "intent": "plan",
         "title": "CARE PLAN",
         "category": [

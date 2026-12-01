@@ -1,7 +1,10 @@
-import { Operator, SearchRequest } from '@medplum/core';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { SearchRequest } from '@medplum/core';
+import { Operator } from '@medplum/core';
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
-import { ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '../test-utils/render';
 import { SearchFilterEditor } from './SearchFilterEditor';
 
@@ -274,9 +277,7 @@ describe('SearchFilterEditor', () => {
     );
 
     // Wait for the resource to load
-    await act(async () => {
-      await waitFor(() => screen.queryAllByText('Last Updated').length > 0);
-    });
+    await waitFor(() => screen.queryAllByText('Last Updated').length > 0);
 
     const input = screen.getByTestId('filter-0-row-filter-value') as HTMLInputElement;
     expect(input.value).toMatch(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/);

@@ -1,9 +1,11 @@
-import { Bundle, Questionnaire, QuestionnaireResponse, SearchParameter } from '@medplum/fhirtypes';
-import { getGroupRepeatedAnswers } from './intake-utils';
-import { intakeQuestionnaire, intakeResponse } from './test-data/intake-form-test-data';
-import { MockClient } from '@medplum/mock';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { indexSearchParameterBundle, indexStructureDefinitionBundle } from '@medplum/core';
 import { readJson, SEARCH_PARAMETER_BUNDLE_FILES } from '@medplum/definitions';
+import type { Bundle, Questionnaire, QuestionnaireResponse, SearchParameter } from '@medplum/fhirtypes';
+import { MockClient } from '@medplum/mock';
+import { getGroupRepeatedAnswers } from './intake-utils';
+import { intakeQuestionnaire, intakeResponse } from './test-data/intake-form-test-data';
 
 describe('getAnswers', async () => {
   let medplum: MockClient, questionnaire: Questionnaire, response: QuestionnaireResponse;

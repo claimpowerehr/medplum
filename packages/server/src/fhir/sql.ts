@@ -1,17 +1,20 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { OperationOutcomeError, append, conflict, normalizeOperationOutcome, serverTimeout } from '@medplum/core';
-import { Period } from '@medplum/fhirtypes';
-import { Client, Pool, PoolClient } from 'pg';
+import type { Period } from '@medplum/fhirtypes';
+import type { Client, Pool, PoolClient } from 'pg';
 import { env } from 'process';
 import { getLogger } from '../logger';
 
 const DEBUG = env['SQL_DEBUG'];
 
-export enum ColumnType {
-  UUID = 'uuid',
-  TIMESTAMP = 'timestamp',
-  TEXT = 'text',
-  TSTZRANGE = 'tstzrange',
-}
+export const ColumnType = {
+  UUID: 'uuid',
+  TIMESTAMP: 'timestamp',
+  TEXT: 'text',
+  TSTZRANGE: 'tstzrange',
+} as const;
+export type ColumnType = (typeof ColumnType)[keyof typeof ColumnType];
 
 export type OperatorFunc = (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => void;
 
@@ -36,37 +39,82 @@ export const Operator = {
       sql.appendParameters(parameter, true);
     }
   },
-  LIKE: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
+  LOWER_LIKE: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
     sql.append('LOWER(');
     sql.appendColumn(column);
     sql.append(')');
     sql.append(' LIKE ');
     sql.param((parameter as string).toLowerCase());
   },
-  NOT_LIKE: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
-    sql.append('LOWER(');
+  ILIKE: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
     sql.appendColumn(column);
-    sql.append(')');
-    sql.append(' NOT LIKE ');
-    sql.param((parameter as string).toLowerCase());
+    sql.append(' ILIKE ');
+    sql.param(parameter as string);
   },
   '<': simpleBinaryOperator('<'),
   '<=': simpleBinaryOperator('<='),
   '>': simpleBinaryOperator('>'),
   '>=': simpleBinaryOperator('>='),
   IN: simpleBinaryOperator('IN'),
-  ARRAY_CONTAINS: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
+  /*
+    Why do both of these exist? Mainly for consideration when negating the condition:
+    Negating ARRAY_OVERLAPS_AND_IS_NOT_NULL includes records where the column is NULL.
+    Negating ARRAY_OVERLAPS does NOT include records where the column is NULL.
+  */
+  ARRAY_OVERLAPS: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
+    sql.appendColumn(column);
+    // && is the overlap operator, @> is the contains operator
+    // When `parameter` is a single value, @> is functionally equivalent to && and
+    // can lead to better query plans
+    if (sql.parameterCount(parameter) > 1) {
+      sql.append(' && ARRAY[');
+    } else {
+      sql.append(' @> ARRAY[');
+    }
+    sql.appendParameters(parameter, false);
+    sql.append(']');
+    if (paramType) {
+      sql.append('::' + paramType);
+    }
+  },
+  ARRAY_OVERLAPS_AND_IS_NOT_NULL: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
     sql.append('(');
     sql.appendColumn(column);
     sql.append(' IS NOT NULL AND ');
     sql.appendColumn(column);
-    sql.append(' && ARRAY[');
+    // && is the overlap operator, @> is the contains operator
+    // When `parameter` is a single value, @> is functionally equivalent to && and
+    // can lead to better query plans
+    if (sql.parameterCount(parameter) > 1) {
+      sql.append(' && ARRAY[');
+    } else {
+      sql.append(' @> ARRAY[');
+    }
     sql.appendParameters(parameter, false);
     sql.append(']');
     if (paramType) {
       sql.append('::' + paramType);
     }
     sql.append(')');
+  },
+  TOKEN_ARRAY_IREGEX: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
+    sql.append(`${TokenArrayToTextFn.name}(`);
+    sql.appendColumn(column);
+    sql.append(')');
+    sql.append(' ~* ');
+    sql.appendParameters(parameter, false);
+  },
+  ARRAY_EMPTY: (sql: SqlBuilder, column: Column, _parameter: any, paramType?: string) => {
+    sql.appendColumn(column);
+    sql.append(' = ARRAY[]');
+    if (paramType) {
+      sql.append('::' + paramType);
+    }
+  },
+  ARRAY_NOT_EMPTY: (sql: SqlBuilder, column: Column, _parameter: any, _paramType?: string) => {
+    sql.append('array_length(');
+    sql.appendColumn(column);
+    sql.append(', 1) > 0');
   },
   TSVECTOR_SIMPLE: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
     const query = formatTsquery(parameter);
@@ -94,29 +142,17 @@ export const Operator = {
     sql.param(query);
     sql.append(')');
   },
-  IN_SUBQUERY: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
+  IN_SUBQUERY: (sql: SqlBuilder, column: Column, expression: Expression, expressionType?: string) => {
     sql.appendColumn(column);
     sql.append('=ANY(');
-    if (paramType) {
+    if (expressionType) {
       sql.append('(');
     }
-    sql.appendExpression(parameter);
-    if (paramType) {
-      sql.append(')::' + paramType);
+    sql.appendExpression(expression);
+    if (expressionType) {
+      sql.append(')::' + expressionType);
     }
     sql.append(')');
-  },
-  LINK: (sql: SqlBuilder, column: Column, parameter: any, _paramType?: string) => {
-    sql.appendColumn(column);
-    sql.append('::TEXT = SPLIT_PART(');
-    sql.appendColumn(parameter as Column);
-    sql.append(`,'/',2)`);
-  },
-  REVERSE_LINK: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
-    sql.appendColumn(column);
-    sql.append(` = '${paramType}/'`);
-    sql.append('||');
-    sql.appendColumn(parameter as Column);
   },
   RANGE_OVERLAPS: (sql: SqlBuilder, column: Column, parameter: any, paramType?: string) => {
     sql.appendColumn(column);
@@ -173,21 +209,62 @@ export interface Expression {
   buildSql(builder: SqlBuilder): void;
 }
 
+abstract class Executable implements Expression {
+  buildSql(_builder: SqlBuilder): void {
+    throw new Error('Method not implemented');
+  }
+
+  async execute(conn: Pool | PoolClient): Promise<any[]> {
+    const sql = new SqlBuilder();
+    sql.appendExpression(this);
+    return (await sql.execute(conn)).rows;
+  }
+}
+
 export class Column implements Expression {
-  constructor(
-    readonly tableName: string | undefined,
-    readonly columnName: string,
-    readonly raw?: boolean,
-    readonly alias?: string
-  ) {}
+  readonly tableName: string | undefined;
+  actualColumnName: string;
+  readonly raw?: boolean;
+  readonly alias?: string;
+
+  constructor(tableName: string | undefined, columnName: string, raw?: boolean, alias?: string) {
+    this.tableName = tableName;
+    this.actualColumnName = columnName;
+    this.raw = raw;
+    this.alias = alias;
+  }
+
+  /**
+   * @returns - the column name to be used in the SQL query.
+   * This is the alias if provided, otherwise the actual column name.
+   */
+  get effectiveColumnName(): string {
+    return this.alias || this.actualColumnName;
+  }
 
   buildSql(sql: SqlBuilder): void {
     sql.appendColumn(this);
   }
 }
 
+export class Constant implements Expression {
+  readonly value: string;
+
+  constructor(value: string) {
+    this.value = value;
+  }
+
+  buildSql(sql: SqlBuilder): void {
+    sql.append(this.value);
+  }
+}
+
 export class Parameter implements Expression {
-  constructor(readonly value: string) {}
+  readonly value: string;
+
+  constructor(value: string) {
+    this.value = value;
+  }
 
   buildSql(sql: SqlBuilder): void {
     sql.param(this.value);
@@ -195,7 +272,11 @@ export class Parameter implements Expression {
 }
 
 export class Negation implements Expression {
-  constructor(readonly expression: Expression) {}
+  readonly expression: Expression;
+
+  constructor(expression: Expression) {
+    this.expression = expression;
+  }
 
   buildSql(sql: SqlBuilder): void {
     sql.append('NOT (');
@@ -206,17 +287,22 @@ export class Negation implements Expression {
 
 export class Condition implements Expression {
   readonly column: Column;
-  constructor(
-    column: Column | string,
-    readonly operator: keyof typeof Operator,
-    readonly parameter: any,
-    readonly parameterType?: string
-  ) {
-    if (operator === 'ARRAY_CONTAINS' && !parameterType) {
-      throw new Error('ARRAY_CONTAINS requires paramType');
+  readonly operator: keyof typeof Operator;
+  parameter: any;
+  readonly parameterType?: string;
+
+  constructor(column: Column | string, operator: keyof typeof Operator, parameter: any, parameterType?: string) {
+    if (
+      (operator === 'ARRAY_OVERLAPS_AND_IS_NOT_NULL' || operator === 'ARRAY_OVERLAPS' || operator === 'ARRAY_EMPTY') &&
+      !parameterType
+    ) {
+      throw new Error(`${operator} requires paramType`);
     }
 
     this.column = getColumn(column);
+    this.operator = operator;
+    this.parameter = parameter;
+    this.parameterType = parameterType;
   }
 
   buildSql(sql: SqlBuilder): void {
@@ -225,11 +311,31 @@ export class Condition implements Expression {
   }
 }
 
-export abstract class Connective implements Expression {
+export class TypedCondition<T extends keyof typeof Operator> extends Condition {
+  readonly operator: T;
+  readonly parameter: Parameters<(typeof Operator)[T]>[2];
+  readonly parameterType?: string;
   constructor(
-    readonly keyword: string,
-    readonly expressions: Expression[]
-  ) {}
+    column: Column | string,
+    operator: T,
+    parameter: Parameters<(typeof Operator)[T]>[2],
+    parameterType?: string
+  ) {
+    super(column, operator, parameter, parameterType);
+    this.operator = operator;
+    this.parameter = parameter;
+    this.parameterType = parameterType;
+  }
+}
+
+export abstract class Connective implements Expression {
+  readonly keyword: string;
+  readonly expressions: Expression[];
+
+  constructor(keyword: string, expressions: Expression[]) {
+    this.keyword = keyword;
+    this.expressions = expressions;
+  }
 
   whereExpr(expression: Expression): this {
     this.expressions.push(expression);
@@ -271,10 +377,13 @@ export class Disjunction extends Connective {
 }
 
 export class SqlFunction implements Expression {
-  constructor(
-    readonly name: string,
-    readonly args: (Expression | Column)[]
-  ) {}
+  readonly name: string;
+  readonly args: (Expression | Column)[];
+
+  constructor(name: string, args: (Expression | Column)[]) {
+    this.name = name;
+    this.args = args;
+  }
 
   buildSql(sql: SqlBuilder): void {
     sql.append(this.name + '(');
@@ -289,42 +398,88 @@ export class SqlFunction implements Expression {
   }
 }
 
-export class Union implements Expression {
+export class UnionAllBuilder {
+  private queryCount: number = 0;
+  sql: SqlBuilder;
+
+  constructor() {
+    this.sql = new SqlBuilder();
+  }
+
+  add(query: SelectQuery): void {
+    if (this.queryCount > 0) {
+      this.sql.append(' UNION ALL ');
+    }
+    this.sql.append('(');
+    this.sql.appendExpression(query);
+    this.sql.append(')');
+    this.queryCount++;
+  }
+
+  async execute(conn: Pool | PoolClient): Promise<any[]> {
+    return (await this.sql.execute(conn)).rows;
+  }
+}
+
+export class Union extends Executable implements Expression {
   readonly queries: SelectQuery[];
+  private allFlag = false;
+
   constructor(...queries: SelectQuery[]) {
+    super();
     this.queries = queries;
+  }
+
+  all(): this {
+    this.allFlag = true;
+    return this;
   }
 
   buildSql(sql: SqlBuilder): void {
     for (let i = 0; i < this.queries.length; i++) {
       if (i > 0) {
         sql.append(' UNION ');
+        if (this.allFlag) {
+          sql.append('ALL ');
+        }
       }
-      sql.append('(');
       sql.appendExpression(this.queries[i]);
-      sql.append(')');
     }
   }
 }
 
+export type JoinType = 'INNER JOIN' | 'LEFT JOIN' | 'INNER JOIN LATERAL' | 'LEFT JOIN LATERAL';
+
 export class Join {
-  constructor(
-    readonly joinType: 'LEFT JOIN' | 'INNER JOIN' | 'INNER JOIN LATERAL',
-    readonly joinItem: SelectQuery | string,
-    readonly joinAlias: string,
-    readonly onExpression: Expression
-  ) {}
+  readonly joinType: JoinType;
+  readonly joinItem: SelectQuery | string;
+  readonly joinAlias: string;
+  readonly onExpression: Expression;
+
+  constructor(joinType: JoinType, joinItem: SelectQuery | string, joinAlias: string, onExpression: Expression) {
+    this.joinType = joinType;
+    this.joinItem = joinItem;
+    this.joinAlias = joinAlias;
+    this.onExpression = onExpression;
+  }
 }
 
 export class GroupBy {
-  constructor(readonly column: Column) {}
+  readonly column: Column;
+
+  constructor(column: Column) {
+    this.column = column;
+  }
 }
 
 export class OrderBy {
-  constructor(
-    readonly key: Column | Expression,
-    readonly descending?: boolean
-  ) {}
+  readonly key: Column | Expression;
+  readonly descending?: boolean;
+
+  constructor(key: Column | Expression, descending?: boolean) {
+    this.key = key;
+    this.descending = descending;
+  }
 }
 
 export class SqlBuilder {
@@ -349,13 +504,13 @@ export class SqlBuilder {
 
   appendColumn(column: Column): this {
     if (column.raw) {
-      this.append(column.columnName);
+      this.append(column.actualColumnName);
     } else {
       if (column.tableName) {
         this.appendIdentifier(column.tableName);
         this.append('.');
       }
-      this.appendIdentifier(column.columnName);
+      this.appendIdentifier(column.actualColumnName);
     }
     if (column.alias) {
       this.append(' AS ');
@@ -372,11 +527,23 @@ export class SqlBuilder {
   param(value: any): this {
     if (value instanceof Column) {
       this.appendColumn(value);
+    } else if (value === null || value === undefined) {
+      this.append('NULL');
     } else {
       this.values.push(value);
       this.sql.push('$' + this.values.length);
     }
     return this;
+  }
+
+  parameterCount(value: any): number {
+    if (Array.isArray(value)) {
+      return value.length;
+    }
+    if (value instanceof Set) {
+      return value.size;
+    }
+    return 1;
   }
 
   appendParameters(parameter: any, addParens: boolean): void {
@@ -424,11 +591,18 @@ export class SqlBuilder {
       }
 
       return { rowCount: result.rowCount ?? 0, rows: result.rows };
-    } catch (err: any) {
+    } catch (err) {
       throw normalizeDatabaseError(err);
     }
   }
 }
+
+export const PostgresError = {
+  UniqueViolation: '23505',
+  SerializationFailure: '40001',
+  QueryCanceled: '57014',
+  InFailedSqlTransaction: '25P02',
+} as const;
 
 export function normalizeDatabaseError(err: any): OperationOutcomeError {
   if (err instanceof OperationOutcomeError) {
@@ -439,37 +613,43 @@ export function normalizeDatabaseError(err: any): OperationOutcomeError {
   // Handle known Postgres error codes
   // @see https://www.postgresql.org/docs/16/errcodes-appendix.html
   switch (err?.code) {
-    case '23505': // unique_violation
+    case PostgresError.UniqueViolation:
       // Duplicate key error -> 409 Conflict
       // @see https://github.com/brianc/node-postgres/issues/1602
-      return new OperationOutcomeError(conflict(err.detail));
-    case '40001': // serialization_failure
+      return new OperationOutcomeError(conflict(err.detail), err);
+    case PostgresError.SerializationFailure:
       // Transaction rollback due to serialization error -> 409 Conflict
-      return new OperationOutcomeError(conflict(err.message, err.code));
-    case '57014': // query_canceled
+      return new OperationOutcomeError(conflict(err.message, err.code), err);
+    case PostgresError.QueryCanceled:
       // Statement timeout -> 504 Gateway Timeout
       getLogger().warn('Database statement timeout', { error: err.message, stack: err.stack, code: err.code });
-      return new OperationOutcomeError(serverTimeout(err.message));
-    case '25P02': // in_failed_sql_transaction
+      return new OperationOutcomeError(serverTimeout(err.message), err);
+    case PostgresError.InFailedSqlTransaction:
       getLogger().warn('Statement in failed transaction', { stack: err.stack });
-      return new OperationOutcomeError(normalizeOperationOutcome(err));
+      return new OperationOutcomeError(normalizeOperationOutcome(err), err);
   }
 
   getLogger().error('Database error', { error: err.message, stack: err.stack, code: err.code });
-  return new OperationOutcomeError(normalizeOperationOutcome(err));
+  return new OperationOutcomeError(normalizeOperationOutcome(err), err);
 }
 
-export abstract class BaseQuery {
-  readonly tableName: string;
+export abstract class BaseQuery extends Executable {
+  readonly actualTableName: string;
   readonly predicate: Conjunction;
-  explain = false;
-  analyzeBuffers = false;
-  readonly alias?: string;
+  explain: boolean | string[] = false;
 
-  constructor(tableName: string, alias?: string) {
-    this.tableName = tableName;
-    this.alias = alias;
+  constructor(tableName: string) {
+    super();
+    this.actualTableName = tableName;
     this.predicate = new Conjunction([]);
+  }
+
+  /**
+   * @returns - the table name to be used in the SQL query.
+   * This is the alias if provided, otherwise the actual table name.
+   */
+  get effectiveTableName(): string {
+    return this.actualTableName;
   }
 
   whereExpr(expression: Expression): this {
@@ -478,7 +658,7 @@ export abstract class BaseQuery {
   }
 
   where(column: Column | string, operator?: keyof typeof Operator, value?: any, type?: string): this {
-    this.predicate.where(getColumn(column, this.tableName), operator, value, type);
+    this.predicate.where(getColumn(column, this.actualTableName), operator, value, type);
     return this;
   }
 
@@ -490,43 +670,54 @@ export abstract class BaseQuery {
   }
 }
 
-interface CTE {
+export interface CTE {
   name: string;
   expr: Expression;
   recursive?: boolean;
 }
 
-export class SelectQuery extends BaseQuery implements Expression {
-  readonly innerQuery?: SelectQuery | Union | ValuesQuery;
+export class SelectQuery extends BaseQuery {
+  readonly innerQuery?: BaseQuery | Union | ValuesQuery;
   readonly distinctOns: Column[];
   readonly columns: Column[];
   readonly joins: Join[];
   readonly groupBys: GroupBy[];
   readonly orderBys: OrderBy[];
+  private readonly alias?: string;
   with?: CTE;
   limit_: number;
   offset_: number;
   joinCount = 0;
 
-  constructor(tableName: string, innerQuery?: SelectQuery | Union | ValuesQuery, alias?: string) {
-    super(tableName, alias);
+  constructor(tableName: string, innerQuery?: BaseQuery | Union | ValuesQuery, alias?: string) {
+    super(tableName);
     this.innerQuery = innerQuery;
     this.distinctOns = [];
     this.columns = [];
     this.joins = [];
     this.groupBys = [];
     this.orderBys = [];
+    this.alias = alias;
     this.limit_ = 0;
     this.offset_ = 0;
   }
 
+  get effectiveTableName(): string {
+    return this.alias || this.actualTableName;
+  }
+
+  withCte(name: string, expr: Expression): this {
+    this.with = { name, expr };
+    return this;
+  }
+
   withRecursive(name: string, expr: Expression): this {
-    this.with = { name, expr: expr, recursive: true };
+    this.with = { name, expr, recursive: true };
     return this;
   }
 
   distinctOn(column: Column | string): this {
-    this.distinctOns.push(getColumn(column, this.tableName));
+    this.distinctOns.push(getColumn(column, this.effectiveTableName));
     return this;
   }
 
@@ -536,7 +727,14 @@ export class SelectQuery extends BaseQuery implements Expression {
   }
 
   column(column: Column | string): this {
-    this.columns.push(getColumn(column, this.tableName));
+    this.columns.push(getColumn(column, this.effectiveTableName));
+    return this;
+  }
+
+  addColumns(columns: Column[]): this {
+    for (const col of columns) {
+      this.columns.push(new Column(this.effectiveTableName, col.effectiveColumnName));
+    }
     return this;
   }
 
@@ -545,23 +743,18 @@ export class SelectQuery extends BaseQuery implements Expression {
     return `T${this.joinCount}`;
   }
 
-  join(
-    joinType: 'INNER JOIN' | 'INNER JOIN LATERAL' | 'LEFT JOIN',
-    joinItem: SelectQuery | string,
-    joinAlias: string,
-    onExpression: Expression
-  ): this {
+  join(joinType: JoinType, joinItem: SelectQuery | string, joinAlias: string, onExpression: Expression): this {
     this.joins.push(new Join(joinType, joinItem, joinAlias, onExpression));
     return this;
   }
 
   groupBy(column: Column | string): this {
-    this.groupBys.push(new GroupBy(getColumn(column, this.tableName)));
+    this.groupBys.push(new GroupBy(getColumn(column, this.effectiveTableName)));
     return this;
   }
 
   orderBy(column: Column | string, descending?: boolean): this {
-    this.orderBys.push(new OrderBy(getColumn(column, this.tableName), descending));
+    this.orderBys.push(new OrderBy(getColumn(column, this.effectiveTableName), descending));
     return this;
   }
 
@@ -583,8 +776,10 @@ export class SelectQuery extends BaseQuery implements Expression {
   buildSql(sql: SqlBuilder): void {
     if (this.explain) {
       sql.append('EXPLAIN ');
-      if (this.analyzeBuffers) {
-        sql.append('(ANALYZE, BUFFERS) ');
+      if (Array.isArray(this.explain)) {
+        sql.append('(');
+        sql.append(this.explain.join(', '));
+        sql.append(')');
       }
     }
     if (this.with) {
@@ -614,12 +809,6 @@ export class SelectQuery extends BaseQuery implements Expression {
       sql.append(' OFFSET ');
       sql.append(this.offset_);
     }
-  }
-
-  async execute(conn: Pool | PoolClient): Promise<any[]> {
-    const sql = new SqlBuilder();
-    sql.appendExpression(this);
-    return (await sql.execute(conn)).rows;
   }
 
   private buildDistinctOn(sql: SqlBuilder): void {
@@ -662,7 +851,7 @@ export class SelectQuery extends BaseQuery implements Expression {
       sql.append(') AS ');
     }
 
-    sql.appendIdentifier(this.tableName);
+    sql.appendIdentifier(this.actualTableName);
     if (this.alias) {
       sql.append(' ');
       sql.appendIdentifier(this.alias);
@@ -715,8 +904,8 @@ export class SelectQuery extends BaseQuery implements Expression {
 }
 
 export class ArraySubquery implements Expression {
-  private filter: Expression;
-  private column: Column;
+  private readonly filter: Expression;
+  private readonly column: Column;
 
   constructor(column: Column, filter: Expression) {
     this.filter = filter;
@@ -727,11 +916,89 @@ export class ArraySubquery implements Expression {
     sql.append('EXISTS(SELECT 1 FROM unnest(');
     sql.appendColumn(this.column);
     sql.append(') AS ');
-    sql.appendIdentifier(this.column.columnName);
+    sql.appendIdentifier(this.column.effectiveColumnName);
     sql.append(' WHERE ');
     sql.appendExpression(this.filter);
     sql.append(' LIMIT 1');
     sql.append(')');
+  }
+}
+
+export class UpdateQuery extends BaseQuery {
+  private _from?: CTE;
+  private readonly setColumns: [Column, any][];
+  readonly returning?: Column[];
+
+  constructor(tableName: string, returning?: (Column | string)[]) {
+    super(tableName);
+    this.setColumns = [];
+    this.returning = returning?.map((c) => getColumn(c, this.actualTableName));
+  }
+
+  set(column: Column | string, value: any): this {
+    // Including the table name is invalid; from the spec:
+    // Do not include the table's name in the specification of a target column — for example,
+    // UPDATE table_name SET table_name.col = 1 is invalid.
+    if (column instanceof Column) {
+      this.setColumns.push([new Column(undefined, column.actualColumnName), value]);
+    } else {
+      this.setColumns.push([new Column(undefined, column), value]);
+    }
+    return this;
+  }
+
+  from(fromQuery: CTE): this {
+    this._from = fromQuery;
+    return this;
+  }
+
+  buildSql(sql: SqlBuilder): void {
+    if (this._from) {
+      sql.append('WITH ');
+      if (this._from.recursive) {
+        sql.append('RECURSIVE ');
+      }
+      sql.appendIdentifier(this._from.name);
+      sql.append(' AS (');
+      sql.appendExpression(this._from.expr);
+      sql.append(') ');
+    }
+    sql.append('UPDATE ');
+    sql.appendIdentifier(this.actualTableName);
+    sql.append(' SET ');
+
+    let firstSet = true;
+    for (const [column, expr] of this.setColumns) {
+      if (!firstSet) {
+        sql.append(', ');
+      }
+      sql.appendColumn(column);
+      sql.append(' = ');
+      sql.appendParameters(expr, false);
+      firstSet = false;
+    }
+
+    if (this._from) {
+      sql.append(' FROM ');
+      sql.appendIdentifier(this._from.name);
+    }
+
+    if (this.predicate.expressions.length > 0) {
+      sql.append(' WHERE ');
+      sql.appendExpression(this.predicate);
+    }
+
+    if (this.returning && this.returning.length > 0) {
+      sql.append(' RETURNING ');
+      let first = true;
+      for (const column of this.returning) {
+        if (!first) {
+          sql.append(', ');
+        }
+        sql.appendColumn(column);
+        first = false;
+      }
+    }
   }
 }
 
@@ -740,6 +1007,7 @@ export class InsertQuery extends BaseQuery {
   private readonly query?: SelectQuery;
   private returnColumns?: string[];
   private conflictColumns?: string[];
+  private conflictCondition?: Condition;
   private ignoreConflict?: boolean;
 
   constructor(tableName: string, values: Record<string, any>[] | SelectQuery) {
@@ -751,8 +1019,11 @@ export class InsertQuery extends BaseQuery {
     }
   }
 
-  mergeOnConflict(columns?: string[]): this {
+  mergeOnConflict(columns?: string[], where?: Condition): this {
     this.conflictColumns = columns ?? ['id'];
+    if (where) {
+      this.conflictCondition = where;
+    }
     return this;
   }
 
@@ -762,14 +1033,13 @@ export class InsertQuery extends BaseQuery {
   }
 
   returnColumn(column: Column | string): this {
-    this.returnColumns = append(this.returnColumns, column instanceof Column ? column.columnName : column);
+    this.returnColumns = append(this.returnColumns, column instanceof Column ? column.effectiveColumnName : column);
     return this;
   }
 
-  async execute(conn: Pool | PoolClient): Promise<{ rowCount: number; rows: any[] }> {
-    const sql = new SqlBuilder();
+  buildSql(sql: SqlBuilder): void {
     sql.append('INSERT INTO ');
-    sql.appendIdentifier(this.tableName);
+    sql.appendIdentifier(this.actualTableName);
     if (this.values) {
       const columnNames = Object.keys(this.values[0]);
       this.appendColumns(sql, columnNames);
@@ -779,9 +1049,8 @@ export class InsertQuery extends BaseQuery {
     }
     this.appendMerge(sql);
     if (this.returnColumns) {
-      sql.append(` RETURNING (${this.returnColumns.join(', ')})`);
+      sql.append(` RETURNING ${this.returnColumns.join(', ')}`);
     }
-    return sql.execute(conn);
   }
 
   private appendColumns(sql: SqlBuilder, columnNames: string[]): void {
@@ -841,7 +1110,14 @@ export class InsertQuery extends BaseQuery {
       return;
     }
 
-    sql.append(` ON CONFLICT (${this.conflictColumns.map((c) => '"' + c + '"').join(', ')}) DO UPDATE SET `);
+    sql.append(` ON CONFLICT (`);
+    sql.append(this.conflictColumns.map((c) => '"' + c + '"').join(', '));
+    sql.append(`)`);
+    if (this.conflictCondition) {
+      sql.append(' WHERE ');
+      sql.appendExpression(this.conflictCondition);
+    }
+    sql.append(` DO UPDATE SET `);
 
     const columns = Object.keys(this.values[0]);
     let first = true;
@@ -858,20 +1134,28 @@ export class InsertQuery extends BaseQuery {
       first = false;
     }
   }
+
+  async execute(conn: Pool | PoolClient): Promise<any[]> {
+    if (!this.values?.length) {
+      return [];
+    }
+    return super.execute(conn);
+  }
 }
 
 export class DeleteQuery extends BaseQuery {
   usingTables?: string[];
 
   using(...tableNames: string[]): this {
-    this.usingTables = tableNames;
+    for (const table of tableNames) {
+      this.usingTables = append(this.usingTables, table);
+    }
     return this;
   }
 
-  async execute(conn: Pool | PoolClient): Promise<any[]> {
-    const sql = new SqlBuilder();
+  buildSql(sql: SqlBuilder): void {
     sql.append('DELETE FROM ');
-    sql.appendIdentifier(this.tableName);
+    sql.appendIdentifier(this.actualTableName);
 
     if (this.usingTables) {
       sql.append(' USING ');
@@ -886,7 +1170,6 @@ export class DeleteQuery extends BaseQuery {
     }
 
     this.buildConditions(sql);
-    return (await sql.execute(conn)).rows;
   }
 }
 
@@ -952,4 +1235,36 @@ export function periodToRangeString(period: Period): string | undefined {
     return `[,${period.end}]`;
   }
   return undefined;
+}
+
+export interface SqlFunctionDefinition {
+  readonly name: string;
+  readonly createQuery: string;
+}
+
+/**
+ * WARNING: Custom SQL functions should be avoided unless absolutely necessary.
+ *
+ * This function is necessary since the postgres `array_to_string` function is not IMMUTABLE,
+ * but only IMMUTABLE functions can be used in index expressions.
+ */
+export const TokenArrayToTextFn: SqlFunctionDefinition = {
+  name: 'token_array_to_text',
+  createQuery: `CREATE FUNCTION token_array_to_text(text[])
+    RETURNS text LANGUAGE sql IMMUTABLE
+    AS $function$SELECT e'\x03'||array_to_string($1, e'\x03')||e'\x03'$function$`,
+};
+
+export function isValidTableName(tableName: string): boolean {
+  return /^\w+$/.test(tableName);
+}
+
+export function replaceNullWithUndefinedInRows(rows: any[]): void {
+  for (const row of rows) {
+    for (const k in row) {
+      if ((row as any)[k] === null) {
+        (row as any)[k] = undefined;
+      }
+    }
+  }
 }

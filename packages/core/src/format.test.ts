@@ -1,4 +1,6 @@
-import { Observation } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { Observation } from '@medplum/fhirtypes';
 import { LOINC, UCUM } from './constants';
 import {
   formatAddress,
@@ -30,6 +32,9 @@ describe('typedValueToString', () => {
   expect(typedValueToString({ type: 'Quantity', value: { value: 1, unit: 'kg' } })).toStrictEqual('1 kg');
   expect(typedValueToString({ type: 'Reference', value: { reference: 'Patient/x' } })).toStrictEqual('Patient/x');
   expect(typedValueToString({ type: 'string', value: 'x' })).toStrictEqual('x');
+  expect(typedValueToString({ type: 'boolean', value: true })).toStrictEqual('true');
+  expect(typedValueToString({ type: 'boolean', value: false })).toStrictEqual('false');
+  expect(typedValueToString({ type: 'boolean', value: undefined })).toStrictEqual('');
 });
 
 test('formatReferenceString', () => {
@@ -41,6 +46,8 @@ test('formatReferenceString', () => {
 });
 
 test('Format Address', () => {
+  expect(formatAddress(undefined)).toStrictEqual('');
+  expect(formatAddress(null as unknown as undefined)).toStrictEqual('');
   expect(formatAddress({})).toStrictEqual('');
 
   expect(
@@ -136,6 +143,8 @@ test('Format Address', () => {
 });
 
 test('Format HumanName', () => {
+  expect(formatHumanName(undefined)).toStrictEqual('');
+  expect(formatHumanName(null as unknown as undefined)).toStrictEqual('');
   expect(formatHumanName({})).toStrictEqual('');
 
   expect(

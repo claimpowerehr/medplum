@@ -1,15 +1,14 @@
-import { ExtendedInternalSchemaElement, buildElementsContext } from './elements-context';
-import { HTTP_HL7_ORG } from './constants';
-import { isPopulated } from './utils';
-import {
-  InternalTypeSchema,
-  getDataType,
-  indexStructureDefinitionBundle,
-  parseStructureDefinition,
-} from './typeschema/types';
-import { AccessPolicy, Bundle, Patient, StructureDefinition } from '@medplum/fhirtypes';
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { readJson } from '@medplum/definitions';
+import type { AccessPolicy, Bundle, Patient, StructureDefinition } from '@medplum/fhirtypes';
 import { AccessPolicyInteraction, satisfiedAccessPolicy } from './access';
+import { HTTP_HL7_ORG } from './constants';
+import type { ExtendedInternalSchemaElement } from './elements-context';
+import { buildElementsContext } from './elements-context';
+import type { InternalTypeSchema } from './typeschema/types';
+import { getDataType, indexStructureDefinitionBundle, parseStructureDefinition } from './typeschema/types';
+import { isPopulated } from './utils';
 
 describe('buildElementsContext', () => {
   const DEFAULT_EXTENDED_PROPS = { readonly: false, hidden: false };

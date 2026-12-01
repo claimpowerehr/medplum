@@ -1,14 +1,19 @@
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type {
   BinarySource,
-  ContentType,
   CreateBinaryOptions,
   LoginState,
-  MedplumClient,
   MedplumClientOptions,
   MedplumRequestOptions,
-  OperationOutcomeError,
   ProfileResource,
   SubscriptionEmitter,
+  WithId,
+} from '@medplum/core';
+import {
+  ContentType,
+  MedplumClient,
+  OperationOutcomeError,
   allOk,
   badRequest,
   generateId,
@@ -18,8 +23,9 @@ import {
   loadDataType,
   normalizeCreateBinaryOptions,
 } from '@medplum/core';
-import { FhirRequest, FhirRouter, HttpMethod, MemoryRepository } from '@medplum/fhir-router';
-import {
+import type { FhirRequest, HttpMethod } from '@medplum/fhir-router';
+import { FhirRouter, MemoryRepository } from '@medplum/fhir-router';
+import type {
   Agent,
   Binary,
   Bot,
@@ -178,9 +184,10 @@ export class MockClient extends MedplumClient {
     return this.profile;
   }
 
-  getUserConfiguration(): UserConfiguration | undefined {
+  getUserConfiguration(): WithId<UserConfiguration> | undefined {
     return {
       resourceType: 'UserConfiguration',
+      id: 'mock-user-config',
       menu: [
         {
           title: 'Favorites',
@@ -224,17 +231,64 @@ export class MockClient extends MedplumClient {
     return super.getLogins();
   }
 
+  /**
+   * Creates a FHIR `Binary` resource with the provided data content.
+   *
+   * The return value is the newly created resource, including the ID and meta.
+   *
+   * The `data` parameter can be a string or a `File` object.
+   *
+   * A `File` object often comes from a `<input type="file">` element.
+   *
+   * @example
+   * Example:
+   *
+   * ```typescript
+   * const result = await medplum.createBinary(myFile, 'test.jpg', 'image/jpeg');
+   * console.log(result.id);
+   * ```
+   *
+   * See the FHIR "create" operation for full details: https://www.hl7.org/fhir/http.html#create
+   *
+   * @category Create
+   * @param createBinaryOptions -The binary options. See `CreateBinaryOptions` for full details.
+   * @param requestOptions - Optional fetch options. **NOTE:** only `options.signal` is respected when `onProgress` is also provided.
+   * @returns The result of the create operation.
+   */
+  createBinary(
+    createBinaryOptions: CreateBinaryOptions,
+    requestOptions?: MedplumRequestOptions
+  ): Promise<WithId<Binary>>;
+
+  /**
+   * @category Create
+   * @param data - The binary data to upload.
+   * @param filename - Optional filename for the binary.
+   * @param contentType - Content type for the binary.
+   * @param onProgress - Optional callback for progress events. **NOTE:** only `options.signal` is respected when `onProgress` is also provided.
+   * @param options - Optional fetch options. **NOTE:** only `options.signal` is respected when `onProgress` is also provided.
+   * @returns The result of the create operation.
+   * @deprecated Use `createBinary` with `CreateBinaryOptions` instead. To be removed in a future version.
+   */
+  createBinary(
+    data: BinarySource,
+    filename: string | undefined,
+    contentType: string,
+    onProgress?: (e: ProgressEvent) => void,
+    options?: MedplumRequestOptions
+  ): Promise<WithId<Binary>>;
+
   async createBinary(
     arg1: BinarySource | CreateBinaryOptions,
     arg2: string | undefined | MedplumRequestOptions,
     arg3?: string,
     arg4?: (e: ProgressEvent) => void
-  ): Promise<Binary> {
+  ): Promise<WithId<Binary>> {
     const createBinaryOptions = normalizeCreateBinaryOptions(arg1, arg2, arg3, arg4);
-    const { filename, contentType, onProgress } = createBinaryOptions;
+    const { filename, contentType, onProgress, securityContext } = createBinaryOptions;
 
     if (filename?.endsWith('.exe')) {
-      return Promise.reject(badRequest('Invalid file type'));
+      throw new OperationOutcomeError(badRequest('Invalid file type'));
     }
 
     if (onProgress) {
@@ -243,10 +297,21 @@ export class MockClient extends MedplumClient {
       onProgress({ loaded: 100, total: 100, lengthComputable: true } as ProgressEvent);
     }
 
-    return {
+    let data: string | undefined;
+    if (typeof createBinaryOptions.data === 'string') {
+      data = base64Encode(createBinaryOptions.data);
+    }
+
+    const binary = await this.repo.createResource<Binary>({
       resourceType: 'Binary',
       contentType,
-      url: 'https://example.com/binary/123',
+      data,
+      securityContext,
+    });
+
+    return {
+      ...binary,
+      url: `https://example.com/binary/${binary.id}`,
     };
   }
 
@@ -320,15 +385,19 @@ round-trip min/avg/max/stddev = 10.977/14.975/23.159/4.790 ms
 }
 
 export class MockFetchClient {
+  readonly router: FhirRouter;
+  readonly repo: MemoryRepository;
+  readonly baseUrl: string;
+  readonly debug: boolean;
   initialized = false;
   initPromise?: Promise<void>;
 
-  constructor(
-    readonly router: FhirRouter,
-    readonly repo: MemoryRepository,
-    readonly baseUrl: string,
-    readonly debug = false
-  ) {}
+  constructor(router: FhirRouter, repo: MemoryRepository, baseUrl: string, debug = false) {
+    this.router = router;
+    this.repo = repo;
+    this.baseUrl = baseUrl;
+    this.debug = debug;
+  }
 
   async mockFetch(url: string, options: any): Promise<Partial<Response>> {
     if (!this.initialized) {
@@ -359,13 +428,9 @@ export class MockFetchClient {
     return Promise.resolve({
       ok: true,
       status: response?.resourceType === 'OperationOutcome' ? getStatus(response) : 200,
-      headers: {
-        get(name: string): string | undefined {
-          return {
-            'content-type': ContentType.FHIR_JSON,
-          }[name];
-        },
-      } as unknown as Headers,
+      headers: new Headers({
+        'content-type': ContentType.FHIR_JSON,
+      }),
       blob: () => Promise.resolve(response),
       json: () => Promise.resolve(response),
       text: () => Promise.resolve(response),

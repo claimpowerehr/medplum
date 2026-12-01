@@ -1,37 +1,37 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
 import { ContentType, allOk, badRequest, created, isResource } from '@medplum/core';
-import { Binary } from '@medplum/fhirtypes';
-import { Request, Response, Router } from 'express';
-import { Readable } from 'stream';
+import type { Binary } from '@medplum/fhirtypes';
+import type { Request, Response } from 'express';
+import { Router } from 'express';
+import type { Readable } from 'stream';
 import zlib from 'zlib';
-import { asyncWrap } from '../async';
 import { getAuthenticatedContext } from '../context';
 import { getLogger } from '../logger';
 import { authenticateRequest } from '../oauth/middleware';
+import { getBinaryStorage, getPresignedUrl } from '../storage/loader';
+import type { BinarySource } from '../storage/types';
 import { sendOutcome } from './outcomes';
-import { Repository } from './repo';
+import type { Repository } from './repo';
 import { sendFhirResponse } from './response';
-import { BinarySource, getBinaryStorage } from './storage';
 
 const DEFAULT_CONTENT_TYPE = 'application/octet-stream';
 
 export const binaryRouter = Router().use(authenticateRequest);
 
 // Create a binary
-binaryRouter.post('/', asyncWrap(handleBinaryWriteRequest));
+binaryRouter.post('/', handleBinaryWriteRequest);
 
 // Update a binary
-binaryRouter.put('/:id', asyncWrap(handleBinaryWriteRequest));
+binaryRouter.put('/:id', handleBinaryWriteRequest);
 
 // Get binary content
-binaryRouter.get(
-  '/:id',
-  asyncWrap(async (req: Request, res: Response) => {
-    const ctx = getAuthenticatedContext();
-    const { id } = req.params;
-    const binary = await ctx.repo.readResource<Binary>('Binary', id);
-    await sendFhirResponse(req, res, allOk, binary);
-  })
-);
+binaryRouter.get('/:id', async (req: Request, res: Response) => {
+  const ctx = getAuthenticatedContext();
+  const { id } = req.params;
+  const binary = await ctx.repo.readResource<Binary>('Binary', id);
+  await sendFhirResponse(req, res, allOk, binary);
+});
 
 async function handleBinaryWriteRequest(req: Request, res: Response): Promise<void> {
   const { repo } = getAuthenticatedContext();
@@ -60,7 +60,7 @@ async function handleBinaryWriteRequest(req: Request, res: Response): Promise<vo
       getLogger().debug('Invalid JSON', { error: err });
     }
 
-    if (isResource(body) && body.resourceType === 'Binary' && (!id || body.id === id)) {
+    if (isResource(body, 'Binary') && (!id || body.id === id)) {
       // Special case where the content is actually a Binary resource.
       // From the spec: https://hl7.org/fhir/R4/binary.html#rest
       //
@@ -156,6 +156,6 @@ export async function uploadBinaryData(
   const contentType = options?.contentType ?? DEFAULT_CONTENT_TYPE;
   await getBinaryStorage().writeBinary(binary, options?.filename, contentType, source);
 
-  binary.url = await getBinaryStorage().getPresignedUrl(binary);
+  binary.url = await getPresignedUrl(binary);
   return binary;
 }

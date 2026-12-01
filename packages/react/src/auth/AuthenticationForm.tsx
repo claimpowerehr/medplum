@@ -1,15 +1,19 @@
-import { Anchor, Button, Center, Checkbox, Divider, Group, PasswordInput, Stack, TextInput } from '@mantine/core';
-import {
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import { Anchor, Center, Checkbox, Divider, Group, PasswordInput, Stack, TextInput } from '@mantine/core';
+import type {
   BaseLoginRequest,
   GoogleCredentialResponse,
   GoogleLoginRequest,
   LoginAuthenticationResponse,
-  normalizeOperationOutcome,
 } from '@medplum/core';
-import { OperationOutcome } from '@medplum/fhirtypes';
+import { locationUtils, normalizeOperationOutcome } from '@medplum/core';
+import type { OperationOutcome } from '@medplum/fhirtypes';
 import { useMedplum } from '@medplum/react-hooks';
-import { ReactNode, useCallback, useState } from 'react';
+import type { JSX, ReactNode } from 'react';
+import { useCallback, useState } from 'react';
 import { Form } from '../Form/Form';
+import { SubmitButton } from '../Form/SubmitButton';
 import { GoogleButton } from '../GoogleButton/GoogleButton';
 import { getGoogleClientId } from '../GoogleButton/GoogleButton.utils';
 import { OperationOutcomeAlert } from '../OperationOutcomeAlert/OperationOutcomeAlert';
@@ -62,7 +66,7 @@ export function EmailForm(props: EmailFormProps): JSX.Element {
       });
       const url = new URL(authMethod.authorizeUrl);
       url.searchParams.set('state', state);
-      window.location.assign(url.toString());
+      locationUtils.assign(url.toString());
       return true;
     },
     [medplum, baseLoginRequest]
@@ -121,12 +125,22 @@ export function EmailForm(props: EmailFormProps): JSX.Element {
       <Group justify="space-between" mt="xl" gap={0} wrap="nowrap">
         <div>
           {onRegister && (
-            <Anchor component="button" type="button" color="dimmed" onClick={onRegister} size="xs">
+            <Anchor
+              component="button"
+              type="button"
+              c="dimmed"
+              onClick={onRegister}
+              size="xs"
+              data-dashlane-ignore="true"
+              data-lp-ignore="true"
+              data-no-autofill="true"
+              data-form-type="navigation"
+            >
               Register
             </Anchor>
           )}
         </div>
-        {!disableEmailAuth && <Button type="submit">Next</Button>}
+        {!disableEmailAuth && <SubmitButton>Next</SubmitButton>}
       </Group>
     </Form>
   );
@@ -180,7 +194,7 @@ export function PasswordForm(props: PasswordFormProps): JSX.Element {
           </Anchor>
         )}
         <Checkbox id="remember" name="remember" label="Remember me" size="xs" style={{ lineHeight: 1 }} />
-        <Button type="submit">Sign in</Button>
+        <SubmitButton>Sign in</SubmitButton>
       </Group>
     </Form>
   );

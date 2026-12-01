@@ -1,33 +1,43 @@
+// SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
+// SPDX-License-Identifier: Apache-2.0
+import type { SearchRequest } from '@medplum/core';
 import {
   accepted,
   allOk,
   badRequest,
   forbidden,
+  getQueryString,
   getResourceTypes,
   OperationOutcomeError,
   parseSearchRequest,
-  SearchRequest,
   validateResourceType,
 } from '@medplum/core';
-import { ResourceType } from '@medplum/fhirtypes';
+import type { ResourceType } from '@medplum/fhirtypes';
 import { assert } from 'console';
-import { Request, Response, Router } from 'express';
+import type { Request, Response } from 'express';
+import { Router } from 'express';
 import { body, checkExact, validationResult } from 'express-validator';
-import { asyncWrap } from '../async';
 import { setPassword } from '../auth/setpassword';
 import { getConfig } from '../config/loader';
-import { AuthenticatedRequestContext, getAuthenticatedContext } from '../context';
-import { DatabaseMode, getDatabasePool, maybeStartDataMigration } from '../database';
+import type { AuthenticatedRequestContext } from '../context';
+import { getAuthenticatedContext } from '../context';
+import { DatabaseMode, getDatabasePool } from '../database';
 import { AsyncJobExecutor, sendAsyncResponse } from '../fhir/operations/utils/asyncjobexecutor';
 import { invalidRequest, sendOutcome } from '../fhir/outcomes';
-import { getSystemRepo } from '../fhir/repo';
+import { getSystemRepo, Repository } from '../fhir/repo';
+import { isValidTableName } from '../fhir/sql';
 import { globalLogger } from '../logger';
+import { markPostDeployMigrationCompleted } from '../migration-sql';
+import { generateMigrationActions } from '../migrations/migrate';
+import { getPendingPostDeployMigration, maybeStartPostDeployMigration } from '../migrations/migration-utils';
+import { getPostDeployMigrationVersions } from '../migrations/migration-versions';
 import { authenticateRequest } from '../oauth/middleware';
 import { getUserByEmail } from '../oauth/utils';
 import { rebuildR4SearchParameters } from '../seeds/searchparameters';
 import { rebuildR4StructureDefinitions } from '../seeds/structuredefinitions';
 import { rebuildR4ValueSets } from '../seeds/valuesets';
 import { reloadCronBots, removeBullMQJobByKey } from '../workers/cron';
+import { addPostDeployMigrationJobData, prepareDynamicMigrationJobData } from '../workers/post-deploy-migration';
 import { addReindexJob } from '../workers/reindex';
 
 export const OVERRIDABLE_TABLE_SETTINGS = {
@@ -39,60 +49,70 @@ export const OVERRIDABLE_TABLE_SETTINGS = {
   autovacuum_vacuum_cost_delay: 'float',
 } as const satisfies Record<string, 'float' | 'int'>;
 
-export function isValidTableName(tableName: string): boolean {
-  return /^[\w_]+$/.test(tableName);
-}
-
 export const superAdminRouter = Router();
 superAdminRouter.use(authenticateRequest);
 
 // POST to /admin/super/valuesets
-// to rebuild the "ValueSetElements" table.
+// to rebuild the terminology tables.
 // Run this after changes to how ValueSet elements are defined.
-superAdminRouter.post(
-  '/valuesets',
-  asyncWrap(async (req: Request, res: Response) => {
-    requireSuperAdmin();
-    requireAsync(req);
+superAdminRouter.post('/valuesets', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+  requireAsync(req);
 
-    await sendAsyncResponse(req, res, async () => rebuildR4ValueSets());
-  })
-);
+  const systemRepo = getSystemRepo();
+  await sendAsyncResponse(req, res, async () => rebuildR4ValueSets(systemRepo));
+});
 
 // POST to /admin/super/structuredefinitions
 // to rebuild the "StructureDefinition" table.
 // Run this after any changes to the built-in StructureDefinitions.
-superAdminRouter.post(
-  '/structuredefinitions',
-  asyncWrap(async (req: Request, res: Response) => {
-    requireSuperAdmin();
-    requireAsync(req);
+superAdminRouter.post('/structuredefinitions', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+  requireAsync(req);
 
-    await sendAsyncResponse(req, res, () => rebuildR4StructureDefinitions());
-  })
-);
+  const systemRepo = getSystemRepo();
+  await sendAsyncResponse(req, res, async () => rebuildR4StructureDefinitions(systemRepo));
+});
 
 // POST to /admin/super/searchparameters
 // to rebuild the "SearchParameter" table.
 // Run this after any changes to the built-in SearchParameters.
-superAdminRouter.post(
-  '/searchparameters',
-  asyncWrap(async (req: Request, res: Response) => {
-    requireSuperAdmin();
-    requireAsync(req);
+superAdminRouter.post('/searchparameters', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+  requireAsync(req);
 
-    await sendAsyncResponse(req, res, () => rebuildR4SearchParameters());
-  })
-);
+  const systemRepo = getSystemRepo();
+  await sendAsyncResponse(req, res, async () => rebuildR4SearchParameters(systemRepo));
+});
 
 // POST to /admin/super/reindex
 // to reindex a single resource type.
 // Run this after major changes to how search columns are constructed.
 superAdminRouter.post(
   '/reindex',
-  asyncWrap(async (req: Request, res: Response) => {
+
+  [
+    body('reindexType')
+      .isIn(['outdated', 'all', 'specific'])
+      .withMessage('reindexType must be "outdated", "all", or "specific"'),
+    body('maxResourceVersion')
+      .if(body('reindexType').equals('specific'))
+      .isInt({ min: 0, max: Repository.VERSION - 1 })
+      .withMessage(`maxResourceVersion must be an integer from 0 to ${Repository.VERSION - 1}`),
+    body('maxResourceVersion')
+      .if(body('reindexType').not().equals('specific'))
+      .isEmpty()
+      .withMessage('maxResourceVersion should only be specified when reindexType is "specific"'),
+  ],
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
     requireAsync(req);
+
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      sendOutcome(res, invalidRequest(errors));
+      return;
+    }
 
     let resourceTypes: string[];
     if (req.body.resourceType === '*') {
@@ -111,15 +131,47 @@ superAdminRouter.post(
     }
 
     const systemRepo = getSystemRepo();
+
+    const reindexType = req.body.reindexType as 'outdated' | 'all' | 'specific';
+    let maxResourceVersion: number | undefined;
+    switch (reindexType) {
+      case 'all':
+        maxResourceVersion = undefined;
+        break;
+      case 'specific':
+        maxResourceVersion = Number(req.body.maxResourceVersion);
+        break;
+      case 'outdated':
+        maxResourceVersion = Repository.VERSION - 1;
+        break;
+      default:
+        reindexType satisfies never;
+        sendOutcome(res, badRequest(`Invalid reindex type: ${reindexType}`));
+        return;
+    }
+
+    // construct a representation of the inputs/parameters for the reindex job
+    // for human consumption in `AsyncJob.request`
+    const queryForUrl: Record<string, string> = {
+      resourceType: req.body.resourceType,
+      filter: req.body.filter,
+      reindexType,
+      maxResourceVersion: maxResourceVersion?.toString() ?? '',
+    };
+
+    const asyncJobUrl = new URL(`${req.protocol}://${req.get('host') + req.originalUrl}`);
+    // replace the search, if any, with queryForUrl
+    asyncJobUrl.search = getQueryString(queryForUrl);
+
     const exec = new AsyncJobExecutor(systemRepo);
-    await exec.init(`${req.protocol}://${req.get('host') + req.originalUrl}`);
+    await exec.init(asyncJobUrl.toString());
     await exec.run(async (asyncJob) => {
-      await addReindexJob(resourceTypes as ResourceType[], asyncJob, searchFilter);
+      await addReindexJob(resourceTypes as ResourceType[], asyncJob, searchFilter, maxResourceVersion);
     });
 
     const { baseUrl } = getConfig();
     sendOutcome(res, accepted(exec.getContentLocation(baseUrl)));
-  })
+  }
 );
 
 // POST to /admin/super/setpassword
@@ -130,7 +182,7 @@ superAdminRouter.post(
     body('email').isEmail().withMessage('Valid email address is required'),
     body('password').isLength({ min: 8 }).withMessage('Invalid password, must be at least 8 characters'),
   ],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
 
     const errors = validationResult(req);
@@ -147,7 +199,7 @@ superAdminRouter.post(
 
     await setPassword(user, req.body.password as string);
     sendOutcome(res, allOk);
-  })
+  }
 );
 
 // POST to /admin/super/purge
@@ -158,7 +210,7 @@ superAdminRouter.post(
     body('resourceType').isIn(['AuditEvent', 'Login']).withMessage('Invalid resource type'),
     body('before').isISO8601().withMessage('Invalid before date'),
   ],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const ctx = requireSuperAdmin();
 
     const errors = validationResult(req);
@@ -169,7 +221,7 @@ superAdminRouter.post(
 
     await ctx.repo.purgeResources(req.body.resourceType, req.body.before);
     sendOutcome(res, allOk);
-  })
+  }
 );
 
 // POST to /admin/super/removebotidjobsfromqueue
@@ -177,7 +229,7 @@ superAdminRouter.post(
 superAdminRouter.post(
   '/removebotidjobsfromqueue',
   [body('botId').notEmpty().withMessage('Bot ID is required')],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
 
     const errors = validationResult(req);
@@ -189,27 +241,37 @@ superAdminRouter.post(
     await removeBullMQJobByKey(req.body.botId);
 
     sendOutcome(res, allOk);
-  })
+  }
 );
 
 // POST to /admin/super/rebuildprojectid
 // to rebuild the projectId column on all resource types.
-superAdminRouter.post(
-  '/rebuildprojectid',
-  asyncWrap(async (req: Request, res: Response) => {
-    requireSuperAdmin();
-    requireAsync(req);
+superAdminRouter.post('/rebuildprojectid', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+  requireAsync(req);
 
-    await sendAsyncResponse(req, res, async () => {
-      const resourceTypes = getResourceTypes();
-      for (const resourceType of resourceTypes) {
-        await getDatabasePool(DatabaseMode.WRITER).query(
-          `UPDATE "${resourceType}" SET "projectId"="compartments"[1] WHERE "compartments" IS NOT NULL AND cardinality("compartments")>0`
-        );
-      }
-    });
-  })
-);
+  await sendAsyncResponse(req, res, async () => {
+    const resourceTypes = getResourceTypes();
+    for (const resourceType of resourceTypes) {
+      await getDatabasePool(DatabaseMode.WRITER).query(
+        `UPDATE "${resourceType}" SET "projectId"="compartments"[1] WHERE "compartments" IS NOT NULL AND cardinality("compartments")>0`
+      );
+    }
+  });
+});
+
+superAdminRouter.get('/migrations', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+
+  const postDeployMigrations = getPostDeployMigrationVersions();
+  const conn = await getDatabasePool(DatabaseMode.WRITER);
+  const pendingPostDeployMigration = await getPendingPostDeployMigration(conn);
+
+  res.json({
+    postDeployMigrations,
+    pendingPostDeployMigration,
+  });
+});
 
 // POST to /admin/super/migrate
 // to run pending data migrations.
@@ -218,7 +280,7 @@ superAdminRouter.post(
 superAdminRouter.post(
   '/migrate',
   [body('dataVersion').isInt().withMessage('dataVersion must be an integer').optional()],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const ctx = requireSuperAdmin();
     requireAsync(req);
 
@@ -229,7 +291,7 @@ superAdminRouter.post(
     }
 
     const { baseUrl } = getConfig();
-    const dataMigrationJob = await maybeStartDataMigration(req?.body?.dataVersion as number | undefined);
+    const dataMigrationJob = await maybeStartPostDeployMigration(req?.body?.dataVersion as number | undefined);
     // If there is no migration job to run, return allOk
     if (!dataMigrationJob) {
       sendOutcome(res, allOk);
@@ -237,8 +299,35 @@ superAdminRouter.post(
     }
     const exec = new AsyncJobExecutor(ctx.repo, dataMigrationJob);
     sendOutcome(res, accepted(exec.getContentLocation(baseUrl)));
-  })
+  }
 );
+
+superAdminRouter.post('/reconcile-db-schema-drift', async (req: Request, res: Response) => {
+  const ctx = requireSuperAdmin();
+  requireAsync(req);
+
+  const migrationActions = await generateMigrationActions({
+    dbClient: getDatabasePool(DatabaseMode.WRITER),
+    dropUnmatchedIndexes: true,
+    allowPostDeployActions: true,
+  });
+
+  if (migrationActions.length === 0) {
+    // Nothing to do
+    sendOutcome(res, allOk);
+    return;
+  }
+
+  const exec = new AsyncJobExecutor(ctx.repo);
+  await exec.init(req.originalUrl);
+  await exec.run(async (asyncJob) => {
+    const jobData = prepareDynamicMigrationJobData(asyncJob, migrationActions);
+    await addPostDeployMigrationJobData(jobData);
+  });
+
+  const { baseUrl } = getConfig();
+  sendOutcome(res, accepted(exec.getContentLocation(baseUrl)));
+});
 
 // POST to /admin/super/setdataversion
 // to set the data version of the database.
@@ -247,7 +336,7 @@ superAdminRouter.post(
 superAdminRouter.post(
   '/setdataversion',
   [body('dataVersion').isInt().withMessage('dataVersion must be an integer')],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
 
     const errors = validationResult(req);
@@ -257,12 +346,10 @@ superAdminRouter.post(
     }
 
     assert(req.body.dataVersion !== undefined);
-    await getDatabasePool(DatabaseMode.WRITER).query('UPDATE "DatabaseMigration" SET "dataVersion" = $1', [
-      req.body.dataVersion,
-    ]);
+    await markPostDeployMigrationCompleted(getDatabasePool(DatabaseMode.WRITER), req.body.dataVersion);
 
     sendOutcome(res, allOk);
-  })
+  }
 );
 
 // POST to /admin/super/tablesettings
@@ -305,7 +392,7 @@ superAdminRouter.post(
     }),
     checkExact(),
   ],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
 
     const errors = validationResult(req);
@@ -327,7 +414,7 @@ superAdminRouter.post(
       durationMs: Date.now() - startTime,
     });
     sendOutcome(res, allOk);
-  })
+  }
 );
 
 // POST to /admin/super/vacuum
@@ -343,9 +430,10 @@ superAdminRouter.post(
       .withMessage('Table name(s) must be a snake_cased_string')
       .optional(),
     body('analyze').isBoolean().optional().default(false),
+    body('vacuum').isBoolean().optional().default(true),
     checkExact(),
   ],
-  asyncWrap(async (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     requireSuperAdmin();
     requireAsync(req);
 
@@ -355,46 +443,56 @@ superAdminRouter.post(
       return;
     }
 
-    const query = `VACUUM${req.body.analyze ? ' ANALYZE' : ''}${req.body.tableNames?.length ? ` ${req.body.tableNames.map((name: string) => `"${name}"`).join(', ')}` : ''};`;
+    const vacuum = req.body.vacuum ?? true;
+
+    let action = vacuum ? 'VACUUM' : '';
+    action += req.body.analyze ? ' ANALYZE' : '';
+    if (!action) {
+      throw new OperationOutcomeError(badRequest('At least one of vacuum or analyze must be true'));
+    }
+
+    const query =
+      `${action}${req.body.tableNames?.length ? ` ${req.body.tableNames.map((name: string) => `"${name}"`).join(', ')}` : ''};`.trim();
 
     await sendAsyncResponse(req, res, async () => {
       const startTime = Date.now();
       await getSystemRepo().getDatabaseClient(DatabaseMode.WRITER).query(query);
       globalLogger.info('[Super Admin]: Vacuum completed', {
         tableNames: req.body.tableNames,
+        vacuum,
         analyze: req.body.analyze,
         query,
         durationMs: Date.now() - startTime,
       });
       return {
         resourceType: 'Parameters',
-        parameter: [{ name: 'outcome', resource: allOk }],
+        parameter: [
+          { name: 'outcome', resource: allOk },
+          { name: 'query', valueString: query },
+        ],
       };
     });
-  })
+  }
 );
 
 // POST to /admin/super/reloadcron
 // to clear out the cron queue and reload all cron strings from cron bots
-superAdminRouter.post(
-  '/reloadcron',
-  asyncWrap(async (req: Request, res: Response) => {
-    requireSuperAdmin();
-    requireAsync(req);
+superAdminRouter.post('/reloadcron', async (req: Request, res: Response) => {
+  requireSuperAdmin();
+  requireAsync(req);
 
-    await sendAsyncResponse(req, res, async () => {
-      const startTime = Date.now();
-      await reloadCronBots();
-      globalLogger.info('[Super Admin]: Cron bots reloaded', {
-        durationMs: Date.now() - startTime,
-      });
-      return {
-        resourceType: 'Parameters',
-        parameter: [{ name: 'outcome', resource: allOk }],
-      };
+  await sendAsyncResponse(req, res, async () => {
+    const startTime = Date.now();
+    await reloadCronBots();
+    globalLogger.info('[Super Admin]: Cron bots reloaded', {
+      durationMs: Date.now() - startTime,
     });
-  })
-);
+    return {
+      resourceType: 'Parameters',
+      parameter: [{ name: 'outcome', resource: allOk }],
+    };
+  });
+});
 
 export function requireSuperAdmin(): AuthenticatedRequestContext {
   const ctx = getAuthenticatedContext();
