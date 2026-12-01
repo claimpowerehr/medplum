@@ -19,7 +19,7 @@ RUN npm install
 
 RUN npm install -g @microsoft/api-extractor @microsoft/api-documenter @testing-library/jest-dom rimraf turbo
 
-RUN npm run build -- --filter=@medplum/server
+RUN npx turbo run build --filter=@medplum/server
 
 EXPOSE 5000 8103
 
