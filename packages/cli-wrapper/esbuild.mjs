@@ -27,10 +27,8 @@ const options = {
     '@aws-sdk/client-sts',
     '@medplum/core',
     'commander',
-    'dotenv',
     'fast-glob',
     'iconv-lite',
-    'node-fetch',
     'tar',
   ],
   banner: { js: '#!/usr/bin/env node' },
@@ -41,6 +39,7 @@ esbuild
     ...options,
     format: 'cjs',
     outfile: './dist/cjs/index.cjs',
+    define: { 'import.meta.main': 'true' },
   })
   .then(() => writeFileSync('./dist/cjs/package.json', '{"type": "commonjs"}'))
   .catch((err) => {

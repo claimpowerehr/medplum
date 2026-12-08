@@ -9,7 +9,7 @@ import {
 import { ContentType, allOk, badRequest, getReferenceString, sleep } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type { Binary, DocumentReference, Media, Resource } from '@medplum/fhirtypes';
-import { Readable } from 'stream';
+import { Readable } from 'node:stream';
 import { getConfig } from '../../config/loader';
 import { getAuthenticatedContext } from '../../context';
 import type { Repository } from '../../fhir/repo';
@@ -92,6 +92,22 @@ export async function awsTextractHandler(req: FhirRequest): Promise<FhirResponse
 
       // Otherwise, we're done
       textractResult = response;
+
+      // Text detection results may be paginated; follow NextToken to gather all blocks
+      let nextToken = response.NextToken;
+      while (nextToken) {
+        const nextResponse = await textractClient.send(
+          new GetDocumentTextDetectionCommand({
+            JobId: startResponse.JobId,
+            NextToken: nextToken,
+          })
+        );
+        if (nextResponse.Blocks) {
+          (textractResult.Blocks ??= []).push(...nextResponse.Blocks);
+        }
+        nextToken = nextResponse.NextToken;
+      }
+      textractResult.NextToken = undefined;
     }
   } catch (err: any) {
     getLogger().error('Error getting text detection:', err);
@@ -141,7 +157,7 @@ async function createBinaryAndMedia(
 
   await getBinaryStorage().writeBinary(binary, filename, contentType, Readable.from(content));
 
-  const media = await repo.createResource<Media>({
+  const media = await repo.createResource({
     resourceType: 'Media',
     status: 'completed',
     content: {

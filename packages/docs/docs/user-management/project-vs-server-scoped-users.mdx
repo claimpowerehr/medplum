@@ -28,7 +28,7 @@ const response = await medplum.post('/admin/projects/:projectId/invite', {
 
 ```mermaid  
 flowchart TD
-    subgraph MedplumServer["<div style='font-size:25px; font-weight:bold;'>Medplum Server</div>"]
+    subgraph MedplumServer[" "]
         %% Server‑Scoped User
         SS1[<div style="text-align: center;">User<br><strong>Company Dev/Admin</strong><br><small><em style='color:gray;'>Server Scoped</em></small></div>]
         SS1 --> PM1_SS1
@@ -65,11 +65,11 @@ flowchart TD
 
 ```
 
-:::info
+:::info[]
 For **hosted customers**, you will only have control over the User resources for your project scoped users. Self-hosted customers can access **server scoped users** from their [super admin project](/docs/self-hosting/super-admin-guide).
 :::
 
-:::note
+:::note[]
 If you want to create a [custom email flow](/docs/user-management/custom-emails) for your Practitioners, they will need to be invited as a Project Scoped Users so that the UserSecurityRequest resources are also scoped to the project.
 :::
 
@@ -77,19 +77,52 @@ If you want to create a [custom email flow](/docs/user-management/custom-emails)
 
 Project Admins have the ability to update the name and email address of project-scoped users directly from the Medplum Admin App or via the API. This is in contrast to server-scoped users, whose details can only be changed by Super Admins.
 
-:::info
+:::info[]
 To change the email address that is displayed in the Medplum app (and in FHIR resources), you must update both the User resource and the user's Profile resource (such as Patient or Practitioner). The User resource controls login and authentication, while the Profile resource controls the display name and email shown in clinical and administrative contexts.
 
-For example, if you update a user's email via the Admin App or API, be sure to also update the `telecom` field on their Profile resource to reflect the new email address.
+**Recommended approach:** Use the [`$update-email`](/docs/api/fhir/operations/user-update-email) operation which automatically handles updating both resources in a single transaction.
 :::
 
-**How to update a project-scoped user's login email:**
+**How to update a User's login email:**
 
-- **Medplum Admin App:**  
+- **Medplum Admin App (Project Scoped Users Only):**  
   Navigate to the Project Admin page, select the "Users" tab, and click on the user you wish to edit. You can update their email address directly from the user details page.
 
+- **API (Recommended - FHIR `$update-email` operation):**  
+  The [`$update-email`](/docs/api/fhir/operations/user-update-email) operation is the recommended method as it automatically updates both the User resource and the profile resource in a single transaction:
+  ```typescript
+  await medplum.post(`fhir/R4/User/${userId}/$update-email`, {
+    resourceType: 'Parameters',
+    parameter: [
+      { name: 'email', valueString: 'new-email@example.com' },
+      { name: 'updateProfileTelecom', valueBoolean: true },
+      { name: 'skipEmailVerification', valueBoolean: true }
+    ]
+  });
+  ```
+
+  :::note[]
+  For server scoped users, where you don't have access to the User resource, you can get the user id from the ProjectMembership resource's `ProjectMembership.user` reference.
+  ```typescript
+  const memberships = await medplum.searchResources('ProjectMembership', {
+    profile: profileReference
+  });
+  
+  const userId = memberships[0].user?.reference?.split('/')[1];
+
+  await medplum.post(`fhir/R4/User/${userId}/$update-email`, {
+    resourceType: 'Parameters',
+    parameter: [
+      { name: 'email', valueString: 'new-email@example.com' },
+      { name: 'updateProfileTelecom', valueBoolean: true },
+      { name: 'skipEmailVerification', valueBoolean: true }
+    ]
+  });
+  ```
+  :::
+
 - **API (SCIM):**  
-  Project Admins can update a user's email using the SCIM API:
+  Project Admins can also update a user's email using the SCIM API:
   ```bash
   curl -X PATCH 'https://api.medplum.com/scim/v2/Users/{userId}' \
     -H 'Authorization: Bearer {accessToken}' \

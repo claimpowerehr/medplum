@@ -15,7 +15,21 @@ import { formatHumanName } from './format';
 import type { SearchParameterDetails } from './search/details';
 import type { InternalSchemaElement, InternalTypeSchema } from './typeschema/types';
 import { getAllDataTypes, tryGetDataType } from './typeschema/types';
-import { capitalize, getReferenceString, isResourceWithId } from './utils';
+import { capitalize, EMPTY, getReferenceString, isResourceWithId } from './utils';
+
+/**
+ * Given a type `Reference<X>`, extracts `X`
+ *
+ * The input is constrained to references, so passing anything else is a compile error
+ * rather than a silently unhelpful type. `null` and `undefined` are allowed and pass
+ * through, so an optional reference field dereferences to an optional resource.
+ *
+ * The check is structural, though: this accepts anything assignable to `Reference`, an
+ * interface whose fields are all optional. Object types that are not true references are
+ * therefore accepted, and with no `resource` property to infer from, resolve to
+ * `Resource`, the default type argument of `Reference`.
+ */
+export type Dereference<T extends Reference | null | undefined> = T extends Reference<infer R> ? R : T;
 
 export type TypeName<T> = T extends string
   ? 'string'
@@ -34,7 +48,7 @@ export interface TypedValue {
 
 /**
  * List of property types.
- * http://www.hl7.org/fhir/valueset-defined-types.html
+ * http://www.hl7.org/fhir/R4/valueset-defined-types.html
  * The list here includes additions found from StructureDefinition resources.
  */
 export const PropertyType = {
@@ -53,6 +67,8 @@ export const PropertyType = {
   Distance: 'Distance',
   Dosage: 'Dosage',
   Duration: 'Duration',
+  Element: 'Element',
+  ElementDefinition: 'ElementDefinition',
   Expression: 'Expression',
   Extension: 'Extension',
   HumanName: 'HumanName',
@@ -60,6 +76,7 @@ export const PropertyType = {
   MarketingStatus: 'MarketingStatus',
   Meta: 'Meta',
   Money: 'Money',
+  MoneyQuantity: 'MoneyQuantity',
   Narrative: 'Narrative',
   ParameterDefinition: 'ParameterDefinition',
   Period: 'Period',
@@ -73,6 +90,7 @@ export const PropertyType = {
   RelatedArtifact: 'RelatedArtifact',
   SampledData: 'SampledData',
   Signature: 'Signature',
+  SimpleQuantity: 'SimpleQuantity',
   SubstanceAmount: 'SubstanceAmount',
   SystemString: 'http://hl7.org/fhirpath/System.String',
   Timing: 'Timing',
@@ -97,6 +115,7 @@ export const PropertyType = {
   uri: 'uri',
   url: 'url',
   uuid: 'uuid',
+  xhtml: 'xhtml',
 } as const;
 
 /**
@@ -147,7 +166,7 @@ export interface TypeInfo {
  * @see {@link IndexedStructureDefinition} for more details on indexed StructureDefinitions.
  */
 export function indexSearchParameterBundle(bundle: Bundle<SearchParameter>): void {
-  for (const entry of bundle.entry ?? []) {
+  for (const entry of bundle.entry ?? EMPTY) {
     const resource = entry.resource as SearchParameter;
     if (resource.resourceType === 'SearchParameter') {
       indexSearchParameter(resource);
@@ -169,9 +188,11 @@ function getOrInitTypeSchema(resourceType: string): TypeInfo {
   if (!typeSchema) {
     typeSchema = {
       searchParamsDetails: {},
-    } as TypeInfo;
+    };
     globalSchema.types[resourceType] = typeSchema;
   }
+
+  let compartmentTargets: string[] | undefined; // Lazy-loaded
 
   // Binary has no search parameters; not even those inherited from Resource
   if (!typeSchema.searchParams && resourceType !== 'Binary') {
@@ -193,6 +214,13 @@ function getOrInitTypeSchema(resourceType: string): TypeInfo {
         code: '_compartment',
         type: 'reference',
         expression: resourceType + '.meta.compartment',
+        // Must be lazy-loaded: `getOrInitTypeSchema` runs to pre-populate
+        // each resource type's search parameters, before the entire list
+        // of resource types is available
+        get target(): string[] {
+          compartmentTargets ??= getResourceTypes();
+          return compartmentTargets;
+        },
       } as SearchParameter,
       _profile: {
         base: [resourceType],
@@ -218,6 +246,12 @@ function getOrInitTypeSchema(resourceType: string): TypeInfo {
         type: 'token',
         expression: resourceType + '.meta.tag',
       } as SearchParameter,
+      _project: {
+        base: [resourceType],
+        code: '_project',
+        type: 'token', // Intentionally use `token`, similar to `_id`
+        expression: resourceType + '.meta.project',
+      } as SearchParameter,
     };
   }
 
@@ -231,14 +265,14 @@ function getOrInitTypeSchema(resourceType: string): TypeInfo {
  * @see {@link IndexedStructureDefinition} for more details on indexed StructureDefinitions.
  */
 export function indexSearchParameter(searchParam: SearchParameter): void {
-  for (const resourceType of searchParam.base ?? []) {
+  for (const resourceType of searchParam.base ?? EMPTY) {
     const typeSchema = getOrInitTypeSchema(resourceType);
 
     if (!typeSchema.searchParams) {
       typeSchema.searchParams = {};
     }
 
-    typeSchema.searchParams[searchParam.code as string] = searchParam;
+    typeSchema.searchParams[searchParam.code] = searchParam;
   }
 }
 
@@ -250,7 +284,7 @@ export function indexSearchParameter(searchParam: SearchParameter): void {
 export function getElementDefinitionTypeName(elementDefinition: ElementDefinition): string {
   const code = elementDefinition.type?.[0]?.code as string;
   return code === 'BackboneElement' || code === 'Element'
-    ? buildTypeName((elementDefinition.base?.path ?? elementDefinition.path)?.split('.') as string[])
+    ? buildTypeName((elementDefinition.base?.path ?? elementDefinition.path)?.split('.'))
     : code;
 }
 
@@ -352,10 +386,10 @@ export function getPropertyDisplayName(propertyName: string): string {
   // Then normalize whitespace to single space character
   // For example, for property name "birthDate",
   // the display name is "Birth Date".
-  return words.map(capitalizeDisplayWord).join(' ').replace('_', ' ').replace(/\s+/g, ' ');
+  return words.map(capitalizeDisplayWord).join(' ').replace('_', ' ').replaceAll(/\s+/g, ' ');
 }
 
-const capitalizedWords = new Set(['ID', 'IP', 'PKCE', 'JWKS', 'URI', 'URL', 'OMB', 'UDI']);
+const capitalizedWords = new Set(['CDS', 'ID', 'IP', 'JWKS', 'PKCE', 'OMB', 'OID', 'SOP', 'UDI', 'UID', 'URI', 'URL']);
 
 function capitalizeDisplayWord(word: string): string {
   const upper = word.toUpperCase();
@@ -419,6 +453,42 @@ export function getElementDefinitionFromElements(
 
   // Otherwise, no matches.
   return undefined;
+}
+
+export function getElementDefinitionForPath(
+  typeName: string,
+  path: string,
+  profileUrl?: string
+): InternalSchemaElement | undefined {
+  const pathParts = path.split(/[.[\]]/g);
+  const baseSchema = tryGetDataType(typeName, profileUrl);
+  if (!baseSchema) {
+    return undefined;
+  }
+
+  let currentType = baseSchema;
+  let currentElement: InternalSchemaElement | undefined;
+  for (const segment of pathParts) {
+    let next: InternalTypeSchema | undefined;
+    if (segment.match(/^[a-z]/)) {
+      const element = getElementDefinitionFromElements(currentType.elements, segment);
+      if (!element) {
+        return undefined;
+      }
+      if (element.type.length > 1) {
+        throw new Error('Multiple matching types in path ' + path);
+      }
+
+      next = tryGetDataType(element.type[0].code);
+      currentElement = element;
+    }
+
+    if (next) {
+      currentType = next;
+    }
+  }
+
+  return currentElement;
 }
 
 /**

@@ -91,7 +91,7 @@ Let’s take a look at the resource that is created:
 
 ### 4. Write the Bot
 
-Next, we'll write a Bot that creates a [Patient](/docs/api/fhir/resources/patient) and [ServiceRequest](/docs/api/fhir/resources/servicerequest) based on the the user's response. To learn how to set up a new Bot, see the [Bot Basics tutorial](./bot-basics)
+Next, we'll write a Bot that creates a [Patient](/docs/api/fhir/resources/patient) and [ServiceRequest](/docs/api/fhir/resources/servicerequest) based on the user's response. To learn how to set up a new Bot, see the [Bot Basics tutorial](./bot-basics)
 
 To parse out the answers in the '[QuestionnaireResponse](/docs/api/fhir/resources/questionnaireresponse), we'll use the [`getQuestionnaireAnswers`](/docs/sdk/core.getquestionnaireanswers) utility function. This function returns a map from the question's `linkId` to the response.
 
@@ -101,7 +101,7 @@ To parse out the answers in the '[QuestionnaireResponse](/docs/api/fhir/resource
 const response = event.input as QuestionnaireResponse;
 const answers = getQuestionnaireAnswers(response);
 
-// Read out the the user's answers into separate variables
+// Read out the user's answers into separate variables
 // Here we provide default answers if the user's answer is 'undefined'
 const firstName = answers['firstName']?.valueString || '';
 const lastName = answers['lastName']?.valueString || '';
@@ -123,7 +123,7 @@ export async function handler(medplum: MedplumClient, event: BotEvent): Promise<
   // a map of [linkId, answer] pairs.
   const answers = getQuestionnaireAnswers(response);
 
-  // Read out the the user's answers into separate variables
+  // Read out the user's answers into separate variables
   // Here we provide default answers if the user's answer is 'undefined'
   const firstName = answers['firstName']?.valueString || '';
   const lastName = answers['lastName']?.valueString || '';
@@ -183,7 +183,7 @@ import connectBotUrl from './connect-bot.png';
 
 <img alt='Connect Bot to Questionnaire' src={connectBotUrl} style={{maxHeight:'500px', width:'auto'}}/>
 
-:::caution Ordering of Subscription Events
+:::caution[Ordering of Subscription Events]
 
 Because of the variable timing and routes of http traffic, the Medplum server cannot guarantee the order in which [`Subscription`](/docs/api/fhir/resources/subscription) webhooks are received by the client.
 

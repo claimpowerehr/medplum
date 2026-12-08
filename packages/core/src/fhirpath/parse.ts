@@ -6,9 +6,10 @@ import type { Atom, InfixParselet, Parser, PrefixParselet } from '../fhirlexer/p
 import { ParserBuilder } from '../fhirlexer/parse';
 import type { TypedValue } from '../types';
 import { PropertyType } from '../types';
+import type { TypedValueWithPath } from '../typeschema/crawler';
 import {
   AndAtom,
-  ArithemticOperatorAtom,
+  ArithmeticOperatorAtom,
   AsAtom,
   ConcatAtom,
   ContainsAtom,
@@ -114,7 +115,7 @@ const FUNCTION_CALL_PARSELET: InfixParselet = {
 
 function parseQuantity(str: string): Quantity {
   const parts = str.split(' ');
-  const value = parseFloat(parts[0]);
+  const value = Number.parseFloat(parts[0]);
   let unit = parts[1];
   if (unit?.startsWith("'") && unit.endsWith("'")) {
     unit = unit.substring(1, unit.length - 1);
@@ -139,7 +140,7 @@ export function initFhirPathParserBuilder(): ParserBuilder {
       parse: (_, token) =>
         new LiteralAtom({
           type: token.value.includes('.') ? PropertyType.decimal : PropertyType.integer,
-          value: parseFloat(token.value),
+          value: Number.parseFloat(token.value),
         }),
     })
     .registerPrefix('true', { parse: () => new LiteralAtom({ type: PropertyType.boolean, value: true }) })
@@ -153,28 +154,28 @@ export function initFhirPathParserBuilder(): ParserBuilder {
     .prefix(
       '-',
       OperatorPrecedence.UnarySubtract,
-      (_, right) => new ArithemticOperatorAtom('-', right, right, (_, y) => -y)
+      (_, right) => new ArithmeticOperatorAtom('-', right, right, (_, y) => -y)
     )
     .infixLeft('.', OperatorPrecedence.Dot, (left, _, right) => new DotAtom(left, right))
     .infixLeft(
       '/',
       OperatorPrecedence.Divide,
-      (left, _, right) => new ArithemticOperatorAtom('/', left, right, (x, y) => x / y)
+      (left, _, right) => new ArithmeticOperatorAtom('/', left, right, (x, y) => x / y)
     )
     .infixLeft(
       '*',
       OperatorPrecedence.Multiply,
-      (left, _, right) => new ArithemticOperatorAtom('*', left, right, (x, y) => x * y)
+      (left, _, right) => new ArithmeticOperatorAtom('*', left, right, (x, y) => x * y)
     )
     .infixLeft(
       '+',
       OperatorPrecedence.Add,
-      (left, _, right) => new ArithemticOperatorAtom('+', left, right, (x, y) => x + y)
+      (left, _, right) => new ArithmeticOperatorAtom('+', left, right, (x, y) => x + y)
     )
     .infixLeft(
       '-',
       OperatorPrecedence.Subtract,
-      (left, _, right) => new ArithemticOperatorAtom('-', left, right, (x, y) => x - y)
+      (left, _, right) => new ArithmeticOperatorAtom('-', left, right, (x, y) => x - y)
     )
     .infixLeft('|', OperatorPrecedence.Union, (left, _, right) => new UnionAtom(left, right))
     .infixLeft('=', OperatorPrecedence.Equals, (left, _, right) => new EqualsAtom(left, right))
@@ -184,22 +185,22 @@ export function initFhirPathParserBuilder(): ParserBuilder {
     .infixLeft(
       '<',
       OperatorPrecedence.LessThan,
-      (left, _, right) => new ArithemticOperatorAtom('<', left, right, (x, y) => x < y)
+      (left, _, right) => new ArithmeticOperatorAtom('<', left, right, (x, y) => x < y)
     )
     .infixLeft(
       '<=',
       OperatorPrecedence.LessThanOrEquals,
-      (left, _, right) => new ArithemticOperatorAtom('<=', left, right, (x, y) => x <= y)
+      (left, _, right) => new ArithmeticOperatorAtom('<=', left, right, (x, y) => x <= y)
     )
     .infixLeft(
       '>',
       OperatorPrecedence.GreaterThan,
-      (left, _, right) => new ArithemticOperatorAtom('>', left, right, (x, y) => x > y)
+      (left, _, right) => new ArithmeticOperatorAtom('>', left, right, (x, y) => x > y)
     )
     .infixLeft(
       '>=',
       OperatorPrecedence.GreaterThanOrEquals,
-      (left, _, right) => new ArithemticOperatorAtom('>=', left, right, (x, y) => x >= y)
+      (left, _, right) => new ArithmeticOperatorAtom('>=', left, right, (x, y) => x >= y)
     )
     .infixLeft('&', OperatorPrecedence.Ampersand, (left, _, right) => new ConcatAtom(left, right))
     .infixLeft('and', OperatorPrecedence.And, (left, _, right) => new AndAtom(left, right))
@@ -208,14 +209,14 @@ export function initFhirPathParserBuilder(): ParserBuilder {
     .infixLeft(
       'div',
       OperatorPrecedence.Divide,
-      (left, _, right) => new ArithemticOperatorAtom('div', left, right, (x, y) => (x / y) | 0)
+      (left, _, right) => new ArithmeticOperatorAtom('div', left, right, (x, y) => Math.trunc(x / y))
     )
     .infixLeft('in', OperatorPrecedence.In, (left, _, right) => new InAtom(left, right))
     .infixLeft('is', OperatorPrecedence.Is, (left, _, right) => new IsAtom(left, right))
     .infixLeft(
       'mod',
       OperatorPrecedence.Modulo,
-      (left, _, right) => new ArithemticOperatorAtom('mod', left, right, (x, y) => x % y)
+      (left, _, right) => new ArithmeticOperatorAtom('mod', left, right, (x, y) => x % y)
     )
     .infixLeft('or', OperatorPrecedence.Or, (left, _, right) => new OrAtom(left, right))
     .infixLeft('xor', OperatorPrecedence.Xor, (left, _, right) => new XorAtom(left, right))
@@ -240,9 +241,16 @@ export function parseFhirPath(input: string): FhirPathAtom {
  * Evaluates a FHIRPath expression against a resource or other object.
  * @param expression - The FHIRPath expression to evaluate.
  * @param input - The resource or object to evaluate the expression against.
+ * @param variables - A map of variables for eval input.
+ * @param cache - Cache for parsed ASTs.
  * @returns The result of the FHIRPath expression against the resource or object.
  */
-export function evalFhirPath(expression: string | FhirPathAtom, input: unknown): unknown[] {
+export function evalFhirPath(
+  expression: string | FhirPathAtom,
+  input: unknown,
+  variables: Record<string, TypedValue> = {},
+  cache: LRUCache<FhirPathAtom> | undefined = undefined
+): unknown[] {
   // eval requires a TypedValue array
   // As a convenience, we can accept array or non-array, and TypedValue or unknown value
   const array = Array.isArray(input) ? input : [input];
@@ -252,7 +260,7 @@ export function evalFhirPath(expression: string | FhirPathAtom, input: unknown):
       array[i] = toTypedValue(array[i]);
     }
   }
-  return evalFhirPathTyped(expression, array).map((e) => e.value);
+  return evalFhirPathTyped(expression, array, variables, cache).map((e) => e.value);
 }
 
 /**
@@ -268,7 +276,7 @@ export function evalFhirPathTyped(
   input: TypedValue[],
   variables: Record<string, TypedValue> = {},
   cache: LRUCache<FhirPathAtom> | undefined = undefined
-): TypedValue[] {
+): (TypedValue | TypedValueWithPath)[] {
   let ast: FhirPathAtom;
   if (typeof expression === 'string') {
     const cachedAst = cache?.get(expression);
@@ -279,8 +287,14 @@ export function evalFhirPathTyped(
   } else {
     ast = expression;
   }
-  return ast.eval({ variables }, input).map((v) => ({
-    type: v.type,
-    value: v.value?.valueOf(),
-  }));
+  return ast.eval({ variables }, input).map((v) => {
+    const result: TypedValue & { path?: string } = {
+      type: v.type,
+      value: v.value?.valueOf(),
+    };
+    if ('path' in v) {
+      result.path = v.path as string;
+    }
+    return result;
+  });
 }

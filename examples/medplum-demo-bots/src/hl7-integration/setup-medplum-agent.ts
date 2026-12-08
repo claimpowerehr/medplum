@@ -68,9 +68,9 @@ export async function handler(medplum: MedplumClient, event: BotEvent<Questionna
   const projectId = medplum.getProject()?.id;
   const bots = await Promise.all(
     endpoints.map(async (endpoint) => {
-      return medplum.post(`/admin/projects/${projectId}/bot`, {
+      return medplum.post<Bot>(`/admin/projects/${projectId}/bot`, {
         name: `${organization.name}: ${endpoint.name} [Inbound]`,
-      }) as Promise<Bot>;
+      });
     })
   );
 
@@ -85,13 +85,11 @@ export async function handler(medplum: MedplumClient, event: BotEvent<Questionna
       status: 'active',
       name: `${organization.name} Agent`,
       identifier: [agentId],
-      channel: endpoints.map(
-        (endpoint, index): AgentChannel => ({
-          name: endpoint.name ?? '',
-          endpoint: createReference(endpoint),
-          targetReference: createReference(bots[index]),
-        })
-      ),
+      channel: endpoints.map((endpoint, index): AgentChannel => ({
+        name: endpoint.name ?? '',
+        endpoint: createReference(endpoint),
+        targetReference: createReference(bots[index]),
+      })),
     },
     {
       identifier: `${agentId.system}|${agentId.value}`,

@@ -7,7 +7,7 @@ sidebar_label: Import Sample Data
 
 When starting development, it can be really useful to have some sample data to work with, and to test your application. This tutorial will walk you through importing sample FHIR data into your Medplum project to aid in building a realistic application.
 
-:::tip The Medplum App
+:::tip[The Medplum App]
 
 The Medplum app is an administrative console, where developers can view their Medplum data, audit resource changes, and configure project settings. Most Medplum users do not use the Medplum app for patient or physician workflows, but rather build customized experiences or build on Medplum's example applications.
 
@@ -30,7 +30,7 @@ Download one or both of the following files:
 
 Log into Medplum and navigate to the [batch create](https://app.medplum.com/batch) tool. Upload the files you downloaded in the previous section.
 
-:::caution Note
+:::caution[Note]
 
 **Do not upload files twice.** If you aren't sure whether the upload worked, go to the [Patient](https://app.medplum.com/Patient) page. If you see a patient there - it worked.
 
@@ -39,3 +39,9 @@ Log into Medplum and navigate to the [batch create](https://app.medplum.com/batc
 ![Batch create tool](/img/tutorials/batch-create.png)
 
 The batch upload tool is a lightweight wrapper around the [batch/transaction api](https://www.hl7.org/fhir/http.html#transaction) and here is the documentation on how to [upload a batch using the SDK](/docs/sdk/core.medplumclient.executebatch).
+
+## Generating More Sample Data with Synthea
+
+The two patients above are handy for a quick start, but when you need a larger, more varied population, [Synthea](https://github.com/synthetichealth/synthea) is a great source of synthetic FHIR data. Synthea generates realistic, statistically-modeled patient histories that you can load into Medplum the same way you loaded the files above.
+
+You can either download pre-generated [Synthea sample bundles](https://github.com/synthetichealth/synthea-sample-data/tree/master/downloads), or run Synthea yourself to generate a custom-sized population. For a step-by-step walkthrough of generating bundles and importing them with the [batch create](https://app.medplum.com/batch) tool, see the [Getting Started with Synthetic FHIR Data](/blog/2021/12/13/synthea) guide.

@@ -22,6 +22,7 @@ import type {
   GraphQLFieldConfig,
   GraphQLFieldConfigArgumentMap,
   GraphQLFieldConfigMap,
+  GraphQLNullableOutputType,
   GraphQLOutputType,
   GraphQLResolveInfo,
 } from 'graphql';
@@ -34,6 +35,7 @@ import {
   GraphQLString,
   GraphQLUnionType,
 } from 'graphql';
+import { getConnectionType, resolveByConnectionApi } from './graphql';
 import type { GraphQLContext } from './utils';
 import { buildSearchArgs, fhirParamToGraphQLField, resolveBySearch, typeCache } from './utils';
 
@@ -108,7 +110,7 @@ function buildOutputPropertyField(
   elementDefinition: InternalSchemaElement,
   elementDefinitionType: ElementDefinitionType
 ): void {
-  let typeName = elementDefinitionType.code as string;
+  let typeName = elementDefinitionType.code;
   if (typeName === 'Element' || typeName === 'BackboneElement') {
     typeName = elementDefinition.type[0].code;
   }
@@ -126,10 +128,7 @@ function buildOutputPropertyField(
     fieldConfig.args = buildListPropertyFieldArgs(typeName);
   }
 
-  const propertyName = (key.split('.').pop() as string).replace(
-    '[x]',
-    capitalize(elementDefinitionType.code as string)
-  );
+  const propertyName = (key.split('.').pop() as string).replace('[x]', capitalize(elementDefinitionType.code));
   fields[propertyName] = fieldConfig;
 }
 
@@ -192,7 +191,7 @@ function buildListPropertyFieldArg(
   elementDefinition: InternalSchemaElement,
   elementDefinitionType: ElementDefinitionType
 ): void {
-  const baseType = elementDefinitionType.code as string;
+  const baseType = elementDefinitionType.code;
   const fieldName = fieldKey.replace('[x]', capitalize(baseType));
   switch (baseType) {
     case 'canonical':
@@ -264,10 +263,17 @@ function buildReverseLookupFields(resourceType: ResourceType, fields: GraphQLFie
         type: new GraphQLNonNull(enumType),
         description: `Specify which property to use for reverse lookup for ${childResourceType}`,
       };
+      // Add List field for backward compatibility
       fields[childResourceType + 'List'] = {
         type: new GraphQLList(childGraphQLType),
         args,
         resolve: resolveBySearch,
+      };
+      // Add Connection field for count support
+      fields[childResourceType + 'Connection'] = {
+        type: getConnectionType(childResourceType, childGraphQLType),
+        args,
+        resolve: resolveByConnectionApi,
       };
     }
   }
@@ -278,10 +284,9 @@ function getOutputPropertyType(
   typeName: string,
   path: string
 ): GraphQLOutputType {
-  let graphqlType = getGraphQLOutputType(typeName);
-  if (elementDefinition.max > 1) {
-    graphqlType = new GraphQLList(new GraphQLNonNull(graphqlType));
-  }
+  const baseType = getGraphQLOutputType(typeName) as GraphQLNullableOutputType;
+  let graphqlType: GraphQLOutputType =
+    elementDefinition.max > 1 ? new GraphQLList(new GraphQLNonNull(baseType)) : baseType;
   if (elementDefinition.min !== 0 && !path.endsWith('[x]')) {
     graphqlType = new GraphQLNonNull(graphqlType);
   }
@@ -341,7 +346,7 @@ async function resolveByReference(source: any, _args: any, ctx: GraphQLContext):
   try {
     return await ctx.dataLoader.load(source);
   } catch (err) {
-    throw new OperationOutcomeError(normalizeOperationOutcome(err), err);
+    throw new OperationOutcomeError(normalizeOperationOutcome(err), { cause: err });
   }
 }
 

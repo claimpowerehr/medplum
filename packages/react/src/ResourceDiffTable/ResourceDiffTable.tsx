@@ -1,14 +1,19 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import { Table } from '@mantine/core';
-import type { InternalSchemaElement, TypedValue } from '@medplum/core';
-import { arrayify, capitalize, evalFhirPathTyped, getSearchParameterDetails, toTypedValue } from '@medplum/core';
+import type { InternalSchemaElement, Operation, TypedValue } from '@medplum/core';
+import {
+  arrayify,
+  capitalize,
+  createPatch,
+  evalFhirPathTyped,
+  getSearchParameterDetails,
+  toTypedValue,
+} from '@medplum/core';
 import type { Resource, SearchParameter } from '@medplum/fhirtypes';
 import { useMedplum } from '@medplum/react-hooks';
 import type { JSX } from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import type { Operation } from 'rfc6902';
-import { createPatch } from 'rfc6902';
 import { ResourceDiffRow } from '../ResourceDiffRow/ResourceDiffRow';
 import classes from './ResourceDiffTable.module.css';
 
@@ -161,8 +166,8 @@ function touchUpValue(
   property: InternalSchemaElement | undefined,
   input: TypedValue[] | TypedValue | undefined
 ): TypedValue | undefined {
-  if (!input) {
-    return input;
+  if (!input || (Array.isArray(input) && input.length === 0)) {
+    return undefined;
   }
   return {
     type: Array.isArray(input) ? input[0].type : input.type,
@@ -171,6 +176,6 @@ function touchUpValue(
 }
 
 function fixArray(input: TypedValue[] | TypedValue, isArray: boolean): any {
-  const inputValue = (arrayify(input) as TypedValue[]).flatMap((v) => v.value);
+  const inputValue = arrayify(input).flatMap((v) => v.value);
   return isArray ? inputValue : inputValue[0];
 }

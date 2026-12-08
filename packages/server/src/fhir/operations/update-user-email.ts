@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { ProfileResource } from '@medplum/core';
+import type { ProfileResource, WithId } from '@medplum/core';
 import {
   allOk,
   append,
@@ -12,65 +12,73 @@ import {
   Operator,
 } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import type { OperationDefinition, Project, ProjectMembership, ResourceType, User } from '@medplum/fhirtypes';
+import type { Project, ProjectMembership, ResourceType, User } from '@medplum/fhirtypes';
 import { verifyEmail } from '../../auth/verifyemail';
 import { getConfig } from '../../config/loader';
 import { getAuthenticatedContext } from '../../context';
 import { sendEmail } from '../../email/email';
-import { getSystemRepo } from '../repo';
+import { membershipProfileTypes, readMembershipReference } from '../projectmembership';
+import type { Repository } from '../repo';
+import { getGlobalSystemRepo, getProjectSystemRepo } from '../repo';
+import { makeOperationDefinition } from './definitions';
 import { parseInputParameters } from './utils/parameters';
 
-const op: OperationDefinition = {
-  resourceType: 'OperationDefinition',
-  name: 'update-user-email',
-  status: 'active',
-  kind: 'operation',
-  code: 'update-email',
-  experimental: true,
-  system: false,
-  type: false,
-  instance: true,
-  resource: ['User'],
-  parameter: [
-    {
-      use: 'in',
-      name: 'email',
-      type: 'string',
-      min: 1,
-      max: '1',
-      documentation: 'The new email to be set on the User',
-    },
-    {
-      use: 'in',
-      name: 'updateProfileTelecom',
-      type: 'boolean',
-      min: 0,
-      max: '1',
-      documentation: 'If true, add the new email to the associated profile resource',
-    },
-    {
-      use: 'in',
-      name: 'skipEmailVerification',
-      type: 'boolean',
-      min: 0,
-      max: '1',
-      documentation: 'If true, do not send the verification email and mark the email as non-verified',
-    },
-    {
-      use: 'out',
-      name: 'return',
-      type: 'User',
-      min: 1,
-      max: '1',
-      documentation: 'The updated User resource',
-    },
-  ],
-};
+const op = makeOperationDefinition(
+  { scope: 'instance', resource: 'User' },
+  {
+    name: 'update-user-email',
+    code: 'update-email',
+    parameter: [
+      {
+        use: 'in',
+        name: 'email',
+        type: 'string',
+        min: 1,
+        max: '1',
+        documentation: 'The new email to be set on the User',
+      },
+      {
+        use: 'in',
+        name: 'updateProfileTelecom',
+        type: 'boolean',
+        min: 0,
+        max: '1',
+        documentation: 'If true, add the new email to the associated profile resource',
+      },
+      {
+        use: 'in',
+        name: 'skipEmailVerification',
+        type: 'boolean',
+        min: 0,
+        max: '1',
+        documentation: 'If true, do not send the verification email and mark the email as non-verified',
+      },
+      {
+        use: 'in',
+        name: 'sendEmail',
+        type: 'boolean',
+        min: 0,
+        max: '1',
+        documentation:
+          'If false, create the email verification request but do not send the built-in verification email. Default true.',
+      },
+      {
+        use: 'out',
+        name: 'return',
+        type: 'User',
+        min: 1,
+        max: '1',
+        documentation: 'The updated User resource',
+      },
+    ],
+  }
+);
 
 type InputParams = {
   email: string;
   updateProfileTelecom?: boolean;
   skipEmailVerification?: boolean;
+  sendEmail?: boolean;
 };
 
 const profileTypesWithTelecom: ResourceType[] = ['Patient', 'Practitioner', 'RelatedPerson'];
@@ -88,76 +96,121 @@ export async function updateUserEmailOperation(req: FhirRequest): Promise<FhirRe
   return [allOk, user];
 }
 
-async function updateUser(userId: string, params: InputParams, project: Project): Promise<User> {
-  const systemRepo = getSystemRepo();
-  return systemRepo.withTransaction(async () => {
-    let user = await systemRepo.readResource<User>('User', userId);
-    if (!project.superAdmin && (!user.project || user.project.reference !== getReferenceString(project))) {
-      throw new OperationOutcomeError(forbidden);
-    }
-    if (params.updateProfileTelecom && !user.project) {
-      throw new OperationOutcomeError(badRequest('Cannot update profile of server-scoped User'));
-    }
+async function updateUser(userId: string, params: InputParams, project: WithId<Project>): Promise<User> {
+  const systemRepo = await getProjectSystemRepo(project);
+  return systemRepo.withTransaction(
+    async (txRepo) => {
+      let user = await txRepo.readResource<User>('User', userId);
+      if (!project.superAdmin && user.project?.reference !== getReferenceString(project)) {
+        throw new OperationOutcomeError(forbidden);
+      }
+      if (params.updateProfileTelecom && !user.project) {
+        throw new OperationOutcomeError(badRequest('Cannot update profile of server-scoped User'));
+      }
 
-    const oldEmail = user.email;
-    user.email = params.email;
-    user.emailVerified = false;
-    user = await systemRepo.updateResource(user);
+      const oldEmail = user.email;
+      user.email = params.email;
+      user.emailVerified = false;
+      user = await txRepo.updateResource(user);
 
-    if (!params.skipEmailVerification) {
-      const { id, secret } = await verifyEmail(user);
-      const url = concatUrls(getConfig().appBaseUrl, `verifyemail/${id}/${secret}`);
-
-      await sendEmail(systemRepo, {
-        to: params.email,
-        subject: 'Medplum Email Address Updated',
-        text: [
-          'A request to update the email address associated with your Medplum account.',
-          '',
-          'Please click on the following link to verify your ability to receive emails:',
-          '',
-          url,
-          '',
-          'If you received this in error, you can safely ignore it.',
-          '',
-          'Thank you,',
-          'Medplum',
-          '',
-        ].join('\n'),
-      });
-    }
-
-    if (params.updateProfileTelecom && user.project?.reference) {
-      // Get membership for Project-scoped User
-      const membership = await systemRepo.searchOne<ProjectMembership>({
-        resourceType: 'ProjectMembership',
-        filters: [
-          { code: 'user', operator: Operator.EQUALS, value: getReferenceString(user) },
-          { code: 'project', operator: Operator.EQUALS, value: user.project.reference },
-        ],
-      });
-
-      if (membership) {
-        const profile = await systemRepo.readReference(membership.profile);
-        if (profileTypesWithTelecom.includes(profile.resourceType)) {
-          let telecom = (profile as ProfileResource).telecom;
-          // Add new email if not already present
-          if (!telecom?.some((contact) => contact.system === 'email' && contact.value === params.email)) {
-            telecom = append(telecom, { use: 'work', system: 'email', value: params.email });
-          }
-
-          // Mark instances of the previous email as old
-          const previous = telecom.find((contact) => contact.value === oldEmail && contact.system === 'email');
-          if (previous) {
-            previous.use = 'old';
-          }
-          (profile as ProfileResource).telecom = telecom;
-
-          await systemRepo.updateResource(profile);
+      if (!params.skipEmailVerification) {
+        const { id, secret } = await verifyEmail(txRepo, user);
+        // sendEmail: false lets the caller send its own email, e.g. from a Bot subscribed to UserSecurityRequest
+        if (params.sendEmail !== false) {
+          await sendVerificationEmail(id, secret, user, project, txRepo);
         }
       }
-    }
 
-    return user;
-  });
+      if (params.updateProfileTelecom && user.project?.reference) {
+        // Get membership for Project-scoped User
+        const membership = await txRepo.searchOne<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          filters: [
+            { code: 'user', operator: Operator.EQUALS, value: getReferenceString(user) },
+            { code: 'project', operator: Operator.EQUALS, value: user.project.reference },
+          ],
+        });
+
+        if (membership) {
+          const profile = await readMembershipReference(txRepo, membership, membership.profile, membershipProfileTypes);
+          if (profileTypesWithTelecom.includes(profile.resourceType)) {
+            await updateProfileTelecom(txRepo, profile as WithId<ProfileResource>, oldEmail, params.email);
+          }
+        }
+      }
+
+      return user;
+    },
+    {
+      resourceTypes: ['ProjectMembership', 'User', 'UserSecurityRequest', ...profileTypesWithTelecom],
+      source: 'updateUserEmail.updateUser',
+    }
+  );
+}
+
+async function updateProfileTelecom(
+  repo: Repository,
+  profile: WithId<ProfileResource>,
+  oldEmail: string | undefined,
+  newEmail: string
+): Promise<WithId<ProfileResource>> {
+  let telecom = profile.telecom;
+  // Add new email if not already present
+  if (!telecom?.some((contact) => contact.system === 'email' && contact.value === newEmail)) {
+    telecom = append(telecom, { use: 'work', system: 'email', value: newEmail });
+  }
+
+  // Mark instances of the previous email as old
+  if (oldEmail) {
+    for (const contact of telecom) {
+      if (contact.system === 'email' && contact.value === oldEmail) {
+        contact.use = 'old';
+      }
+    }
+  }
+  profile.telecom = telecom;
+
+  return repo.updateResource(profile);
+}
+
+async function sendVerificationEmail(
+  id: string,
+  secret: string,
+  user: WithId<User>,
+  project: WithId<Project>,
+  repo: Repository
+): Promise<void> {
+  const url = concatUrls(getConfig().appBaseUrl, `verifyemail/${id}/${secret}`);
+
+  // Use the target user's own project for project-level SMTP configuration.
+  // A super admin may be operating across projects, so the caller's project is not authoritative.
+  let emailProject: WithId<Project> | undefined;
+  if (user.project) {
+    emailProject =
+      user.project.reference === getReferenceString(project)
+        ? project
+        : await getGlobalSystemRepo().readReference<Project>(user.project);
+  }
+
+  await sendEmail(
+    repo,
+    {
+      to: user.email,
+      subject: 'Medplum Email Address Updated',
+      text: [
+        'We received a request to update the email address associated with your Medplum account.',
+        '',
+        'Please click on the following link to verify your ability to receive emails:',
+        '',
+        url,
+        '',
+        'If you received this in error, you can safely ignore it.',
+        '',
+        'Thank you,',
+        'Medplum',
+        '',
+      ].join('\n'),
+    },
+    emailProject
+  );
 }

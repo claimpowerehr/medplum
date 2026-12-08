@@ -8,10 +8,10 @@ import { App } from './App';
 import type { UserEvent } from './test-utils/render';
 import { act, render, screen, userEvent } from './test-utils/render';
 
-const navigateMock = jest.fn();
+const navigateMock = vi.fn();
 
 async function setup(url = '/'): Promise<UserEvent> {
-  const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
   await act(async () => {
     render(
       <MemoryRouter initialEntries={[url]} initialIndex={0}>
@@ -29,14 +29,14 @@ async function setup(url = '/'): Promise<UserEvent> {
 
 describe('App', () => {
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
   });
 
   afterEach(async () => {
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      await vi.runOnlyPendingTimersAsync();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
   });
 
   test('Click logo', async () => {
@@ -59,7 +59,7 @@ describe('App', () => {
     const user = await setup();
     await openMenu(user);
 
-    await user.click(screen.getByText('Add another account'));
+    await user.click(screen.getByText('Switch to another project'));
   });
 
   test('Click sign out', async () => {
@@ -74,15 +74,17 @@ describe('App', () => {
     await openNav(user);
 
     const activeLink = screen.getByText('Active Orders');
+    expect(activeLink.parentElement?.dataset?.['active']).toEqual('true');
+
     const completedLink = screen.getByText('Completed Orders');
-    expect(activeLink.parentElement?.className).not.toEqual(completedLink.parentElement?.className);
+    expect(completedLink.parentElement?.dataset?.['active']).toBeUndefined();
   });
 
   test('Resource Type Search', async () => {
     const user = await setup();
     await openNav(user);
 
-    const input = (await screen.findByPlaceholderText('Resource Type')) as HTMLInputElement;
+    const input = await screen.findByPlaceholderText('Resource Type');
 
     // Enter random text
     await user.type(input, 'Different');
@@ -91,7 +93,7 @@ describe('App', () => {
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
 
     // Press the down arrow
@@ -105,7 +107,7 @@ describe('App', () => {
 });
 
 function isNavOpen(): boolean {
-  return !!screen.queryByRole('navigation');
+  return screen.getByTitle('Medplum Logo').closest('button')?.getAttribute('aria-expanded') === 'true';
 }
 
 async function openNav(user: UserEvent): Promise<void> {
@@ -120,8 +122,7 @@ function isMenuOpen(): boolean {
 
 async function openMenu(user: UserEvent): Promise<void> {
   if (!isMenuOpen()) {
-    await user.click(screen.getByRole('button', { name: 'Alice Smith Alice Smith' }));
-
+    await user.click(screen.getByRole('button', { name: 'User menu' }));
     await screen.findByText('Sign out');
   }
 }

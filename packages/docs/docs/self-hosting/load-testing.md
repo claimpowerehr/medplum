@@ -28,7 +28,7 @@ Artillery Scenarios define the steps you want the virtual users to go through du
 
 ### Healthcheck Testing
 
-One of the most basic Medplum server endpoints is the healtcheck at `/healthcheck`. This endpoint is unauthenticated. It connects to the Postgres database and Redis cache to verify connectivity. The healthcheck endpoint is used by load balancers to determine if the server instance is healthy.
+One of the most basic Medplum server endpoints is the healthcheck at `/healthcheck`. This endpoint is unauthenticated. It connects to the Postgres database and Redis cache to verify connectivity. The healthcheck endpoint is used by load balancers to determine if the server instance is healthy.
 
 Here is a sample Artillery configuration for testing the healthcheck endpoint:
 
@@ -119,7 +119,7 @@ At the time of that run, the Medplum staging server was configured with the bare
 | `serverMemory`       | 512        | The amount (in MiB) of memory used by the ECS/Fargate instance. For example, 512, 1024, 2048, 4096, etc. See [Task size](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definition_parameters.html#task_size). |
 | `serverCpu`          | 256        | The number of cpu units used by the task. For example, 512, 1024, 2048, 4096, etc. See [Task size](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task_definition_parameters.html#task_size).                       |
 
-(See full documentation on [CDK config settings](/docs/self-hosting/config-settings))
+(See full documentation on [CDK config settings](/docs/self-hosting/aws-cdk-settings))
 
 That's a single server with 512 MiB of RAM and 0.25 vCPU.
 

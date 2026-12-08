@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import { ContentType } from '@medplum/core';
 import type { CodeSystem, OperationOutcome, Parameters } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
@@ -30,6 +31,11 @@ const testCodeSystem: CodeSystem = {
       code: 'abstract',
       uri: 'http://hl7.org/fhir/concept-properties#notSelectable',
       description: 'Code is not a real thing',
+      type: 'boolean',
+    },
+    {
+      code: 'deprecated',
+      description: 'Code is no longer in use',
       type: 'boolean',
     },
     {
@@ -84,7 +90,7 @@ describe('CodeSystem lookup', () => {
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', ContentType.FHIR_JSON)
       .send(testCodeSystem);
-    expect(res.status).toStrictEqual(201);
+    expect(res).toHaveStatus(201);
     codeSystem = res.body as CodeSystem;
   });
 
@@ -103,8 +109,8 @@ describe('CodeSystem lookup', () => {
           { name: 'system', valueUri: codeSystem.url },
           { name: 'code', valueCode: '1' },
         ],
-      } as Parameters);
-    expect(res.status).toStrictEqual(200);
+      });
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -133,8 +139,8 @@ describe('CodeSystem lookup', () => {
           { name: 'system', valueUri: codeSystem.url },
           { name: 'code', valueCode: '2' },
         ],
-      } as Parameters);
-    expect(res.status).toStrictEqual(200);
+      });
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: expect.arrayContaining([
@@ -168,8 +174,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'coding', valueCoding: { system: codeSystem.url, code: '1' } }],
-      } as Parameters);
-    expect(res.status).toStrictEqual(200);
+      });
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -198,8 +204,8 @@ describe('CodeSystem lookup', () => {
           { name: 'system', valueUri: codeSystem.url },
           { name: 'code', valueCode: 'wrong code' },
         ],
-      } as Parameters);
-    expect(res.status).toStrictEqual(404);
+      });
+    expect(res).toHaveStatus(404);
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
       issue: [{ severity: 'error', code: 'not-found', details: { text: 'Not found' } }],
@@ -214,8 +220,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'code', valueCode: '1' }],
-      } as Parameters);
-    expect(res.status).toStrictEqual(400);
+      });
+    expect(res).toHaveStatus(400);
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
       issue: [{ severity: 'error', code: 'invalid', details: { text: 'No code system specified' } }],
@@ -231,8 +237,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'coding', valueCoding: { system: codeSystem.url, code: '1' } }],
-      } as Parameters);
-    expect(res.status).toStrictEqual(400);
+      });
+    expect(res).toHaveStatus(400);
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
       issue: [{ severity: 'error', code: 'invalid', details: { text: `CodeSystem ${codeSystem.url} not found` } }],
@@ -250,7 +256,7 @@ describe('CodeSystem lookup', () => {
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', ContentType.FHIR_JSON)
       .send(updatedCodeSystem);
-    expect(res.status).toStrictEqual(201);
+    expect(res).toHaveStatus(201);
     const codeSystem = res.body as CodeSystem;
 
     const res2 = await request(app)
@@ -263,8 +269,8 @@ describe('CodeSystem lookup', () => {
           { name: 'coding', valueCoding: { system: codeSystem.url, code: '5' } },
           { name: 'version', valueString: '3.1.4' },
         ],
-      } as Parameters);
-    expect(res2.status).toStrictEqual(200);
+      });
+    expect(res2).toHaveStatus(200);
     expect(res2.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -274,13 +280,122 @@ describe('CodeSystem lookup', () => {
     });
   });
 
+  test('Prefers complete CodeSystem over example even when example is newer', async () => {
+    const sharedUrl = 'http://example.com/shared-code-system-' + randomUUID();
+
+    // Both CodeSystems share the URL and have no version. The "example" one has a more recent date
+    // and only a subset of codes, and is created last (most recently updated) so that neither the
+    // date nor recency causes it to be selected over the "complete" one.
+    const exampleCodeSystem: CodeSystem = {
+      resourceType: 'CodeSystem',
+      url: sharedUrl,
+      name: 'exampleCodeSystem',
+      status: 'active',
+      content: 'example',
+      date: '2026-06-27',
+      concept: [{ code: 'example-only', display: 'Example Only' }],
+    };
+
+    // The "complete" CodeSystem has an older date but the full set of codes
+    const completeCodeSystem: CodeSystem = {
+      resourceType: 'CodeSystem',
+      url: sharedUrl,
+      name: 'completeCodeSystem',
+      status: 'active',
+      content: 'complete',
+      date: '2024-03-12',
+      concept: [{ code: 'complete-only', display: 'Complete Only' }],
+    };
+    const completeRes = await request(app)
+      .post('/fhir/R4/CodeSystem')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send(completeCodeSystem);
+    expect(completeRes).toHaveStatus(201);
+
+    const exampleRes = await request(app)
+      .post('/fhir/R4/CodeSystem')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send(exampleCodeSystem);
+    expect(exampleRes).toHaveStatus(201);
+
+    // A code that only exists in the "complete" CodeSystem should be found
+    const foundRes = await request(app)
+      .post('/fhir/R4/CodeSystem/$lookup')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', 'application/fhir+json')
+      .send({
+        resourceType: 'Parameters',
+        parameter: [
+          { name: 'system', valueUri: sharedUrl },
+          { name: 'code', valueCode: 'complete-only' },
+        ],
+      });
+    expect(foundRes).toHaveStatus(200);
+    expect(foundRes.body).toMatchObject<Parameters>({
+      resourceType: 'Parameters',
+      parameter: [
+        { name: 'name', valueString: 'completeCodeSystem' },
+        { name: 'display', valueString: 'Complete Only' },
+      ],
+    });
+
+    // A code that only exists in the "example" CodeSystem should NOT be found,
+    // confirming that the "complete" CodeSystem was selected
+    const notFoundRes = await request(app)
+      .post('/fhir/R4/CodeSystem/$lookup')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', 'application/fhir+json')
+      .send({
+        resourceType: 'Parameters',
+        parameter: [
+          { name: 'system', valueUri: sharedUrl },
+          { name: 'code', valueCode: 'example-only' },
+        ],
+      });
+    expect(notFoundRes).toHaveStatus(404);
+  });
+
+  test('Excludes retired CodeSystem from selection', async () => {
+    const retiredCodeSystem: CodeSystem = {
+      resourceType: 'CodeSystem',
+      url: 'http://example.com/retired-code-system-' + randomUUID(),
+      name: 'retiredCodeSystem',
+      status: 'retired',
+      content: 'complete',
+      concept: [{ code: 'retired-code', display: 'Retired Code' }],
+    };
+    const res = await request(app)
+      .post('/fhir/R4/CodeSystem')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', ContentType.FHIR_JSON)
+      .send(retiredCodeSystem);
+    expect(res).toHaveStatus(201);
+
+    // The retired CodeSystem should not be selected, so the lookup fails to find it
+    const lookupRes = await request(app)
+      .post('/fhir/R4/CodeSystem/$lookup')
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', 'application/fhir+json')
+      .send({
+        resourceType: 'Parameters',
+        parameter: [
+          { name: 'system', valueUri: retiredCodeSystem.url },
+          { name: 'code', valueCode: 'retired-code' },
+        ],
+      });
+    // The retired CodeSystem is filtered out, so no CodeSystem is found for the URL (400)
+    expect(lookupRes).toHaveStatus(400);
+  });
+
   test('GET endpoint', async () => {
     const res = await request(app)
       .get(`/fhir/R4/CodeSystem/$lookup?system=${testCodeSystem.url}&code=1`)
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', 'application/fhir+json')
       .send();
-    expect(res.status).toStrictEqual(200);
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -304,7 +419,7 @@ describe('CodeSystem lookup', () => {
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', 'application/fhir+json')
       .send();
-    expect(res.status).toStrictEqual(200);
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -328,7 +443,7 @@ describe('CodeSystem lookup', () => {
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', 'application/fhir+json')
       .send();
-    expect(res.status).toStrictEqual(404);
+    expect(res).toHaveStatus(404);
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
       issue: [{ severity: 'error', code: 'not-found', details: { text: 'Not found' } }],
@@ -343,8 +458,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'coding', valueCoding: { code: '1' } }],
-      } as Parameters);
-    expect(res.status).toStrictEqual(200);
+      });
+    expect(res).toHaveStatus(200);
     expect(res.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: [
@@ -370,8 +485,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'coding', valueCoding: { system: 'incorrect', code: '1' } }],
-      } as Parameters);
-    expect(res.status).toStrictEqual(404);
+      });
+    expect(res).toHaveStatus(404);
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
       issue: [{ severity: 'error', code: 'not-found', details: { text: 'Not found' } }],
@@ -381,6 +496,7 @@ describe('CodeSystem lookup', () => {
   test('Correctly renders imported properties of different types', async () => {
     const res = await request(app)
       .post(`/fhir/R4/CodeSystem/${codeSystem.id}/$import`)
+      .set('X-Medplum', 'extended')
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Content-Type', 'application/fhir+json')
       .send({
@@ -392,6 +508,14 @@ describe('CodeSystem lookup', () => {
               { name: 'code', valueCode: '1' },
               { name: 'property', valueCode: 'abstract' },
               { name: 'value', valueString: 'false' },
+            ],
+          },
+          {
+            name: 'property',
+            part: [
+              { name: 'code', valueCode: '1' },
+              { name: 'property', valueCode: 'deprecated' },
+              { name: 'value', valueString: '1' },
             ],
           },
           {
@@ -411,8 +535,8 @@ describe('CodeSystem lookup', () => {
             ],
           },
         ],
-      } as Parameters);
-    expect(res.status).toBe(200);
+      });
+    expect(res).toHaveStatus(200);
 
     const res2 = await request(app)
       .post(`/fhir/R4/CodeSystem/${codeSystem.id}/$lookup`)
@@ -421,8 +545,8 @@ describe('CodeSystem lookup', () => {
       .send({
         resourceType: 'Parameters',
         parameter: [{ name: 'code', valueCode: '1' }],
-      } as Parameters);
-    expect(res2.status).toStrictEqual(200);
+      });
+    expect(res2).toHaveStatus(200);
     expect(res2.body).toMatchObject<Parameters>({
       resourceType: 'Parameters',
       parameter: expect.arrayContaining([
@@ -447,6 +571,14 @@ describe('CodeSystem lookup', () => {
         {
           name: 'property',
           part: [
+            { name: 'code', valueCode: 'deprecated' },
+            { name: 'value', valueBoolean: true },
+            { name: 'description', valueString: 'Code is no longer in use' },
+          ],
+        },
+        {
+          name: 'property',
+          part: [
             { name: 'code', valueCode: 'publishedOn' },
             { name: 'value', valueDateTime: '2020-01-01' },
           ],
@@ -457,6 +589,52 @@ describe('CodeSystem lookup', () => {
             { name: 'code', valueCode: 'rank' },
             { name: 'value', valueInteger: 418 },
           ],
+        },
+      ]),
+    });
+  });
+
+  test('Outputs translated designations', async () => {
+    const csRes = await request(app)
+      .post('/fhir/R4/CodeSystem')
+      .auth(accessToken, { type: 'bearer' })
+      .send({
+        resourceType: 'CodeSystem',
+        status: 'draft',
+        content: 'example',
+        name: 'Example allergy manifestations',
+        property: [{ code: 'status', type: 'code' }],
+        concept: [
+          {
+            code: 'HIV',
+            display: 'Hives',
+            designation: [{ value: 'Wheal' }, { language: 'fr', value: 'éruption urticaire' }],
+          },
+        ],
+      } satisfies CodeSystem);
+    const codeSystem = csRes.body as WithId<CodeSystem>;
+
+    const res = await request(app)
+      .get(`/fhir/R4/CodeSystem/${codeSystem.id}/$lookup?code=HIV`)
+      .set('Authorization', 'Bearer ' + accessToken)
+      .set('Content-Type', 'application/fhir+json')
+      .send();
+    expect(res).toHaveStatus(200);
+    expect(res.body).toMatchObject<Parameters>({
+      resourceType: 'Parameters',
+      parameter: expect.arrayContaining([
+        { name: 'name', valueString: 'Example allergy manifestations' },
+        { name: 'display', valueString: 'Hives' },
+        {
+          name: 'designation',
+          part: [
+            { name: 'language', valueCode: 'fr' },
+            { name: 'value', valueString: 'éruption urticaire' },
+          ],
+        },
+        {
+          name: 'designation',
+          part: [{ name: 'value', valueString: 'Wheal' }],
         },
       ]),
     });

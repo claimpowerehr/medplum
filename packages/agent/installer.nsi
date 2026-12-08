@@ -11,6 +11,8 @@
 !define INSTALLER_FILE_NAME      "medplum-agent-installer-$%MEDPLUM_VERSION%-$%MEDPLUM_GIT_SHORTHASH%.exe"
 !define PRODUCT_VERSION          "$%MEDPLUM_VERSION%.0"
 !define DEFAULT_BASE_URL         "https://api.medplum.com/"
+!define SHAWL_VERSION            "$%SHAWL_VERSION%"
+!define SHAWL_EXE_NAME           "shawl-${SHAWL_VERSION}-$%MEDPLUM_GIT_SHORTHASH%-win64.exe"
 
 Name                             "${APP_NAME}"
 OutFile                          "${INSTALLER_FILE_NAME}"
@@ -178,8 +180,8 @@ Function UpgradeApp
     # We temporarily set overwrite to "ifdiff" so that we don't try to overwrite files that may already exist from a previous installation
     # This should prevent us from trying to overwrite shawl which could still be running, but shouldn't be different if it's the same version
     SetOverwrite ifdiff
-    File dist\shawl-v1.5.0-legal.txt
-    File dist\shawl-v1.5.0-win64.exe
+    File dist\shawl-${SHAWL_VERSION}-legal.txt
+    File dist\${SHAWL_EXE_NAME}
     File dist\${SERVICE_FILE_NAME}
     File README.md
     # We set overwrite back to the default value, "on"
@@ -187,7 +189,7 @@ Function UpgradeApp
 
     # Create the service
     DetailPrint "Creating service..."
-    ExecWait "shawl-v1.5.0-win64.exe add --name $\"${SERVICE_NAME}$\" --log-as $\"${SERVICE_NAME}$\" --cwd $\"$INSTDIR$\" -- $\"$INSTDIR\${SERVICE_FILE_NAME}$\"" $1
+    ExecWait "${SHAWL_EXE_NAME} add --name $\"${SERVICE_NAME}$\" --log-as $\"${SERVICE_NAME}$\" --cwd $\"$INSTDIR$\" -- $\"$INSTDIR\${SERVICE_FILE_NAME}$\"" $1
     DetailPrint "Exit code $1"
 
     # Set service display name
@@ -244,8 +246,43 @@ Function UpgradeApp
     ExecWait "$\"$INSTDIR\${SERVICE_FILE_NAME}$\" --remove-old-services" $1
     DetailPrint "Exit code $1"
 
+    # Clean up old shawl executables
+    DetailPrint "Cleaning up old shawl executables..."
+    Call CleanupOldShawlExecutables
+
     DetailPrint "Writing uninstaller for upgraded version..."
     WriteUninstaller "$INSTDIR\uninstall.exe"
+FunctionEnd
+
+# Clean up old shawl executables from previous installations
+# This function finds and deletes all shawl-*.exe files except the current version
+Function CleanupOldShawlExecutables
+    Push $0  # File handle
+    Push $1  # File name
+
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\shawl-*.exe"
+
+    ${DoWhile} $1 != ""
+        # Skip if this is the current shawl executable
+        ${If} $1 != "${SHAWL_EXE_NAME}"
+            DetailPrint "Deleting old shawl executable: $1"
+            Delete "$INSTDIR\$1"
+            ${If} ${Errors}
+                DetailPrint "Warning: Could not delete $1 (may be in use)"
+                ClearErrors
+            ${EndIf}
+        ${Else}
+            DetailPrint "Keeping current shawl executable: $1"
+        ${EndIf}
+
+        FindNext $0 $1
+    ${Loop}
+
+    FindClose $0
+
+    Pop $1
+    Pop $0
 FunctionEnd
 
 # Do the actual installation.
@@ -270,8 +307,8 @@ Function InstallApp
     DetailPrint "Agent ID: $agentId"
 
     # Copy the service files to the root directory
-    File dist\shawl-v1.5.0-legal.txt
-    File dist\shawl-v1.5.0-win64.exe
+    File dist\shawl-${SHAWL_VERSION}-legal.txt
+    File dist\${SHAWL_EXE_NAME}
     File dist\${SERVICE_FILE_NAME}
     File README.md
 
@@ -285,7 +322,7 @@ Function InstallApp
 
     # Create the service
     DetailPrint "Creating service..."
-    ExecWait "shawl-v1.5.0-win64.exe add --name $\"${SERVICE_NAME}$\" --log-as $\"${SERVICE_NAME}$\" --cwd $\"$INSTDIR$\" -- $\"$INSTDIR\${SERVICE_FILE_NAME}$\"" $1
+    ExecWait "${SHAWL_EXE_NAME} add --name $\"${SERVICE_NAME}$\" --log-as $\"${SERVICE_NAME}$\" --cwd $\"$INSTDIR$\" -- $\"$INSTDIR\${SERVICE_FILE_NAME}$\"" $1
     DetailPrint "Exit code $1"
 
     # Set service display name
@@ -332,6 +369,63 @@ Function InstallApp
 
 FunctionEnd
 
+# Determine whether a file should be preserved during uninstall (gh #3672):
+# a bare "*.log", or a numbered rotation "*.log.1" through "*.log.999".
+# All checks work off a fixed 8-char tail (wide enough for "*.log.999") so
+# cost is independent of the file name's overall length. The tiers are
+# ordered by expected frequency: a bare ".log" is checked first, then a
+# single-digit rotation, and only then do we exhaustively check the
+# remaining (less common) two- and three-digit rotations.
+#
+# Input:  $1 = file name (left unmodified)
+# Output: $2 = 1 if the file should be kept, 0 if it should be deleted
+Function un.IsLogFile
+    Push $3  # Loop counter for the numeric suffix (10..999)
+    Push $4  # Candidate suffix string, e.g. ".log.42"
+    Push $5  # Length of the candidate suffix
+    Push $6  # Last up to 8 characters of the file name
+    Push $7  # Tail of $6, sliced to the length being compared
+
+    StrCpy $2 0
+    StrCpy $6 $1 "" -8
+
+    StrCpy $7 $6 "" -4
+    ${If} $7 == ".log"
+        StrCpy $2 1
+    ${Else}
+        StrCpy $7 $6 "" -6
+        ${If} $7 == ".log.1"
+        ${OrIf} $7 == ".log.2"
+        ${OrIf} $7 == ".log.3"
+        ${OrIf} $7 == ".log.4"
+        ${OrIf} $7 == ".log.5"
+        ${OrIf} $7 == ".log.6"
+        ${OrIf} $7 == ".log.7"
+        ${OrIf} $7 == ".log.8"
+        ${OrIf} $7 == ".log.9"
+            StrCpy $2 1
+        ${Else}
+            StrCpy $3 10
+            ${DoWhile} $3 <= 999
+                StrCpy $4 ".log.$3"
+                StrLen $5 $4
+                StrCpy $7 $6 $5 -$5
+                ${If} $7 == $4
+                    StrCpy $2 1
+                    ${Break}
+                ${EndIf}
+                IntOp $3 $3 + 1
+            ${Loop}
+        ${EndIf}
+    ${EndIf}
+
+    Pop $7
+    Pop $6
+    Pop $5
+    Pop $4
+    Pop $3
+FunctionEnd
+
 # Start the uninstaller
 Section Uninstall
     DetailPrint "Stopping and deleting all old Medplum Agent services..."
@@ -344,8 +438,42 @@ Section Uninstall
     # Uninstall the Start menu shortcuts
     RMDir /r /REBOOTOK "$SMPROGRAMS\${APP_NAME}"
 
-    # Delete the files
-    RMDir /r /REBOOTOK "$INSTDIR"
+    # Delete the files, but preserve any rotated log files (see un.IsLogFile)
+    Push $0  # File handle
+    Push $1  # File name
+    Push $2  # Keep flag (1 = keep, 0 = delete), set by un.IsLogFile
+
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\*.*"
+
+    ${DoWhile} $1 != ""
+        # Skip the "." and ".." directory entries
+        ${If} $1 != "."
+        ${AndIf} $1 != ".."
+            Call un.IsLogFile
+            ${If} $2 == 1
+                DetailPrint "Keeping log file: $1"
+            ${Else}
+                Delete /REBOOTOK "$INSTDIR\$1"
+                ${If} ${Errors}
+                    DetailPrint "Warning: Could not delete $1 (may be in use)"
+                    ClearErrors
+                ${EndIf}
+            ${EndIf}
+        ${EndIf}
+
+        FindNext $0 $1
+    ${Loop}
+
+    FindClose $0
+
+    Pop $2
+    Pop $1
+    Pop $0
+
+    # Remove the install directory only if it is now empty
+    # (i.e. no log files were left behind)
+    RMDir "$INSTDIR"
 
     # Unregister the program
     DeleteRegKey HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${BASE_SERVICE_NAME}"
@@ -357,6 +485,6 @@ SectionEnd
     # Sign the installer and uninstaller
     # Keep in mind that you must append = 0 at !finalize and !uninstfinalize.
     # That will stop running both in parallel.
-    !finalize 'java -jar jsign-5.0.jar --storetype DIGICERTONE --storepass "$%SM_API_KEY%|$%SM_CLIENT_CERT_FILE%|$%SM_CLIENT_CERT_PASSWORD%" --alias "$%SM_CERT_ALIAS%" "%1"' = 0
-    !uninstfinalize 'java -jar jsign-5.0.jar --storetype DIGICERTONE --storepass "$%SM_API_KEY%|$%SM_CLIENT_CERT_FILE%|$%SM_CLIENT_CERT_PASSWORD%" --alias "$%SM_CERT_ALIAS%" "%1"' = 0
+    !finalize '"$%SIGNTOOL_PATH%" sign /v /debug /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib "$%AZURE_CODESIGNING_PATH%\Azure.CodeSigning.Dlib.dll" /dmdf "$%AZURE_CODESIGNING_PATH%\metadata.json" /as "%1"' = 0
+    !uninstfinalize '"$%SIGNTOOL_PATH%" sign /v /debug /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib "$%AZURE_CODESIGNING_PATH%\Azure.CodeSigning.Dlib.dll" /dmdf "$%AZURE_CODESIGNING_PATH%\metadata.json" /as "%1"' = 0
 !endif

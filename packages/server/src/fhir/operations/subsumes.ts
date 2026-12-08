@@ -5,7 +5,7 @@ import { allOk, badRequest } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type { CodeSystem } from '@medplum/fhirtypes';
 import { getAuthenticatedContext } from '../../context';
-import { DatabaseMode } from '../../database';
+import { repoAccess } from '../repository/access-tracker';
 import { getOperationDefinition } from './definitions';
 import { buildOutputParameters, parseInputParameters } from './utils/parameters';
 import {
@@ -30,12 +30,15 @@ type CodeSystemSubsumesParameters = {
 
 export async function codeSystemSubsumesOperation(req: FhirRequest): Promise<FhirResponse> {
   const params = parseInputParameters<CodeSystemSubsumesParameters>(operation, req);
+  const repo = getAuthenticatedContext().repo;
 
   let codeSystem: WithId<CodeSystem>;
   if (req.params.id) {
-    codeSystem = await getAuthenticatedContext().repo.readResource<CodeSystem>('CodeSystem', req.params.id);
+    codeSystem = await repo.readResource<CodeSystem>('CodeSystem', req.params.id);
   } else if (params.system) {
-    codeSystem = await findTerminologyResource<CodeSystem>('CodeSystem', params.system, { version: params.version });
+    codeSystem = await findTerminologyResource<CodeSystem>(repo, 'CodeSystem', params.system, {
+      version: params.version,
+    });
   } else {
     return [badRequest('No code system specified')];
   }
@@ -75,7 +78,8 @@ export async function isSubsumed(
 ): Promise<boolean> {
   const { repo } = getAuthenticatedContext();
   const base = selectCoding(codeSystem.id, baseCode);
-  const db = repo.getDatabaseClient(DatabaseMode.READER);
+  // used on non resource type tables derived from CodeSystem
+  const db = repo.getDatabaseClient(repoAccess.sqlRead('CodeSystem', { source: 'isSubsumed' }));
 
   const parentProperty = await resolveProperty(db, codeSystem, getParentProperty(codeSystem));
   if (!parentProperty) {

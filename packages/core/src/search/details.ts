@@ -1,21 +1,14 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { ElementDefinitionType, SearchParameter } from '@medplum/fhirtypes';
+import type { ResourceType, SearchParameter } from '@medplum/fhirtypes';
 import type { Atom } from '../fhirlexer/parse';
-import {
-  AsAtom,
-  BooleanInfixOperatorAtom,
-  DotAtom,
-  FhirPathAtom,
-  FunctionAtom,
-  IndexerAtom,
-  IsAtom,
-  UnionAtom,
-} from '../fhirpath/atoms';
+import { InfixOperatorAtom } from '../fhirlexer/parse';
+import { AsAtom, DotAtom, FhirPathAtom, FunctionAtom, IndexerAtom, IsAtom, UnionAtom } from '../fhirpath/atoms';
 import { parseFhirPath } from '../fhirpath/parse';
 import { getElementDefinition, globalSchema, PropertyType } from '../types';
 import type { InternalSchemaElement } from '../typeschema/types';
-import { lazy } from '../utils';
+import { EMPTY, lazy } from '../utils';
+import { getInnerDerivedIdentifierExpression, getParsedDerivedIdentifierExpression } from './derived';
 
 export const SearchParameterType = {
   BOOLEAN: 'BOOLEAN',
@@ -36,6 +29,7 @@ export interface SearchParameterDetails {
   readonly elementDefinitions?: InternalSchemaElement[];
   readonly parsedExpression: FhirPathAtom;
   readonly array?: boolean;
+  readonly referenceTargetTypes?: ResourceType[];
 }
 
 interface SearchParameterDetailsBuilder {
@@ -58,12 +52,10 @@ interface SearchParameterDetailsBuilder {
  * @returns The search parameter type details.
  */
 export function getSearchParameterDetails(resourceType: string, searchParam: SearchParameter): SearchParameterDetails {
-  let result: SearchParameterDetails | undefined =
-    globalSchema.types[resourceType]?.searchParamsDetails?.[searchParam.code as string];
-  if (!result) {
-    result = buildSearchParameterDetails(resourceType, searchParam);
-  }
-  return result;
+  return (
+    globalSchema.types[resourceType]?.searchParamsDetails?.[searchParam.code] ??
+    buildSearchParameterDetails(resourceType, searchParam)
+  );
 }
 
 function setSearchParameterDetails(resourceType: string, code: string, details: SearchParameterDetails): void {
@@ -79,8 +71,9 @@ function setSearchParameterDetails(resourceType: string, code: string, details: 
 }
 
 function buildSearchParameterDetails(resourceType: string, searchParam: SearchParameter): SearchParameterDetails {
-  const code = searchParam.code as string;
-  const expressions = getExpressionsForResourceType(resourceType, searchParam.expression as string);
+  const code = searchParam.code;
+  const expression = searchParam.expression as string;
+  const expressions = getExpressionsForResourceType(resourceType, expression);
 
   const builder: SearchParameterDetailsBuilder = {
     elementDefinitions: [],
@@ -92,7 +85,7 @@ function buildSearchParameterDetails(resourceType: string, searchParam: SearchPa
     const atomArray = flattenAtom(expression);
     const flattenedExpression = lazy(() => atomArray.join('.'));
 
-    if (atomArray.length === 1 && atomArray[0] instanceof BooleanInfixOperatorAtom) {
+    if (atomArray.length === 1 && atomArray[0] instanceof InfixOperatorAtom && atomArray[0].operator !== '.') {
       builder.propertyTypes.add('boolean');
     } else if (searchParam.code.endsWith(':identifier')) {
       // This is a derived "identifier" search parameter
@@ -125,13 +118,31 @@ function buildSearchParameterDetails(resourceType: string, searchParam: SearchPa
     }
   }
 
+  let parsedExpression: FhirPathAtom;
+  if (searchParam.code.endsWith(':identifier')) {
+    // Derived identifier search parameters define their expressions like "(Condition).identifier"
+    // This breaks the optimizations in `getExpressionsForResourceType` that filter out other unioned resource types,
+    // To keep the optimization, extract the inner expression and then manually add the ".identifier" wrapper.
+    const innerExpression = getInnerDerivedIdentifierExpression(expression);
+    if (innerExpression === undefined) {
+      throw new Error(`Unexpected expression for derived identifier search parameter: ${expression}`);
+    }
+    const parsedInnerExpression = getParsedExpressionForResourceType(resourceType, innerExpression);
+    parsedExpression = getParsedDerivedIdentifierExpression(expression, parsedInnerExpression);
+  } else {
+    parsedExpression = getParsedExpressionForResourceType(resourceType, expression);
+  }
+
+  const elementDefinitions = builder.elementDefinitions
+    .map((ed) => ({ ...ed, type: ed.type?.filter((t) => builder.propertyTypes.has(t.code)) }))
+    .filter((ed) => ed.type && ed.type.length > 0);
+
   const result: SearchParameterDetails = {
     type: getSearchParameterType(searchParam, builder.propertyTypes),
-    elementDefinitions: builder.elementDefinitions
-      .map((ed) => ({ ...ed, type: ed.type?.filter((t) => builder.propertyTypes.has(t.code)) }))
-      .filter((ed) => ed.type && ed.type.length > 0),
-    parsedExpression: getParsedExpressionForResourceType(resourceType, searchParam.expression as string),
+    elementDefinitions,
+    parsedExpression,
     array: builder.array,
+    referenceTargetTypes: getReferenceTargetTypes(searchParam, elementDefinitions),
   };
   setSearchParameterDetails(resourceType, code, result);
   return result;
@@ -174,20 +185,27 @@ function crawlSearchParameterDetails(
     details.array = true;
   }
 
-  if (nextIndex === atoms.length - 1 && nextAtom instanceof AsAtom) {
-    // This is the 2nd to last atom in the expression
-    // And the last atom is an "as" expression
-    details.elementDefinitions.push(elementDefinition);
-    details.propertyTypes.add(nextAtom.right.toString());
-    return;
+  if (nextIndex === atoms.length - 1) {
+    // This is the penultimate atom in the expression
+    // If the last atom is a type guard (i.e. an "as" expression or ofType() function), use that type
+    if (nextAtom instanceof AsAtom) {
+      details.elementDefinitions.push(elementDefinition);
+      details.propertyTypes.add(nextAtom.right.toString());
+      return;
+    }
+    if (nextAtom instanceof FunctionAtom && nextAtom.name === 'ofType') {
+      details.elementDefinitions.push(elementDefinition);
+      details.propertyTypes.add(nextAtom.args[0].toString());
+      return;
+    }
   }
 
   if (nextIndex >= atoms.length) {
     // This is the final atom in the expression
     // So we can collect the ElementDefinition and property types
     details.elementDefinitions.push(elementDefinition);
-    for (const elementDefinitionType of elementDefinition.type as ElementDefinitionType[]) {
-      details.propertyTypes.add(elementDefinitionType.code as string);
+    for (const elementDefinitionType of elementDefinition.type ?? EMPTY) {
+      details.propertyTypes.add(elementDefinitionType.code);
     }
     return;
   }
@@ -195,8 +213,8 @@ function crawlSearchParameterDetails(
   // This is in the middle of the expression, so we need to keep crawling.
   // "code" is only missing when using "contentReference"
   // "contentReference" is handled whe parsing StructureDefinition into InternalTypeSchema
-  for (const elementDefinitionType of elementDefinition.type as ElementDefinitionType[]) {
-    let propertyType = elementDefinitionType.code as string;
+  for (const elementDefinitionType of elementDefinition.type ?? EMPTY) {
+    let propertyType = elementDefinitionType.code;
     if (isBackboneElement(propertyType)) {
       propertyType = elementDefinition.type[0].code;
     }
@@ -311,7 +329,7 @@ function flattenAtom(atom: Atom): Atom[] {
   if (atom instanceof AsAtom || atom instanceof IndexerAtom) {
     return [flattenAtom(atom.left), atom].flat();
   }
-  if (atom instanceof BooleanInfixOperatorAtom) {
+  if (atom instanceof InfixOperatorAtom && atom.operator !== '.') {
     return [atom];
   }
   if (atom instanceof DotAtom) {
@@ -328,4 +346,47 @@ function flattenAtom(atom: Atom): Atom[] {
     }
   }
   return [atom];
+}
+
+/**
+ * Returns the reference target type for a search parameter on a
+ * specific resource type.  Shared search parameters (e.g. `encounter`) may
+ * list multiple targets globally, but the element definition on a concrete
+ * resource (e.g. `DeviceRequest.encounter`) often narrows it to exactly one.
+ *
+ * @param searchParam - The search parameter definition.
+ * @param elementDefs - The element definitions for the resource type.
+ * @returns The target resource types, or undefined if there are zero targets.
+ */
+function getReferenceTargetTypes(
+  searchParam: SearchParameter,
+  elementDefs: InternalSchemaElement[] | undefined
+): ResourceType[] | undefined {
+  // Fast path: the SearchParameter itself has exactly one target type.
+  if (searchParam.target?.length === 1) {
+    return searchParam.target;
+  }
+
+  // Derive from element definitions (resource-specific target profiles).
+  if (elementDefs) {
+    const targetTypes = new Set<string>();
+    for (const ed of elementDefs) {
+      for (const t of ed.type) {
+        if (t.code !== 'Reference' || !t.targetProfile) {
+          continue;
+        }
+        for (const profile of t.targetProfile) {
+          const resourceType = profile.split('/').at(-1);
+          if (resourceType && resourceType !== 'Resource') {
+            targetTypes.add(resourceType);
+          }
+        }
+      }
+    }
+    if (targetTypes.size > 0) {
+      return Array.from(targetTypes) as ResourceType[];
+    }
+  }
+
+  return undefined;
 }

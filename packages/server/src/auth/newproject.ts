@@ -1,13 +1,18 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { badRequest, createReference } from '@medplum/core';
-import type { Login, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
+import { Operator, badRequest, getReferenceString } from '@medplum/core';
+import type { Login, Project, Reference, User } from '@medplum/fhirtypes';
 import type { Request, Response } from 'express';
 import { body } from 'express-validator';
+import { getConfig } from '../config/loader';
 import { createProject } from '../fhir/operations/projectinit';
 import { sendOutcome } from '../fhir/outcomes';
-import { getSystemRepo } from '../fhir/repo';
+import { getGlobalSystemRepo } from '../fhir/repo';
+import { setLoginMembership } from '../oauth/utils';
 import { makeValidationMiddleware } from '../util/validator';
+import { sendVerificationEmail } from './newuser';
+import { sendLoginResult } from './utils';
+import { sendWelcomeEmail } from './welcomeemail';
 
 export interface NewProjectRequest {
   readonly loginId: string;
@@ -27,7 +32,14 @@ export const newProjectValidator = makeValidationMiddleware([
  * @param res - The HTTP response.
  */
 export async function newProjectHandler(req: Request, res: Response): Promise<void> {
-  const systemRepo = getSystemRepo();
+  const config = getConfig();
+  if (config.registerEnabled === false) {
+    // Explicitly check for "false" because the config value may be undefined
+    sendOutcome(res, badRequest('Registration is disabled'));
+    return;
+  }
+
+  const systemRepo = getGlobalSystemRepo();
   const login = await systemRepo.readResource<Login>('Login', req.body.login);
 
   if (login.membership) {
@@ -35,18 +47,45 @@ export async function newProjectHandler(req: Request, res: Response): Promise<vo
     return;
   }
 
-  const projectName = req.body.projectName;
+  if (login.project?.reference && login.project.reference !== 'Project/new') {
+    // The login was started for an existing project, so it cannot be used outside of that project
+    sendOutcome(res, badRequest('Invalid project'));
+    return;
+  }
+
   const user = await systemRepo.readReference<User>(login.user as Reference<User>);
-  const { membership } = await createProject(projectName, user);
 
-  // Set the membership on the login
-  const updatedLogin = await systemRepo.updateResource<Login>({
-    ...login,
-    membership: createReference(membership as ProjectMembership),
-  });
+  if (config.requireVerifiedEmailForProjectCreation && !user.emailVerified) {
+    // This is the only gate on `emailVerified`, and users reach it by paths that never
+    // offer a verification link: an existing member creating a second project arrives
+    // via the login status endpoint, not registration. Send the link here so the
+    // requirement is actionable rather than a dead end.
+    await sendVerificationEmail(user, login);
+    sendOutcome(
+      res,
+      badRequest('Email verification is required to create a project. Check your email for a verification link.')
+    );
+    return;
+  }
 
-  res.status(200).json({
-    login: updatedLogin.id,
-    code: updatedLogin.code,
+  // Determine whether this is the user's first project (before creating the new
+  // one) so we only welcome first-time project owners.
+  const existingProject = await systemRepo.searchOne<Project>({
+    resourceType: 'Project',
+    filters: [{ code: 'owner', operator: Operator.EQUALS, value: getReferenceString(user) }],
   });
+  const isFirstProject = !existingProject;
+
+  const projectName = req.body.projectName;
+  const { project, membership } = await createProject(projectName, user);
+  const updatedLogin = await setLoginMembership(login, membership);
+
+  // Send a welcome email, but only for the user's first project. This is
+  // best-effort: any failure is logged inside sendWelcomeEmail and never blocks
+  // registration.
+  if (isFirstProject) {
+    await sendWelcomeEmail(systemRepo, project, user);
+  }
+
+  await sendLoginResult(res, updatedLogin);
 }

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { Center, Checkbox, Group, Stack, Title } from '@mantine/core';
+import { Checkbox, Flex, Group, Stack, Title } from '@mantine/core';
 import type { LoginAuthenticationResponse } from '@medplum/core';
 import { useMedplum } from '@medplum/react-hooks';
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import { Fragment } from 'react/jsx-runtime';
 import { Form } from '../Form/Form';
 import { SubmitButton } from '../Form/SubmitButton';
@@ -13,6 +13,10 @@ export interface ChooseScopeFormProps {
   readonly login: string;
   readonly scope: string | undefined;
   readonly handleAuthResponse: (response: LoginAuthenticationResponse) => void;
+  readonly title?: string;
+  readonly submitLabel?: string;
+  readonly logo?: ReactNode;
+  readonly children?: ReactNode;
 }
 
 const openConditionScope = /^patient\/Condition\.(?:\*|c?r?u?d?s?)$/;
@@ -34,7 +38,7 @@ export function ChooseScopeForm(props: ChooseScopeFormProps): JSX.Element {
     <Form
       onSubmit={(formData: Record<string, string>) => {
         medplum
-          .post('auth/scope', {
+          .post<LoginAuthenticationResponse>('auth/scope', {
             login: props.login,
             scope: Object.keys(formData).join(' '),
           })
@@ -43,10 +47,13 @@ export function ChooseScopeForm(props: ChooseScopeFormProps): JSX.Element {
       }}
     >
       <Stack>
-        <Center style={{ flexDirection: 'column' }}>
-          <Logo size={32} />
-          <Title>Choose scope</Title>
-        </Center>
+        <Flex direction="column" align="center" justify="center">
+          {props.logo ?? <Logo size={32} />}
+          <Title order={3} py="lg">
+            {props.title ?? 'Choose scope'}
+          </Title>
+          {props.children}
+        </Flex>
         <Stack>
           {(props.scope ?? 'openid').split(' ').map((scopeName: string) => {
             let additionalScopes: string[] | undefined;
@@ -77,7 +84,7 @@ export function ChooseScopeForm(props: ChooseScopeFormProps): JSX.Element {
           })}
         </Stack>
         <Group justify="flex-end" mt="xl">
-          <SubmitButton>Set scope</SubmitButton>
+          <SubmitButton fullWidth>{props.submitLabel ?? 'Set Scope'}</SubmitButton>
         </Group>
       </Stack>
     </Form>

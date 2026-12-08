@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { CodeableConcept, Coding, ConceptMap, ConceptMapGroup } from '@medplum/fhirtypes';
-import { OperationOutcomeError, badRequest } from '../outcomes';
+import { badRequest, OperationOutcomeError } from '../outcomes';
 import type { TypedValue } from '../types';
-import { append } from '../utils';
+import { append, EMPTY } from '../utils';
 
 export interface ConceptMapTranslateParameters {
   url?: string;
@@ -18,14 +18,19 @@ export interface ConceptMapTranslateParameters {
 export interface ConceptMapTranslateMatch {
   equivalence?: string;
   concept?: Coding;
-  property?: ConceptMapTranslateMatchAttribute[];
+  property?: ConceptMapTranslateMatchProperty[];
   dependsOn?: ConceptMapTranslateMatchAttribute[];
   product?: ConceptMapTranslateMatchAttribute[];
   source?: string;
 }
 
+export interface ConceptMapTranslateMatchProperty {
+  uri: string;
+  value: TypedValue;
+}
+
 export interface ConceptMapTranslateMatchAttribute {
-  key: string;
+  attribute: string;
   value: TypedValue;
 }
 
@@ -47,11 +52,7 @@ export function conceptMapTranslate(map: ConceptMap, params: ConceptMapTranslate
   );
 
   const result = matches.length > 0;
-
-  return {
-    result,
-    match: result ? matches : undefined,
-  };
+  return { result, match: result ? matches : undefined };
 }
 
 export function indexConceptMapCodings(params: ConceptMapTranslateParameters): Record<string, string[]> {
@@ -66,7 +67,7 @@ export function indexConceptMapCodings(params: ConceptMapTranslateParameters): R
       results[params.coding.system ?? ''] = [params.coding.code];
     }
   } else if (params.codeableConcept && !params.code && !params.coding) {
-    for (const { system, code } of params.codeableConcept.coding ?? []) {
+    for (const { system, code } of params.codeableConcept.coding ?? EMPTY) {
       if (code) {
         results[system ?? ''] = append(results[system ?? ''], code);
       }

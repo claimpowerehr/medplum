@@ -1,18 +1,26 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { ProfileResource } from '@medplum/core';
+import type { ProfileResource, TypedValue, WithId } from '@medplum/core';
 import {
   allOk,
+  badRequest,
+  capitalize,
+  concatUrls,
   createReference,
+  EMPTY,
   evalFhirPathTyped,
+  getElementDefinition,
   getExtension,
   getReferenceString,
+  OperationOutcomeError,
+  Operator,
   toTypedValue,
 } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type {
   ActivityDefinition,
   Bot,
+  CarePlan,
   ClientApplication,
   CodeableConcept,
   Encounter,
@@ -21,13 +29,16 @@ import type {
   PlanDefinition,
   PlanDefinitionAction,
   Practitioner,
+  Questionnaire,
   Reference,
   RequestGroup,
   RequestGroupAction,
+  Resource,
   ServiceRequest,
   Task,
   TaskInput,
 } from '@medplum/fhirtypes';
+import { getConfig } from '../../config/loader';
 import { getAuthenticatedContext } from '../../context';
 import type { Repository } from '../repo';
 import { getOperationDefinition } from './definitions';
@@ -79,26 +90,27 @@ export async function planDefinitionApplyHandler(req: FhirRequest): Promise<Fhir
   }
 
   const actions: RequestGroupAction[] = [];
-  if (planDefinition.action) {
-    for (const action of planDefinition.action) {
-      actions.push(
-        await createAction(
-          ctx.repo,
-          planDefinition,
-          ctx.profile,
-          subjectRef,
-          action,
-          encounterRef,
-          practitionerRef,
-          organizationRef
-        )
-      );
-    }
+  for (const action of planDefinition.action ?? EMPTY) {
+    actions.push(
+      await createAction(
+        ctx.repo,
+        planDefinition,
+        ctx.profile,
+        subjectRef,
+        action,
+        encounterRef,
+        practitionerRef,
+        organizationRef
+      )
+    );
   }
 
   const requestGroup = await ctx.repo.createResource<RequestGroup>({
     resourceType: 'RequestGroup',
-    instantiatesCanonical: [getReferenceString(planDefinition)],
+    instantiatesCanonical: planDefinition.url ? [planDefinition.url] : undefined,
+    instantiatesUri: planDefinition.url
+      ? undefined
+      : [concatUrls(getConfig().baseUrl, getReferenceString(planDefinition))],
     subject: subjectRef,
     status: 'active',
     intent: 'order',
@@ -106,7 +118,19 @@ export async function planDefinitionApplyHandler(req: FhirRequest): Promise<Fhir
     encounter: encounterRef,
   });
 
-  return [allOk, requestGroup];
+  const carePlan = await ctx.repo.createResource<CarePlan>({
+    resourceType: 'CarePlan',
+    status: 'active',
+    subject: subjectRef,
+    intent: 'plan',
+    instantiatesCanonical: planDefinition.url ? [planDefinition.url] : undefined,
+    instantiatesUri: planDefinition.url
+      ? undefined
+      : [concatUrls(getConfig().baseUrl, getReferenceString(planDefinition))],
+    activity: [{ reference: createReference(requestGroup) }],
+  });
+
+  return [allOk, carePlan];
 }
 
 /**
@@ -131,52 +155,37 @@ async function createAction(
   practitioner?: Reference<Practitioner>,
   organization?: Reference<Organization>
 ): Promise<RequestGroupAction> {
-  if (action.definitionCanonical?.startsWith('Questionnaire/')) {
-    return createQuestionnaireTask(repo, planDefinition, requester, subject, action, encounter);
-  } else if (action.definitionCanonical?.startsWith('ActivityDefinition/')) {
-    return createActivityDefinitionTask(
-      repo,
-      planDefinition,
-      requester,
-      subject,
-      action,
-      encounter,
-      practitioner,
-      organization
-    );
+  let definition: WithId<Resource> | undefined;
+  if (action.definitionCanonical) {
+    definition = await readCanonical(repo, action.definitionCanonical);
   }
-  return createTask(repo, planDefinition, requester, subject, action, encounter);
-}
 
-/**
- * Creates a Task and RequestGroup action to complete a Questionnaire.
- * @param repo - The repository configured for the current user.
- * @param planDefinition - The plan definition.
- * @param requester - The user who requested the plan definition.
- * @param subject - The subject of the plan definition.
- * @param action - The PlanDefinition action.
- * @param encounter - Optional encounter reference.
- * @returns The RequestGroup action.
- */
-async function createQuestionnaireTask(
-  repo: Repository,
-  planDefinition: PlanDefinition,
-  requester: Reference<ProfileResource | Bot | ClientApplication>,
-  subject: Reference<Patient>,
-  action: PlanDefinitionAction,
-  encounter?: Reference<Encounter>
-): Promise<RequestGroupAction> {
-  return createTask(repo, planDefinition, requester, subject, action, encounter, undefined, undefined, [
-    {
-      type: {
-        text: 'Questionnaire',
-      },
-      valueReference: {
-        display: action.title,
-        reference: action.definitionCanonical,
-      },
-    },
-  ]);
+  switch (definition?.resourceType) {
+    case 'Questionnaire':
+      return createTask(repo, planDefinition, requester, subject, action, encounter, undefined, undefined, [
+        {
+          type: { text: 'Questionnaire' },
+          valueReference: {
+            display: action.title,
+            reference: getReferenceString(definition),
+          },
+        },
+      ]);
+    case 'ActivityDefinition':
+      return createActivityDefinitionTask(
+        repo,
+        planDefinition,
+        requester,
+        subject,
+        action,
+        definition,
+        encounter,
+        practitioner,
+        organization
+      );
+    default:
+      return createTask(repo, planDefinition, requester, subject, action, encounter);
+  }
 }
 
 /**
@@ -186,6 +195,7 @@ async function createQuestionnaireTask(
  * @param requester - The user who requested the plan definition.
  * @param subject - The subject of the plan definition.
  * @param action - The PlanDefinition action.
+ * @param activityDefinition - The resolved ActivityDefinition resource.
  * @param encounter - Optional encounter reference.
  * @param practitioner - Optional practitioner reference.
  * @param organization - Optional organization reference.
@@ -197,12 +207,11 @@ async function createActivityDefinitionTask(
   requester: Reference<Bot | ClientApplication | ProfileResource>,
   subject: Reference<Patient>,
   action: PlanDefinitionAction,
+  activityDefinition: WithId<ActivityDefinition>,
   encounter: Reference<Encounter> | undefined,
   practitioner?: Reference<Practitioner>,
   organization?: Reference<Organization>
 ): Promise<RequestGroupAction> {
-  const activityDefinition = await repo.readReference<ActivityDefinition>({ reference: action.definitionCanonical });
-
   const parameters = {
     practitioner: practitioner,
     organization: organization,
@@ -237,7 +246,7 @@ async function createActivityDefinitionTask(
 
   switch (activityDefinition.kind) {
     case 'ServiceRequest': {
-      const serviceRequest = await repo.createResource({
+      const serviceRequest: ServiceRequest = {
         resourceType: 'ServiceRequest',
         status: 'draft',
         intent: activityDefinition.intent as ServiceRequest['intent'],
@@ -246,7 +255,16 @@ async function createActivityDefinitionTask(
         encounter: encounter,
         code: activityDefinition.code,
         extension: activityDefinition.extension,
+      };
+
+      applyDynamicValues(serviceRequest as unknown as Record<string, unknown>, 'ServiceRequest', activityDefinition, {
+        '%practitioner': toTypedValue(practitioner),
+        '%organization': toTypedValue(organization),
+        '%subject': toTypedValue(subject),
+        '%encounter': toTypedValue(encounter),
       });
+
+      const persisted = await repo.createResource(serviceRequest);
 
       return createTask(repo, planDefinition, requester, subject, action, encounter, owner, performerType, [
         {
@@ -255,7 +273,7 @@ async function createActivityDefinitionTask(
           },
           valueReference: {
             display: action.title,
-            reference: getReferenceString(serviceRequest),
+            reference: getReferenceString(persisted),
           },
         },
       ]);
@@ -317,4 +335,97 @@ async function createTask(
     title: action.title,
     resource: createReference(task),
   };
+}
+
+function applyDynamicValues(
+  target: Record<string, unknown>,
+  resourceType: string,
+  activityDefinition: ActivityDefinition,
+  variables: Record<string, TypedValue>
+): void {
+  for (const dv of activityDefinition.dynamicValue ?? EMPTY) {
+    const expression = dv.expression?.expression;
+    if (!expression || !dv.path) {
+      continue;
+    }
+    const language = dv.expression?.language;
+    if (language && language !== 'text/fhirpath') {
+      throw new OperationOutcomeError(
+        badRequest(
+          `ActivityDefinition.dynamicValue expression uses unsupported language: ${language} (path: ${dv.path})`
+        )
+      );
+    }
+    const result = evalFhirPathTyped(expression, [toTypedValue(target)], variables);
+    setValueAtPath(target, resourceType, dv.path, result);
+  }
+}
+
+function setValueAtPath(
+  target: Record<string, unknown>,
+  resourceType: string,
+  path: string,
+  values: TypedValue[]
+): void {
+  if (values.length === 0) {
+    return;
+  }
+  const pathSegments = path.split('.');
+  let currentNode: Record<string, unknown> = target;
+  let currentFhirType = resourceType;
+  for (let i = 0; i < pathSegments.length - 1; i++) {
+    const segmentKey = pathSegments[i];
+    if (segmentKey === '__proto__' || segmentKey === 'prototype' || segmentKey === 'constructor') {
+      return;
+    }
+    const element = getElementDefinition(currentFhirType, segmentKey);
+    if (!element) {
+      return;
+    }
+    if (currentNode[segmentKey] === undefined) {
+      currentNode[segmentKey] = element.isArray ? [{}] : {};
+    }
+    currentNode = (element.isArray ? (currentNode[segmentKey] as object[])[0] : currentNode[segmentKey]) as Record<
+      string,
+      unknown
+    >;
+    currentFhirType = element.type[0].code;
+  }
+  const finalSegmentKey = pathSegments[pathSegments.length - 1];
+  if (finalSegmentKey === '__proto__' || finalSegmentKey === 'prototype' || finalSegmentKey === 'constructor') {
+    return;
+  }
+  const finalElement = getElementDefinition(currentFhirType, finalSegmentKey);
+  if (!finalElement) {
+    return;
+  }
+  const writeKey = finalSegmentKey.includes('[x]')
+    ? finalSegmentKey.replace('[x]', capitalize(values[0].type))
+    : finalSegmentKey;
+  currentNode[writeKey] = finalElement.isArray ? values.map((v) => v.value) : values[0].value;
+}
+
+/**
+ * Resolves a canonical URL to a definition resource.
+ * Several versions of a definition can share a url, so the most recently updated `active` one is preferred,
+ * falling back to the most recently updated definition of any status.
+ * @param repo - The repository.
+ * @param canonical - The canonical URL from the action's `definitionCanonical`.
+ * @returns The matching definition, if any.
+ */
+async function readCanonical<T extends Questionnaire | ActivityDefinition | PlanDefinition>(
+  repo: Repository,
+  canonical: string
+): Promise<WithId<T> | undefined> {
+  if (!canonical) {
+    return undefined;
+  }
+
+  const definitions = await repo.searchResources<T>({
+    resourceType: 'ActivityDefinition',
+    types: ['ActivityDefinition', 'PlanDefinition', 'Questionnaire'],
+    filters: [{ code: 'url', operator: Operator.EQUALS, value: canonical }],
+    sortRules: [{ code: '_lastUpdated', descending: true }],
+  });
+  return definitions.find((definition) => definition.status === 'active') ?? definitions[0];
 }

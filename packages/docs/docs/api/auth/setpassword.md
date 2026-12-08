@@ -2,7 +2,7 @@
 
 ## POST `/auth/setpassword`
 
-:::note
+:::note[]
 To see an example of the Medplum app's set password page, check out the code in [`SetPasswordPage.tsx`](https://github.com/medplum/medplum/blob/main/packages/app/src/SetPasswordPage.tsx). Notice that the page 
 :::
 
@@ -21,9 +21,16 @@ Sets a new password for a user using a security request token. This endpoint is 
 - Returns `200 OK` if the password was successfully set
 - Returns `400 Bad Request` if:
   - The security request has already been used
+  - The security request has expired
   - The secret is incorrect
   - The password is found in breach database
   - The password is less than 8 characters
+
+### Link expiration
+
+Security requests are single use and time limited. Password reset links expire one hour after they are
+issued, and invitation links expire after seven days. Requesting a new password reset also invalidates
+any earlier reset link for that user, so only the most recent link works.
 
 ### Example
 

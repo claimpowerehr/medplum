@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { SearchRequest, WithId } from '@medplum/core';
-import { badRequest, forbidden, getReferenceString, OperationOutcomeError, Operator } from '@medplum/core';
+import type { Operation, SearchRequest, WithId } from '@medplum/core';
+import {
+  badRequest,
+  escapeSearchValue,
+  forbidden,
+  getReferenceString,
+  OperationOutcomeError,
+  Operator,
+} from '@medplum/core';
 import type { Project, ProjectMembership, Reference, User } from '@medplum/fhirtypes';
-import type { Operation } from 'rfc6902';
 import { inviteUser } from '../admin/invite';
 import { getConfig } from '../config/loader';
-import { getSystemRepo } from '../fhir/repo';
+import type { SystemRepository } from '../fhir/repo';
 import { patchObject } from '../util/patch';
 import type { ScimListResponse, ScimPatchRequest, ScimUser } from './types';
 
@@ -15,11 +21,13 @@ import type { ScimListResponse, ScimPatchRequest, ScimUser } from './types';
  *
  * See SCIM 3.4.2 - Query Resources
  * https://www.rfc-editor.org/rfc/rfc7644#section-3.4.2
+ * @param systemRepo - The system repository.
  * @param project - The project.
  * @param params - The search parameters.
  * @returns List of SCIM users in the project.
  */
 export async function searchScimUsers(
+  systemRepo: SystemRepository,
   project: WithId<Project>,
   params: Record<string, string>
 ): Promise<ScimListResponse<ScimUser>> {
@@ -42,17 +50,16 @@ export async function searchScimUsers(
 
   const filter = params.filter;
   if (filter && typeof filter === 'string') {
-    const match = filter.match(/^userName eq "([^"]+)"$/);
+    const match = /^userName eq "([^"]+)"$/.exec(filter);
     if (match) {
       searchRequest.filters.push({
         code: 'user-name',
         operator: Operator.EQUALS,
-        value: match[1],
+        value: escapeSearchValue(match[1]),
       });
     }
   }
 
-  const systemRepo = getSystemRepo();
   const memberships = await systemRepo.searchResources<ProjectMembership>(searchRequest);
 
   const users = await systemRepo.readReferences(memberships.map((m) => m.user as Reference<User>));
@@ -81,12 +88,11 @@ export async function createScimUser(
   scimUser: ScimUser
 ): Promise<ScimUser> {
   const resourceType = getScimUserResourceType(scimUser);
-  if (!resourceType) {
-    throw new OperationOutcomeError(badRequest('Missing Medplum user type'));
-  }
 
-  const accessPolicy = project.defaultPatientAccessPolicy;
-  if (!accessPolicy) {
+  // SCIM Patient provisioning requires a configured default policy. inviteUser applies
+  // defaultPatientAccessPolicy for Patients automatically, but admin invite allows
+  // creating Patients without one.
+  if (resourceType === 'Patient' && !project.defaultPatientAccessPolicy) {
     throw new OperationOutcomeError(badRequest('Missing defaultPatientAccessPolicy'));
   }
 
@@ -99,7 +105,6 @@ export async function createScimUser(
     externalId: scimUser.externalId,
     sendEmail: false,
     membership: {
-      accessPolicy,
       invitedBy,
       userName: scimUser.userName,
     },
@@ -113,12 +118,12 @@ export async function createScimUser(
  *
  * See SCIM 3.4.1 - Retrieve a Known Resource
  * https://www.rfc-editor.org/rfc/rfc7644#section-3.4.1
+ * @param systemRepo - The system repository.
  * @param project - The project.
  * @param id - The user ID.
  * @returns The user.
  */
-export async function readScimUser(project: Project, id: string): Promise<ScimUser> {
-  const systemRepo = getSystemRepo();
+export async function readScimUser(systemRepo: SystemRepository, project: Project, id: string): Promise<ScimUser> {
   const membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', id);
   if (membership.project?.reference !== getReferenceString(project)) {
     throw new OperationOutcomeError(forbidden);
@@ -129,31 +134,64 @@ export async function readScimUser(project: Project, id: string): Promise<ScimUs
 }
 
 /**
+ * Reads the ProjectMembership and User for a SCIM write operation.
+ *
+ * The membership check alone is not sufficient. A User is a global record that can be a member of
+ * many projects, so a membership in the caller's project does not establish that the caller owns
+ * the User it points at. Membership fields are always writable, but User fields are only writable
+ * by the project that owns the User. Server-scoped Users belong to no project and are therefore
+ * never owned by a SCIM caller.
+ *
+ * @param systemRepo - The system repository.
+ * @param project - The project.
+ * @param id - The ProjectMembership ID.
+ * @returns The membership, the User it references, and whether the User is writable.
+ */
+async function readMembershipAndUserForWrite(
+  systemRepo: SystemRepository,
+  project: Project,
+  id: string
+): Promise<{ membership: WithId<ProjectMembership>; user: WithId<User>; userWritable: boolean }> {
+  const projectReference = getReferenceString(project);
+
+  const membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', id);
+  if (membership.project?.reference !== projectReference) {
+    throw new OperationOutcomeError(forbidden);
+  }
+
+  const user = await systemRepo.readReference<User>(membership.user as Reference<User>);
+  return { membership, user, userWritable: user.project?.reference === projectReference };
+}
+
+/**
  * Updates an existing user.
  *
  * See SCIM 3.5.1 - Replace a Resource
  * https://www.rfc-editor.org/rfc/rfc7644#section-3.5.1
+ * @param systemRepo - The system repository.
  * @param project - The project.
  * @param scimUser - The updated user definition.
  * @returns The updated user.
  */
-export async function updateScimUser(project: Project, scimUser: ScimUser): Promise<ScimUser> {
-  const systemRepo = getSystemRepo();
-  let membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', scimUser.id as string);
-  if (membership.project?.reference !== getReferenceString(project)) {
-    throw new OperationOutcomeError(forbidden);
-  }
-
-  let user = await systemRepo.readReference<User>(membership.user as Reference<User>);
+export async function updateScimUser(
+  systemRepo: SystemRepository,
+  project: Project,
+  scimUser: ScimUser
+): Promise<ScimUser> {
+  const { membership, user, userWritable } = await readMembershipAndUserForWrite(
+    systemRepo,
+    project,
+    scimUser.id as string
+  );
 
   // Copy the updated properties from the SCIM user to the Medplum user and membership
-  scimUserToUserAndMembership(scimUser, user, membership);
+  scimUserToUserAndMembership(scimUser, user, membership, userWritable);
 
   // Save the updated user and membership
-  user = await systemRepo.updateResource(user);
-  membership = await systemRepo.updateResource(membership);
+  const updatedUser = userWritable ? await systemRepo.updateResource(user) : user;
+  const updatedMembership = await systemRepo.updateResource(membership);
 
-  return convertToScimUser(user, membership);
+  return convertToScimUser(updatedUser, updatedMembership);
 }
 
 /**
@@ -162,19 +200,19 @@ export async function updateScimUser(project: Project, scimUser: ScimUser): Prom
  * See SCIM 3.5.2 - Modifying with PATCH
  * https://www.rfc-editor.org/rfc/rfc7644#section-3.5.2
  *
+ * @param systemRepo - The system repository.
  * @param project - The project.
  * @param id - The user ID.
  * @param request - The patch request.
  * @returns The updated user.
  */
-export async function patchScimUser(project: Project, id: string, request: ScimPatchRequest): Promise<ScimUser> {
-  const systemRepo = getSystemRepo();
-  let membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', id);
-  if (membership.project?.reference !== getReferenceString(project)) {
-    throw new OperationOutcomeError(forbidden);
-  }
-
-  let user = await systemRepo.readReference<User>(membership.user as Reference<User>);
+export async function patchScimUser(
+  systemRepo: SystemRepository,
+  project: Project,
+  id: string,
+  request: ScimPatchRequest
+): Promise<ScimUser> {
+  const { membership, user, userWritable } = await readMembershipAndUserForWrite(systemRepo, project, id);
 
   // Convert the user and membership to a SCIM user
   const scimUser = convertToScimUser(user, membership);
@@ -183,13 +221,13 @@ export async function patchScimUser(project: Project, id: string, request: ScimP
   patchObject(scimUser, convertScimToJsonPatch(request));
 
   // Copy the updated properties from the SCIM user to the Medplum user and membership
-  scimUserToUserAndMembership(scimUser, user, membership);
+  scimUserToUserAndMembership(scimUser, user, membership, userWritable);
 
   // Save the updated user and membership
-  user = await systemRepo.updateResource(user);
-  membership = await systemRepo.updateResource(membership);
+  const updatedUser = userWritable ? await systemRepo.updateResource(user) : user;
+  const updatedMembership = await systemRepo.updateResource(membership);
 
-  return convertToScimUser(user, membership);
+  return convertToScimUser(updatedUser, updatedMembership);
 }
 
 /**
@@ -197,12 +235,12 @@ export async function patchScimUser(project: Project, id: string, request: ScimP
  *
  * See SCIM 3.4.1 - Retrieve a Known Resource
  * https://www.rfc-editor.org/rfc/rfc7644#section-3.4.1
+ * @param systemRepo - The system repository.
  * @param project - The project.
  * @param id - The user ID.
  * @returns The user.
  */
-export async function deleteScimUser(project: Project, id: string): Promise<void> {
-  const systemRepo = getSystemRepo();
+export async function deleteScimUser(systemRepo: SystemRepository, project: Project, id: string): Promise<void> {
   const membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', id);
   if (membership.project?.reference !== getReferenceString(project)) {
     throw new OperationOutcomeError(forbidden);
@@ -264,14 +302,26 @@ export function convertToScimUser(user: User, membership: ProjectMembership): Sc
  * @param scimUser - The input SCIM user.
  * @param user - The output Medplum user.
  * @param membership - The output Medplum project membership.
+ * @param userWritable - Whether the caller's project owns the User.
  */
-function scimUserToUserAndMembership(scimUser: ScimUser, user: User, membership: ProjectMembership): void {
-  user.firstName = scimUser.name?.givenName as string;
-  user.lastName = scimUser.name?.familyName as string;
-  user.externalId = scimUser.externalId;
+function scimUserToUserAndMembership(
+  scimUser: ScimUser,
+  user: User,
+  membership: ProjectMembership,
+  userWritable: boolean
+): void {
+  if (userWritable) {
+    user.firstName = scimUser.name?.givenName as string;
+    user.lastName = scimUser.name?.familyName as string;
+    user.externalId = scimUser.externalId;
 
-  if (scimUser.emails?.[0]?.value) {
-    user.email = scimUser.emails[0]?.value;
+    if (scimUser.emails?.[0]?.value) {
+      user.email = scimUser.emails[0]?.value;
+    }
+  } else if (scimUser.emails?.[0]?.value && scimUser.emails[0].value !== user.email) {
+    // The login email of a User owned by another project is not the caller's to change.
+    // The other User fields are treated as read-only and ignored.
+    throw new OperationOutcomeError(forbidden);
   }
 
   if (scimUser.active !== undefined) {

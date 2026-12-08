@@ -4,7 +4,7 @@ The Medplum CLI (Command Line Interface) is a set of command line tools to quick
 
 ## Prerequisites
 
-The Medplum CLI requires [Node.js](https://docs.npmjs.com/downloading-and-installing-node-js-and-npm) version 20+
+The Medplum CLI requires [Node.js](https://docs.npmjs.com/downloading-and-installing-node-js-and-npm) version 22+
 
 ## Installation
 
@@ -243,7 +243,7 @@ medplum project invite <firstName> <lastName> <email>
 
 The AWS commands require [AWS authentication and access credentials](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html). Please make sure your credentials are configured before using the `aws` commands.
 
-:::caution
+:::caution[]
 
 The `aws` commands are in beta, and likely to change.
 
@@ -456,3 +456,31 @@ medplum bulk import [options] <filename>
 - `-d, --target-directory <targetDirectory>`
 
   - Target directory of file to be imported.
+
+### Generate Types
+
+`generate-types` generates TypeScript definitions from FHIR StructureDefinitions, such as your own profiles. Input files can contain a single StructureDefinition, an array, or a Bundle, and StructureDefinitions must include a `snapshot`. See [TypeScript Types for Profiles](/docs/fhir-datastore/profiles#typescript-types-for-profiles) for details.
+
+```bash
+medplum generate-types [options] [files...]
+```
+
+For example:
+
+```bash
+medplum generate-types us-core-profiles.json --output-dir src/types/us-core
+```
+
+```bash
+medplum generate-types --profile-url https://example.com/profiles/my-patient/1.0.0 --output-dir src/types/profiles
+```
+
+##### optional flags for `generate-types`
+
+- `--profile-url <url>`
+
+  - Canonical URL of a StructureDefinition to fetch from your Medplum server. Can be repeated to fetch multiple profiles. Uses the same authentication options as other commands.
+
+- `-o, --output-dir <outputDir>`
+
+  - Output directory for the generated `.d.ts` files. Defaults to the current directory.

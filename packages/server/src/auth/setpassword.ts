@@ -1,32 +1,42 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { allOk, badRequest } from '@medplum/core';
-import type { PasswordChangeRequest, Reference, User, UserSecurityRequest } from '@medplum/fhirtypes';
+import type { Operation, WithId } from '@medplum/core';
+import {
+  allOk,
+  badRequest,
+  DEFAULT_MAX_SEARCH_COUNT,
+  getReferenceString,
+  OperationOutcomeError,
+  Operator,
+} from '@medplum/core';
+import type { Login, User, UserSecurityRequest } from '@medplum/fhirtypes';
 import type { Request, Response } from 'express';
 import { body } from 'express-validator';
 import { pwnedPassword } from 'hibp';
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '../constants';
 import { sendOutcome } from '../fhir/outcomes';
-import { getSystemRepo } from '../fhir/repo';
+import type { SuperAdminRepository } from '../fhir/repo';
+import { getGlobalSystemRepo } from '../fhir/repo';
+import { minCursorBasedSearchPageSize } from '../fhir/search';
 import { timingSafeEqualStr } from '../oauth/utils';
 import { makeValidationMiddleware } from '../util/validator';
+import { consumeSecurityRequest, isSecurityRequestExpired, retirePasswordSecurityRequests } from './securityrequest';
 import { bcryptHashPassword } from './utils';
 
 export const setPasswordValidator = makeValidationMiddleware([
   body('id').isUUID().withMessage('Invalid request ID'),
   body('secret').notEmpty().withMessage('Missing secret'),
-  body('password').isLength({ min: 8 }).withMessage('Invalid password, must be at least 8 characters'),
+  body('password')
+    .isLength({ min: MIN_PASSWORD_LENGTH })
+    .withMessage(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`)
+    .isByteLength({ max: MAX_PASSWORD_LENGTH })
+    .withMessage(`Password must be no more than ${MAX_PASSWORD_LENGTH} characters`),
 ]);
 
 export async function setPasswordHandler(req: Request, res: Response): Promise<void> {
-  const systemRepo = getSystemRepo();
-  let securityRequest: UserSecurityRequest | PasswordChangeRequest;
+  const systemRepo = getGlobalSystemRepo();
 
-  // PasswordChangeRequest is deprecated but still supported. When it is removed, this try/catch can be removed
-  try {
-    securityRequest = await systemRepo.readResource<UserSecurityRequest>('UserSecurityRequest', req.body.id);
-  } catch (_err) {
-    securityRequest = await systemRepo.readResource<PasswordChangeRequest>('PasswordChangeRequest', req.body.id);
-  }
+  const securityRequest = await systemRepo.readResource<UserSecurityRequest>('UserSecurityRequest', req.body.id);
 
   if (securityRequest.used) {
     sendOutcome(res, badRequest('Already used'));
@@ -38,26 +48,102 @@ export async function setPasswordHandler(req: Request, res: Response): Promise<v
     return;
   }
 
-  if (!timingSafeEqualStr(securityRequest.secret as string, req.body.secret)) {
+  if (isSecurityRequestExpired(securityRequest)) {
+    sendOutcome(res, badRequest('Expired'));
+    return;
+  }
+
+  if (!timingSafeEqualStr(securityRequest.secret, req.body.secret)) {
     sendOutcome(res, badRequest('Incorrect secret'));
     return;
   }
 
-  const user = await systemRepo.readReference(securityRequest.user as Reference<User>);
+  const user = await systemRepo.readReference(securityRequest.user);
+  await setPassword(systemRepo, user, req.body.password, securityRequest);
 
-  const numPwns = await pwnedPassword(req.body.password);
-  if (numPwns > 0) {
-    sendOutcome(res, badRequest('Password found in breach database', 'password'));
-    return;
-  }
-
-  await setPassword({ ...user, emailVerified: true }, req.body.password);
-  await systemRepo.updateResource<typeof securityRequest>({ ...securityRequest, used: true });
   sendOutcome(res, allOk);
 }
 
-export async function setPassword(user: User, password: string): Promise<void> {
+/**
+ * Sets the user's password and revokes their active sessions.
+ *
+ * When the change is authorized by a UserSecurityRequest, pass it as `securityRequest` so that it
+ * is consumed in the same transaction that applies the password: either both land or neither does.
+ * It is consumed after the password has been validated and hashed, so a password that fails
+ * validation does not burn the user's link, but before the password is applied, so the request
+ * cannot be redeemed twice.
+ *
+ * Sessions are revoked after the password is saved, outside that transaction. If revocation fails
+ * partway, a retry or the next password change revokes the remaining sessions.
+ * @param repo - The system repository to use.
+ * @param user - The user whose password is being set.
+ * @param password - The new plaintext password.
+ * @param securityRequest - Optional security request authorizing the change, consumed on success.
+ */
+export async function setPassword(
+  repo: SuperAdminRepository,
+  user: WithId<User>,
+  password: string,
+  securityRequest?: WithId<UserSecurityRequest>
+): Promise<void> {
+  const numPwns = await pwnedPassword(password);
+  if (numPwns > 0) {
+    throw new OperationOutcomeError(badRequest('Password found in breach database'));
+  }
+
   const passwordHash = await bcryptHashPassword(password);
-  const systemRepo = getSystemRepo();
-  await systemRepo.updateResource<User>({ ...user, passwordHash });
+
+  const patch: Operation[] = [{ op: 'add', path: '/passwordHash', value: passwordHash }];
+  if (securityRequest) {
+    // Redeeming a request proves the user received the link that was sent to their address,
+    // so the same write that applies the password also marks the email verified.
+    patch.push({ op: 'add', path: '/emailVerified', value: true });
+  }
+
+  await repo.withTransaction(
+    async (txRepo) => {
+      // Consume the request first, so that concurrent requests carrying the same token
+      // cannot both get through
+      if (securityRequest) {
+        await consumeSecurityRequest(txRepo.getSystemRepo(), securityRequest);
+      }
+      // Links issued before this change must not be able to replace the new password
+      await retirePasswordSecurityRequests(txRepo.getSystemRepo(), user);
+      // Patch so that only these fields are written, leaving the rest of the User as
+      // stored rather than reverting it to this snapshot.
+      await txRepo.patchResource<User>('User', user.id, patch);
+    },
+    { resourceTypes: ['User', 'UserSecurityRequest'], source: 'setPassword' }
+  );
+
+  await revokeUserLogins(repo, user);
+}
+
+/**
+ * Revokes every Login of the user, walking all pages of the search.
+ * @param repo - The system repository to use.
+ * @param user - The user whose Logins should be revoked.
+ * @param pageSize - The search page size, at least the minimum page size for cursor pagination.
+ */
+export async function revokeUserLogins(
+  repo: SuperAdminRepository,
+  user: WithId<User>,
+  pageSize = DEFAULT_MAX_SEARCH_COUNT
+): Promise<void> {
+  // Ascending _lastUpdated uses cursor pagination. A revoked Login is revisited once after the
+  // cursor and skipped by the revoked check.
+  await repo.processAllResources<Login>(
+    {
+      resourceType: 'Login',
+      filters: [{ code: 'user', operator: Operator.EQUALS, value: getReferenceString(user) }],
+      sortRules: [{ code: '_lastUpdated' }],
+      // Smaller pages fall back to offset paging, which skips Logins that move to the end when revoked
+      count: Math.max(pageSize, minCursorBasedSearchPageSize),
+    },
+    async (login) => {
+      if (!login.revoked) {
+        await repo.patchResource<Login>('Login', login.id, [{ op: 'add', path: '/revoked', value: true }]);
+      }
+    }
+  );
 }

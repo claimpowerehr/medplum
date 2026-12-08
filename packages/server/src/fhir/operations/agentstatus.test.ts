@@ -9,7 +9,7 @@ import type { AgentInfo } from '../../agent/utils';
 import { AgentConnectionState } from '../../agent/utils';
 import { initApp, shutdownApp } from '../../app';
 import { loadTestConfig } from '../../config/loader';
-import { getRedis } from '../../redis';
+import { getCacheRedis } from '../../redis';
 import { initTestAuth } from '../../test.setup';
 
 const app = express();
@@ -32,7 +32,7 @@ describe('Agent Status', () => {
         name: 'Test Agent',
         status: 'active',
       });
-    expect(res1.status).toBe(201);
+    expect(res1).toHaveStatus(201);
     agent = res1.body as Agent;
   });
 
@@ -44,7 +44,7 @@ describe('Agent Status', () => {
     const res1 = await request(app)
       .get(`/fhir/R4/Agent/${agent.id}/$status`)
       .set('Authorization', 'Bearer ' + accessToken);
-    expect(res1.status).toBe(200);
+    expect(res1).toHaveStatus(200);
 
     const parameters1 = res1.body as Parameters;
     expect(parameters1.resourceType).toBe('Parameters');
@@ -53,7 +53,7 @@ describe('Agent Status', () => {
     expect(parameters1.parameter?.find((p) => p.name === 'version')?.valueString).toBe('unknown');
 
     // Emulate a connection
-    await getRedis().set(
+    await getCacheRedis().set(
       `medplum:agent:${agent.id}:info`,
       JSON.stringify({
         status: AgentConnectionState.CONNECTED,
@@ -67,7 +67,7 @@ describe('Agent Status', () => {
     const res2 = await request(app)
       .get(`/fhir/R4/Agent/${agent.id}/$status`)
       .set('Authorization', 'Bearer ' + accessToken);
-    expect(res2.status).toBe(200);
+    expect(res2).toHaveStatus(200);
 
     const parameters2 = res2.body as Parameters;
     expect(parameters2.resourceType).toBe('Parameters');
@@ -78,7 +78,7 @@ describe('Agent Status', () => {
   });
 
   test('Get agent status by ID -- invalid AgentInfo from Redis', async () => {
-    await getRedis().set(
+    await getCacheRedis().set(
       `medplum:agent:${agent.id}:info`,
       JSON.stringify({
         version: '3.1.4',
@@ -91,7 +91,7 @@ describe('Agent Status', () => {
     const res = await request(app)
       .get(`/fhir/R4/Agent/${agent.id}/$status`)
       .set('Authorization', 'Bearer ' + accessToken);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
 
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',
@@ -104,7 +104,7 @@ describe('Agent Status', () => {
       ],
     });
 
-    await getRedis().set(
+    await getCacheRedis().set(
       `medplum:agent:${agent.id}:info`,
       JSON.stringify({
         status: AgentConnectionState.UNKNOWN,
@@ -121,7 +121,7 @@ describe('Agent Status', () => {
       .get('/fhir/R4/Agent/$status')
       .set('Authorization', 'Bearer ' + accessToken)
       .set('Authorization', 'Bearer ' + accessToken);
-    expect(res.status).toBe(400);
+    expect(res).toHaveStatus(400);
 
     expect(res.body).toMatchObject<OperationOutcome>({
       resourceType: 'OperationOutcome',

@@ -9,7 +9,7 @@ settings can be changed via the CDK, which creates and associates the database c
 containing the settings. This process requires a database restart to ensure all settings are applied, necessitating
 the special procedures below to avoid any downtime.
 
-:::caution
+:::caution[]
 
 This is a complex, multi-step process, and requires high proficiency with AWS, Postgres, and command line tools.
 
@@ -19,7 +19,7 @@ If you have any questions, please [contact us](mailto:hello@medplum.com) or [joi
 
 :::
 
-:::tip
+:::tip[]
 
 If you are new to AWS CDK, we strongly recommend reading [Getting started with the AWS CDK](https://docs.aws.amazon.com/cdk/v2/guide/getting_started.html).
 
@@ -108,11 +108,7 @@ of directly.
 
 ### Redirect connections through the proxy
 
-First, confirm the `database.host` and `database.ssl.require` settings are created in [AWS Parameter Store](/docs/self-hosting/config-settings#server-config):
-
-![AWS Console screenshot showing the "database.host" setting is present in AWS Parameter Store with an RDS Proxy endpoint value](./rds-database-host-with-rds-proxy-param.png)
-
-![AWS Console screenshot showing the "database.ssl.require" setting is set to "true" in AWS Parameter Store](./rds-database-ssl-require-true.png)
+First, confirm the `databaseProxyEndpoint` settings is created in [AWS Parameter Store](/docs/self-hosting/server-config).
 
 Additionally, since the RDS Proxy uses a self-signed TLS certificate and requires TLS by default, set the
 `database.ssl.rejectUnauthorized` parameter to `false` in order to ensure connectivity with the proxy:
@@ -147,7 +143,7 @@ Add the desired Postgres parameters under `rdsClusterParameters` in the CDK conf
 
 Then run CDK `diff` and `deploy` to apply the change.
 
-:::warning
+:::warning[]
 
 This CDK `deploy` will trigger database restarts.
 
@@ -160,9 +156,8 @@ Once the database instances have all restarted, they should be using the new con
 If your cluster does not use RDS Proxy during normal service, you can remove it once the database instance restarts are
 complete.
 
-First, revert the changes or delete the `database.host` and `database.ssl.require` server configuration parameters from AWS Parameter Store. Then, force
-another restart of the server ECS instances to connect back to the RDS cluster directly, and wait for it to
-complete.
+First, delete the `databaseProxyEndpoint` server configuration parameter from AWS Parameter Store. Then, force
+another restart of the server ECS instances to connect back to the RDS cluster directly, and wait for it to complete.
 
 After this, RDS Proxy can safely be removed via the CDK by setting `rdsProxyEnabled` to `false` in the CDK
 config file, then running CDK `diff` and `deploy` to apply the change.

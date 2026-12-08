@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { MedplumClientOptions } from '@medplum/core';
-import { MedplumClient } from '@medplum/core';
+import { MEDPLUM_VERSION, MedplumClient } from '@medplum/core';
 import { FileSystemStorage } from '../storage';
 import type { Profile } from '../utils';
+
+export const CLI_USER_AGENT = `medplum-cli/${MEDPLUM_VERSION}`;
 
 export async function createMedplumClient(
   options: MedplumClientOptions & { profile?: string },
@@ -22,6 +24,18 @@ export async function createMedplumClient(
     storage
   );
   const fetchApi = options.fetch ?? fetch;
+
+  // Validate base URL if non-default is specified
+  if (options.baseUrl && options.baseUrl !== 'https://api.medplum.com/') {
+    await validateBaseUrl(options.baseUrl, fetchApi);
+  }
+
+  // When logging in, discard any stored session so MedplumClient does not try to resume it.
+  // Resuming an expired session fails in the background and clears the profile storage.
+  if (!setupCredentials) {
+    storage.setObject('activeLogin', undefined);
+  }
+
   const medplumClient = new MedplumClient({
     fetch: fetchApi,
     baseUrl,
@@ -31,6 +45,7 @@ export async function createMedplumClient(
     storage,
     onUnauthenticated,
     verbose: options.verbose,
+    defaultHeaders: { 'User-Agent': CLI_USER_AGENT },
   });
 
   // In most commands, we want to automatically set up credentials.
@@ -42,10 +57,10 @@ export async function createMedplumClient(
       medplumClient.setAccessToken(accessToken);
     } else if (clientId && clientSecret) {
       // If the client ID and secret are provided, use them.
-      medplumClient.setBasicAuth(clientId as string, clientSecret as string);
+      medplumClient.setBasicAuth(clientId, clientSecret);
       if (profile?.authType !== 'basic') {
         // Unless the user explicitly specified basic auth, start the client login.
-        await medplumClient.startClientLogin(clientId as string, clientSecret as string);
+        await medplumClient.startClientLogin(clientId, clientSecret);
       }
     }
   }
@@ -66,6 +81,27 @@ function getClientValues(options: MedplumClientOptions, storage: FileSystemStora
   const clientSecret = options.clientSecret ?? storageOptions?.clientSecret ?? process.env['MEDPLUM_CLIENT_SECRET'];
 
   return { baseUrl, fhirUrlPath, accessToken, tokenUrl, authorizeUrl, clientId, clientSecret };
+}
+
+async function validateBaseUrl(
+  baseUrl: string,
+  fetchApi: (input: string, init?: RequestInit) => Promise<Response>
+): Promise<void> {
+  try {
+    const url = new URL('healthcheck', baseUrl).toString();
+    const response = await fetchApi(url, { headers: { 'User-Agent': CLI_USER_AGENT } });
+    if (!response.ok) {
+      throw new Error(`Healthcheck returned status ${response.status}`);
+    }
+    const data = (await response.json()) as { ok?: unknown };
+    if (data.ok === true) {
+      return;
+    }
+    throw new Error('Healthcheck response does not have "ok": true');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to validate base URL "${baseUrl}": ${message}`);
+  }
 }
 
 export function onUnauthenticated(): void {

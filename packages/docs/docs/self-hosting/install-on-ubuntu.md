@@ -21,7 +21,7 @@ This installation method is well-suited for production deployments where you wan
 
 ## Install PostgreSQL
 
-:::note
+:::note[]
 
 These Postgres installation steps can be skipped if you've already installed Postgres, or are using a database hosted elsewhere. Medplum server can be configured to connect to remote databases. We'll discuss how to connect to a remote Postgres server below.
 
@@ -228,10 +228,10 @@ sudo apt-get install --reinstall medplum
 
 Reconfigure Medplum:
 
-:::caution
+:::caution[]
 
-During the installation of Medplum, you will be asked for general configuration (app domain, api domain, database host). This is used to generate the correct nginx configurations and the medplum.config.json file. 
-If you've missed these configuration you can reconfigure with the following command line 
+During the installation of Medplum, you will be asked for general configuration (app domain, api domain, database host). This is used to generate the correct nginx configurations and the medplum.config.json file.
+If you've missed these configuration you can reconfigure with the following command line
 
 :::
 
@@ -249,4 +249,8 @@ The Medplum server configuration is located at `/etc/medplum/medplum.config.json
 sudo systemctl restart medplum
 ```
 
-See [Config Settings](/docs/self-hosting/config-settings) for full details on Medplum configuration settings.
+See [Config Settings](/docs/self-hosting/server-config) for full details on Medplum configuration settings.
+
+### Step 5 - Run the server
+
+Now we are ready to run the server.

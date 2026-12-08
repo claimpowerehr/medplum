@@ -5,13 +5,13 @@
  * Do not edit manually.
  */
 
-import { Extension } from './Extension';
-import { Identifier } from './Identifier';
-import { Meta } from './Meta';
-import { Narrative } from './Narrative';
-import { Project } from './Project';
-import { Reference } from './Reference';
-import { Resource } from './Resource';
+import type { Extension } from './Extension.d.ts';
+import type { Identifier } from './Identifier.d.ts';
+import type { Meta } from './Meta.d.ts';
+import type { Narrative } from './Narrative.d.ts';
+import type { Project } from './Project.d.ts';
+import type { Reference } from './Reference.d.ts';
+import type { Resource } from './Resource.d.ts';
 
 /**
  * Representation of a human user of the system.
@@ -117,7 +117,8 @@ export interface User {
   externalId?: string;
 
   /**
-   * The email address that uniquely identifies the user.
+   * The email address that uniquely identifies the user. Must be all
+   * lowercase.
    */
   email?: string;
 
@@ -152,6 +153,13 @@ export interface User {
    * Whether the user has completed MFA enrollment.
    */
   mfaEnrolled?: boolean;
+
+  /**
+   * The MFA methods the user has enrolled in. 'totp' uses an authenticator
+   * application; 'email' sends a magic link to the user's email address on
+   * login.
+   */
+  mfaMethod?: ('totp' | 'email')[];
 
   /**
    * Optional project if the user only exists for the project. This is used

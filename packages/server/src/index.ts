@@ -4,7 +4,8 @@ import express from 'express';
 import gracefulShutdown from 'http-graceful-shutdown';
 import { initApp, shutdownApp } from './app';
 import { loadConfig } from './config/loader';
-import { globalLogger } from './logger';
+import { prepareDatabasePoolsForShutdown } from './database';
+import { exitAfterStdoutDrain, globalLogger } from './logger';
 import { getServerVersion } from './util/version';
 
 export async function main(configName: string): Promise<void> {
@@ -12,7 +13,7 @@ export async function main(configName: string): Promise<void> {
     globalLogger.error('Unhandled promise rejection', err);
   });
 
-  process.on('uncaughtException', (err) => {
+  process.on('uncaughtException', async (err) => {
     globalLogger.error('Uncaught exception thrown', err);
 
     if (err.message && typeof err.message === 'string' && err.message.includes('Connection terminated unexpectedly')) {
@@ -29,7 +30,7 @@ export async function main(configName: string): Promise<void> {
       return;
     }
 
-    process.exit(1);
+    await exitAfterStdoutDrain();
   });
 
   globalLogger.info('Starting Medplum Server...', { configName, version: getServerVersion() });
@@ -48,6 +49,7 @@ export async function main(configName: string): Promise<void> {
         `Shutdown signal received... allowing graceful shutdown for up to ${config.shutdownTimeoutMilliseconds} milliseconds`,
         { signal }
       );
+      prepareDatabasePoolsForShutdown();
     },
     onShutdown: () => shutdownApp(),
     finally: () => {
@@ -56,9 +58,16 @@ export async function main(configName: string): Promise<void> {
   });
 }
 
-if (require.main === module) {
-  main(process.argv.length === 3 ? process.argv[2] : 'file:medplum.config.json').catch((err) => {
-    console.log(err);
-    process.exit(1);
-  });
+export async function runFromCli(argv: string[]): Promise<void> {
+  try {
+    await main(argv.length === 3 ? argv[2] : 'file:medplum.config.json');
+  } catch (err) {
+    globalLogger.error('Fatal error during startup', err as Error);
+    await exitAfterStdoutDrain();
+  }
+}
+
+if (import.meta.main) {
+  // We should never hit the catch block here but we can't do top-level await due to how we transpile to CJS for Jest
+  runFromCli(process.argv).catch(console.error);
 }

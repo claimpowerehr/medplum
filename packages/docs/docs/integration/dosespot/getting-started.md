@@ -4,9 +4,9 @@ sidebar_position: 1
 
 # Getting Started with DoseSpot
 
-This guide explains how to get the **DoseSpot eRx interface iframed into Medplum** and **sync the relevant resources between Medplum and DoseSpot**. It is all integrated into the [Provider App](https://provider.medplum.com) already, but these instructions will show you how to use the hooks and bots in your own application.
+This guide explains how to **sync the relevant resources between Medplum and DoseSpot**. It is all integrated into the [Provider App](https://provider.medplum.com) already, but these instructions will show you how to use the hooks and bots in your own application.
 
-:::info
+:::info[]
 This is a [premium](/pricing) tier 3rd party integration feature. Please contact us at [support@medplum.com](mailto:support@medplum.com) to get access.
 :::
 
@@ -32,169 +32,6 @@ To use any of the hooks or Bots, you will first need to add your DoseSpot clinic
   ],
 }
 ```
-## Syncing Patient and Displaying the DoseSpot Iframe
-
-To embed the DoseSpot eRx interface into Medplum and sync a patient's data to DoseSpot, you should use the [useDoseSpotIFrame](https://github.com/medplum/medplum/blob/113821deb5058bc1c6bc95f5d294d05e7fc4cd5e/packages/dosespot-react/src/useDoseSpotIFrame.ts#L12) hook, called with *a specific patient*. It will handle the SSO into DoseSpot, returning a URL that can be embedded in an iframe and sync the patient by doing the following:
-
-**1. Syncs Patient -> DoseSpot**: If the patient has not yet been synced with DoseSpot, it will add an identifier with the system `http://dosespot.com/patient-id` to the [Patient](/docs/api/fhir/resources/patient) resource (if not already present). The patient must include a valid:
-- email address
-- 9 digit phone number with no +1 prefix
-- address
-- date of birth
-- name (first and last)
-
-<details>
-  <summary>See this example of a valid Patient that will be synced to DoseSpot</summary>
-
-```typescript
-{
-  "resourceType": "Patient",
-  "name": [ //Required
-    {
-      "given": [
-        "Frodo"
-      ],
-      "family": "Baggins"
-    }
-  ],
-  "telecom": [
-    {
-      "system": "email",
-      "use": "home",
-      "value": "frodo@example.com" //Required
-    },
-    {
-      "system": "phone",
-      "use": "home",
-      "value": "6175672093"//Required: cannot have a +1 prefix and must be 9 digits
-    }
-  ],
-  "address": [//Required
-    {
-      "line": [
-        "98 Battery St"
-      ],
-      "city": "San Francisco",
-      "state": "CA",
-      "postalCode": "94118"
-    }
-  ],
-  "birthDate": "1978-06-15",//Required
-  "identifier": [ 
-    { //This is added if the sync is successful
-      "system": "https://dosespot.com/patient-id",
-      "value": "78089260"
-    }
-  ]
-}
-```
-</details>
-
-
-**2. Syncs [AllergyIntolerance](/docs/api/fhir/resources/allergyintolerance) -> DoseSpot for DAI (Drug-Allergy-Interaction) checks**: You must have an [AllergyIntolerance](/docs/api/fhir/resources/allergyintolerance) resource with the patient reference set. **[RxNorm](/docs/medications/medication-codes#rxnorm)** is recommended for best results with DoseSpot.
-
-<details>
-  <summary>Example of a valid AllergyIntolerance that will be synced to DoseSpot to be used for **DAI checks in DoseSpot**</summary>
-
-```typescript
-{
-  "resourceType": "AllergyIntolerance",
-  "id": "123",
-  "patient": {
-    "reference": "Patient/123"
-  },
-  "code": {
-    "coding": [
-      {// Recommended: Use RxNorm for best results with DoseSpot
-        "system": "http://www.nlm.nih.gov/research/umls/rxnorm",
-        "code": "205604"
-      }
-    ],
-    "text": "Vibramycin 100 mg capsule"
-  },
-  "identifier": [//This is added if the sync is successful
-    {
-      "system": "https://dosespot.com/self-reported-allergy-id",
-      "value": "123"
-    }
-  ]
-  //...
-}
-}
-```
-</details>
-
-**3. Syncs any self-reported [MedicationRequest](/docs/api/fhir/resources/medicationrequest) -> DoseSpot for DDI (Drug-Drug-Interaction) checks**: For the MedicationRequest to be synced, you must create a MedicationRequest resource with `MedicationRequest.intent` set to `plan`. **[RxNorm](/docs/medications/medication-codes#rxnorm)** is recommended for best results with DoseSpot.
-
-<details>
-  <summary>Example of a MedicationRequest that will be synced to DoseSpot to be used for **DDI checks in DoseSpot**</summary>
-
-```typescript
-{
-  "resourceType": "MedicationRequest",
-  "id": "123",
-  "intent": "plan", // REQUIRED to be picked up in sync
-  "medicationCodeableConcept": { // medicationReference is not supported
-    "coding": [
-      {// Recommended: Use RxNorm for best results with DoseSpot
-        "system": "http://www.nlm.nih.gov/research/umls/rxnorm",
-        "code": "205604"
-      }
-    ],
-    "text": "Vibramycin 100 mg capsule"
-  },
-  "identifier": [//This is added if the sync is successful
-    {
-      "system": "https://dosespot.com/self-reported-medication-id",
-      "value": "123"
-    }
-  ]
-  //...
-}
-```
-</details>
-
-### useDoseSpotIFrame
-
-```tsx
-import { Box } from '@mantine/core';
-import { useDoseSpotIFrame } from '@medplum/dosespot-react';
-import { JSX } from 'react';
-import { useParams } from 'react-router';
-
-export function DoseSpotTab(): JSX.Element {
-  const { patientId } = useParams();
-  const iframeUrl = useDoseSpotIFrame({
-    patientId, // if not provided, the iframe will be the generic DoseSpot notifications iframe
-    //onPatientSyncSuccess: () => //do something
-    //onIframeSuccess: () => //do something
-    //onError: (err) => //do something
-  });
-
-  return (
-    <Box pos="relative">
-      <div>
-        {iframeUrl && (
-          <iframe
-            id="dosespot-iframe"
-            name="dosespot-iframe"
-            frameBorder={0}
-            src={iframeUrl}
-            style={{ width: '100%', height: '100%', minHeight: 'calc(100vh)', border: 'none' }}
-          />
-        )}
-      </div>
-    </Box>
-  );
-}
-```
-
-See a more thorough implementation example from the Provider App's [DoseSpotTab.tsx](https://github.com/medplum/medplum/blob/main/examples/medplum-provider/src/pages/patient/DoseSpotTab.tsx).
-
-| `useDoseSpotIFrame({ patientId })` | `useDoseSpotIFrame({})` |
-| ------------------------------- | ---------------------------------------- |
-| ![patient-dosespot-iframe.png](/img/integrations/dosespot/patient-dosespot-iframe.png)   | ![notifications-dosespot-iframe.png](/img/integrations/dosespot/notifications-dosespot-iframe.png)    |
-
 ## Syncing Prescriptions
 
 ### Syncing Active Prescriptions - `DoseSpot Prescription Sync Bot`
@@ -544,8 +381,177 @@ When working with DoseSpot integration, it's important to understand the differe
 
 - **`MedicationRequest?intent=original-order`** - Medication histories from SureScripts and other providers. These represent historical medication data that has been retrieved from external sources. The DoseSpot Medication History Bot creates these.
 
+## Enrolling Prescribers
+
+### Summary
+
+To enroll a prescriber in DoseSpot, you can use the **DoseSpot Enroll Prescriber Bot**. This bot creates a clinician record in DoseSpot for a Practitioner and automatically adds the DoseSpot clinician ID as an identifier to their ProjectMembership.
+
+### Prerequisites
+
+Before enrolling a prescriber, ensure:
+- The Practitioner resource exists in Medplum
+- The Practitioner has a corresponding ProjectMembership
+- The Practitioner has required information (name, NPI, contact information, etc.)
+- The ProjectMembership does not already have a DoseSpot identifier (the bot will prevent duplicate enrollment)
+
+### Required Practitioner Fields
+
+For successful enrollment, the Practitioner resource must include the following fields:
+
+#### Required Fields
+
+- **`name`** (at least one name entry)
+  - **`name.family`** - Last name (required)
+  - **`name.given`** - First name (at least one given name required)
+- **`birthDate`** - Date of birth
+- **`address`** (at least one address)
+  - **`address.line`** - Street address (at least one line required)
+  - **`address.city`** - City (required)
+  - **`address.state`** - State (required)
+  - **`address.postalCode`** - ZIP/postal code (required)
+- **`identifier`** with NPI
+  - **`identifier.system`** = `"http://hl7.org/fhir/sid/us-npi"` (required)
+  - **`identifier.value`** - NPI number (required, must be exactly 10 digits and pass validation)
+- **`telecom`** with email (`system: "email"`)
+- **`telecom`** with work phone (`system: "phone"`, `use: "work"`)
+- **`telecom`** with fax (`system: "fax"`)
+
+:::warning[NPI Validation]
+If an NPI identifier is present on the Practitioner resource, it **must** be valid (exactly 10 digits). The bot will throw an error if an invalid NPI is provided.
+:::
+
+<details>
+  <summary>Example of a Practitioner resource with all required fields</summary>
+
+```typescript
+{
+  "resourceType": "Practitioner",
+  "id": "practitioner-123",
+  "name": [
+    {
+      "prefix": ["Dr."],
+      "given": ["John"],
+      "family": "Doe" 
+    }
+  ],
+  "birthDate": "1975-05-15", 
+  "identifier": [
+    {
+      "system": "http://hl7.org/fhir/sid/us-npi", 
+      "value": "1234567893" // Required: exactly 10 digits
+    }
+  ],
+  "telecom": [
+    {
+      "system": "email",
+      "value": "john.doe@example.com" 
+    },
+    {
+      "system": "phone",
+      "use": "work",
+      "value": "555-123-4567" 
+    }
+  ],
+  "address": [ 
+    {
+      "line": ["123 Main St", "Suite 100"], // At least one line required
+      "city": "San Francisco", 
+      "state": "CA", 
+      "postalCode": "94102" 
+    }
+  ],
+  "active": true
+}
+```
+</details>
+
+### Usage
+
+#### Basic Example
+
+```typescript
+const DOSESPOT_ENROLL_PRESCRIBER_BOT: Identifier = {
+  system: 'https://www.medplum.com/bots',
+  value: 'dosespot-enroll-prescriber-bot',
+};
+
+const result = await medplum.execute(DOSESPOT_ENROLL_PRESCRIBER_BOT, {
+  practitionerId: 'practitioner-123',
+  practitionerRoleTypes: [1], // PrescribingClinician
+}) as {
+  doseSpotClinicianId: number;
+  projectMembership: ProjectMembership;
+};
+```
+
+### Response Interface
+
+```typescript
+interface DoseSpotEnrollPrescriberResponse {
+  doseSpotClinicianId: number;        // The DoseSpot clinician ID assigned to the prescriber
+  projectMembership: ProjectMembership; // Updated ProjectMembership with DoseSpot identifier
+}
+```
+
+### Available Clinician Role Types
+
+The `DoseSpotClinicianRoleType` enum includes the following values:
+
+| Value | Enum Name | Description |
+|-------|-----------|-------------|
+| 1 | PrescribingClinician | Prescriber who can write prescriptions |
+| 2 | ReportingClinician | Clinician who can report |
+| 3 | EpcsCoordinator | EPCS coordinator |
+| 4 | ClinicianAdmin | Clinic administrator |
+| 5 | PrescribingAgentClinician | Prescribing agent |
+| 6 | ProxyClinician | Proxy clinician |
+
+### Important Notes
+
+- The bot will throw an error if the Practitioner does not have a ProjectMembership
+- The bot will throw an error if the ProjectMembership already has a DoseSpot identifier
+- The Practitioner's NPI must be valid (10 digits) and will be validated
+- DEA numbers must match the format: `^[A-Za-z]{2}[0-9]{7}$` or similar patterns
+- Medical license numbers can be 0-35 characters
+- After successful enrollment, the DoseSpot clinician ID will be added to the ProjectMembership's `identifier` array with the system `https://dosespot.com/clinician-identifier`
+
 ## Processing DoseSpot Notifications
 
 You can use the [useDoseSpotNotifications](https://github.com/medplum/medplum/blob/main/packages/dosespot-react/src/useDoseSpotNotifications.ts) hook to poll for DoseSpot notifications.
 
-See an example implementation in the Provider App's [DoseSpotIcon](https://github.com/medplum/medplum/blob/main/examples/medplum-provider/src/components/DoseSpotIcon.tsx). When clicked, it routes the user to the DoseSpot notifications page, which uses [useDoseSpotIFrame](#usedosespotiframe) with no specified `patientId`. 
+See an example implementation in the Provider App's [DoseSpotIcon](https://github.com/medplum/medplum/blob/main/examples/medplum-provider/src/components/DoseSpotIcon.tsx).
+
+## Practitioner AccessPolicy 
+
+The following AccessPolicy can be used to ensure that practitioners have the correct permissions to view and interact with DoseSpot resources in Medplum.
+
+```
+{
+  "resourceType": "AccessPolicy",
+  "name": "Dosespot Practitioner Example Access Policy",
+  "resource": [
+    {
+      "resourceType": "Patient",
+    },
+    {
+      "resourceType": "MedicationRequest"
+    },
+    {
+      "resourceType": "AllergyIntolerance"
+    },
+    {
+      "resourceType": "Consent"
+    },
+    {
+      "resourceType": "ProjectMembership",
+      "readonly": true
+    },
+    {
+      "resourceType": "MedicationKnowledge",
+      "readonly": true
+    }
+    //...
+  ]
+}
+```

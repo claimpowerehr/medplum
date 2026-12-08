@@ -1,7 +1,16 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { ProfileResource, WithId } from '@medplum/core';
-import { Logger, isUUID, parseLogLevel } from '@medplum/core';
+import {
+  Logger,
+  OperationOutcomeError,
+  badRequest,
+  forbidden,
+  isGone,
+  isNotFound,
+  parseLogLevel,
+  resolveId,
+} from '@medplum/core';
 import type {
   Bot,
   ClientApplication,
@@ -11,21 +20,23 @@ import type {
   ProjectMembership,
   Reference,
 } from '@medplum/fhirtypes';
-import { randomUUID } from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import { getConfig } from './config/loader';
 import { getRepoForLogin } from './fhir/accesspolicy';
-import { FhirRateLimiter } from './fhir/fhirquota';
-import type { Repository } from './fhir/repo';
-import { getSystemRepo } from './fhir/repo';
+import { FhirRateLimiter, getFhirQuotaConfig } from './fhir/fhirquota';
+import { getInactiveReason } from './fhir/projectmembership';
+import type { Repository, SuperAdminRepository, SystemRepository } from './fhir/repo';
+import { getGlobalSystemRepo } from './fhir/repo';
 import { ResourceCap } from './fhir/resource-cap';
-import { globalLogger, systemLogger } from './logger';
+import { getLogger, globalLogger, writeLineToStdout } from './logger';
 import type { AuthState } from './oauth/middleware';
-import { authenticateTokenImpl, isExtendedMode } from './oauth/middleware';
-import { getRedis } from './redis';
+import { authenticateTokenImpl } from './oauth/middleware';
+import { getRateLimitRedis } from './redis';
 import type { IRequestContext } from './request-context-store';
 import { requestContextStore } from './request-context-store';
-import { parseTraceparent } from './traceparent';
+import { getLogTag } from './util/log-tag';
+import { generateTraceId, getTraceId } from './util/tracing';
 
 export class RequestContext implements IRequestContext {
   readonly requestId: string;
@@ -37,7 +48,11 @@ export class RequestContext implements IRequestContext {
     this.traceId = traceId;
     this.logger =
       logger ??
-      new Logger(write, { ...loggerMetadata, requestId, traceId }, parseLogLevel(getConfig().logLevel ?? 'info'));
+      new Logger(
+        writeLineToStdout,
+        { ...loggerMetadata, requestId, traceId },
+        parseLogLevel(getConfig().logLevel ?? 'info')
+      );
   }
 
   [Symbol.dispose](): void {
@@ -52,10 +67,12 @@ export class RequestContext implements IRequestContext {
 export type AuthenticatedContextOptions = {
   logger?: Logger;
   async?: boolean;
+  logTag?: string; // Opaque caller-supplied string included in log output
 };
 
 export class AuthenticatedRequestContext extends RequestContext {
   readonly authState: Readonly<AuthState>;
+  readonly project: WithId<Project>;
   readonly repo: Repository;
   readonly isAsync: boolean;
   readonly fhirRateLimiter?: FhirRateLimiter;
@@ -68,7 +85,7 @@ export class AuthenticatedRequestContext extends RequestContext {
     repo: Repository,
     options?: AuthenticatedContextOptions
   ) {
-    let loggerMetadata: Record<string, any> | undefined;
+    const loggerMetadata: Record<string, any> = {};
     const projectId = repo.currentProject()?.id;
     if (projectId) {
       let profile = authState.membership.profile.reference;
@@ -76,20 +93,25 @@ export class AuthenticatedRequestContext extends RequestContext {
       if (asUserProfile && asUserProfile !== profile) {
         profile += ` (as ${asUserProfile})`;
       }
-      loggerMetadata = { projectId, profile };
+      loggerMetadata.projectId = projectId;
+      loggerMetadata.profile = profile;
+    }
+    if (options?.logTag) {
+      loggerMetadata.logTag = options.logTag;
     }
     super(requestId, traceId, options?.logger, loggerMetadata);
 
-    this.fhirRateLimiter = getFhirRateLimiter(authState, this.logger, options?.async);
+    this.fhirRateLimiter = getFhirRateLimiter(authState, this.logger);
     this.resourceCap = getResourceCap(authState, this.logger);
 
     this.authState = authState;
     this.repo = repo;
+    const project = repo.currentProject();
+    if (!project) {
+      throw new Error('Authenticated repository must have a current project');
+    }
+    this.project = project;
     this.isAsync = options?.async ?? false;
-  }
-
-  get project(): WithId<Project> {
-    return this.authState.project;
   }
 
   get membership(): WithId<ProjectMembership> {
@@ -104,22 +126,16 @@ export class AuthenticatedRequestContext extends RequestContext {
     return this.membership.profile;
   }
 
-  get authentication(): Readonly<AuthState> {
-    return this.authState;
+  /**
+   * @returns a SystemRepository for the same shard as this context's repository.
+   * Use this when you need elevated privileges within request handling.
+   */
+  get systemRepo(): SystemRepository {
+    return this.repo.getSystemRepo();
   }
 
   [Symbol.dispose](): void {
     this.repo[Symbol.dispose]();
-  }
-
-  static system(ctx?: { requestId?: string; traceId?: string }): AuthenticatedRequestContext {
-    return new AuthenticatedRequestContext(
-      ctx?.requestId ?? '',
-      ctx?.traceId ?? '',
-      { userConfig: {} } as unknown as AuthState,
-      getSystemRepo(),
-      { logger: systemLogger }
-    );
   }
 }
 
@@ -144,20 +160,46 @@ export function getAuthenticatedContext(): AuthenticatedRequestContext {
 }
 
 export async function attachRequestContext(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const { requestId, traceId } = requestIds(req);
+
+  // Echo the identifiers so that a caller can correlate its own logs with Medplum's without
+  // having to supply (and have Medplum trust) an identifier of its own.
+  res.set('X-Request-Id', requestId);
+  res.set('X-Trace-Id', traceId);
+
+  let logTag: string | undefined;
   try {
-    let ctx: RequestContext;
-    const { requestId, traceId } = requestIds(req);
-    const authState = await authenticateTokenImpl(req);
-    if (authState) {
-      const repo = await getRepoForLogin(authState, isExtendedMode(req));
-      ctx = new AuthenticatedRequestContext(requestId, traceId, authState, repo);
-    } else {
-      ctx = new RequestContext(requestId, traceId);
-    }
-    requestContextStore.run(ctx, () => next());
-  } catch (err) {
-    next(err);
+    logTag = getLogTag(req);
+  } catch (err: any) {
+    // Ensure next() is called in a request context, so later middleware (e.g. logging) can run correctly
+    const ctx = new RequestContext(requestId, traceId);
+    requestContextStore.run(ctx, () => next(err));
+    return;
   }
+  const loggerMetadata = logTag ? { logTag } : undefined;
+
+  let ctx: RequestContext | undefined;
+  try {
+    const result = await authenticateTokenImpl(req);
+    if (result) {
+      const { authState, repo } = result;
+      ctx = new AuthenticatedRequestContext(requestId, traceId, authState, repo, { logTag });
+    }
+  } catch (err: any) {
+    // Ensure next() is called in a request context, so later middleware (e.g. logging) can run correctly
+    ctx ??= new RequestContext(requestId, traceId, undefined, loggerMetadata);
+    requestContextStore.run(ctx, () => {
+      getLogger().error('Authentication error', { err: err.toString(), stack: err.stack });
+      const outcome = badRequest('Authentication error');
+      outcome.issue[0].diagnostics = err.toString();
+      const wrappedErr = new OperationOutcomeError(outcome, { cause: err });
+      next(wrappedErr);
+    });
+    return;
+  }
+
+  ctx ??= new RequestContext(requestId, traceId, undefined, loggerMetadata);
+  requestContextStore.run(ctx, () => next());
 }
 
 export function closeRequestContext(): void {
@@ -175,53 +217,92 @@ export function tryRunInRequestContext<T>(requestId: string | undefined, traceId
   }
 }
 
-export async function runInAsyncContext<T>(
-  authState: Readonly<AuthState>,
+/**
+ * Runs `fn` in a new request context, generating any missing IDs.
+ * @param requestId - The request ID to log under; generated if absent.
+ * @param traceId - The trace ID to log under; generated if absent.
+ * @param fn - The work to run.
+ * @param loggerMetadata - Optional fields added to every log line in the context.
+ * @returns The result of `fn`.
+ */
+export function runInRequestContext<T>(
   requestId: string | undefined,
   traceId: string | undefined,
-  fn: () => T
-): Promise<T> {
-  const repo = await getRepoForLogin(authState, true);
-  requestId ??= randomUUID();
-  traceId ??= randomUUID();
-
+  fn: () => T,
+  loggerMetadata?: Record<string, unknown>
+): T {
   return requestContextStore.run(
-    new AuthenticatedRequestContext(requestId, traceId, authState, repo, { async: true }),
+    new RequestContext(requestId ?? randomUUID(), traceId ?? generateTraceId(), undefined, loggerMetadata),
     fn
   );
 }
 
-export function getTraceId(req: Request): string | undefined {
-  const xTraceId = req.header('x-trace-id');
-  if (xTraceId && isUUID(xTraceId)) {
-    return xTraceId;
-  }
+/** Thrown when a serialized auth state's project or membership has been deactivated or deleted. */
+export class RevokedAuthStateError extends OperationOutcomeError {}
 
-  const traceparent = req.header('traceparent');
-  if (traceparent && parseTraceparent(traceparent)) {
-    return traceparent;
-  }
+/**
+ * Runs `fn` as the user in `authState`, with its project and memberships re-read so `fn` sees their
+ * current versions rather than the serialized ones.
+ * @param authState - The serialized auth state to run as.
+ * @param requestId - The request ID to log under; generated if absent.
+ * @param traceId - The trace ID to log under; generated if absent.
+ * @param options - Options for the authenticated context.
+ * @param fn - The work to run.
+ * @returns The result of `fn`.
+ * @throws RevokedAuthStateError if the project or a membership has since been deactivated or deleted.
+ */
+export async function runInAuthenticatedContext<T>(
+  authState: Readonly<AuthState>,
+  requestId: string | undefined,
+  traceId: string | undefined,
+  options: AuthenticatedContextOptions | undefined,
+  fn: () => T
+): Promise<T> {
+  const currentAuthState = await refreshAuthState(authState);
+  const repo = await getRepoForLogin(currentAuthState, true);
+  requestId ??= randomUUID();
+  traceId ??= generateTraceId();
 
-  const amznTraceId = req.header('x-amzn-trace-id');
-  if (amznTraceId) {
-    return extractAmazonTraceId(amznTraceId);
-  }
-
-  return undefined;
+  return requestContextStore.run(
+    new AuthenticatedRequestContext(requestId, traceId, currentAuthState, repo, options),
+    fn
+  );
 }
 
-export function extractAmazonTraceId(amznTraceId: string): string | undefined {
-  // https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-request-tracing.html
-  // Definition: Field=version-time-id
-  // Example header: X-Amzn-Trace-Id: Root=1-67891233-abcdef012345678912345678
-  // Example header: X-Amzn-Trace-Id: Self=1-67891233-12456789abcdef012345678;Root=1-67891233-abcdef012345678912345678
-  // Example in Athena: "TID_e0fbe3c75b3c5a45ab84fb156906649b"
-  const regex = /(?:Root|Self)=([^;]+)/;
-  const match = regex.exec(amznTraceId);
-  return match ? match[1] : undefined;
+async function refreshAuthState(authState: Readonly<AuthState>): Promise<AuthState> {
+  const systemRepo = getGlobalSystemRepo();
+  let project: WithId<Project>;
+  let membership: WithId<ProjectMembership>;
+  let onBehalfOfMembership: WithId<ProjectMembership> | undefined;
+  let onBehalfOfProject: WithId<Project> | undefined;
+  try {
+    [project, membership, onBehalfOfMembership] = await Promise.all([
+      systemRepo.readResource<Project>('Project', authState.project.id),
+      systemRepo.readResource<ProjectMembership>('ProjectMembership', authState.membership.id),
+      authState.onBehalfOfMembership &&
+        systemRepo.readResource<ProjectMembership>('ProjectMembership', authState.onBehalfOfMembership.id),
+    ]);
+    // A super admin can act on behalf of a member of another project, and the work then runs there
+    if (onBehalfOfMembership && resolveId(onBehalfOfMembership.project) !== project.id) {
+      onBehalfOfProject = await systemRepo.readReference<Project>(onBehalfOfMembership.project);
+    }
+  } catch (err) {
+    if (err instanceof OperationOutcomeError && (isNotFound(err.outcome) || isGone(err.outcome))) {
+      throw new RevokedAuthStateError(err.outcome, { cause: err });
+    }
+    throw err;
+  }
+
+  const inactiveReason =
+    getInactiveReason(project, membership) ??
+    (onBehalfOfMembership && getInactiveReason(onBehalfOfProject ?? project, onBehalfOfMembership));
+  if (inactiveReason) {
+    throw new RevokedAuthStateError(badRequest(inactiveReason));
+  }
+  return { ...authState, project, membership, onBehalfOfMembership };
 }
 
-export function buildTracingExtension(): Extension[] | undefined {
+export function buildTracingExtension(): Extension | undefined {
   const ctx = tryGetRequestContext();
 
   if (ctx === undefined) {
@@ -241,41 +322,56 @@ export function buildTracingExtension(): Extension[] | undefined {
     return undefined;
   }
 
-  return [
-    {
-      url: 'https://medplum.com/fhir/StructureDefinition/tracing',
-      extension: subExtensions,
-    },
-  ];
+  return {
+    url: 'https://medplum.com/fhir/StructureDefinition/tracing',
+    extension: subExtensions,
+  };
 }
 
 function requestIds(req: Request): { requestId: string; traceId: string } {
+  // The request ID is always minted here, never taken from the caller. A caller-controlled request
+  // ID cannot be relied upon during an incident, because a caller can collide, reuse, or forge it.
+  // Callers correlate using the X-Request-Id response header instead.
   const requestId = randomUUID();
-  const traceId = getTraceId(req) ?? randomUUID();
+  const traceId = getTraceId(req) ?? generateTraceId();
 
   return { requestId, traceId };
 }
 
-function write(msg: string): void {
-  process.stdout.write(msg + '\n');
-}
+function getFhirRateLimiter(authState: AuthState, logger?: Logger): FhirRateLimiter | undefined {
+  if (!getConfig().rateLimitsEnabled) {
+    return undefined;
+  }
 
-function getFhirRateLimiter(authState: AuthState, logger?: Logger, async?: boolean): FhirRateLimiter | undefined {
-  const defaultUserLimit = authState.project?.systemSetting?.find((s) => s.name === 'userFhirQuota')?.valueInteger;
-  const userSpecificLimit = authState.userConfig.option?.find((o) => o.id === 'fhirQuota')?.valueInteger;
-  const userLimit = userSpecificLimit ?? defaultUserLimit ?? getConfig().defaultFhirQuota;
-
-  const perProjectLimit = authState.project?.systemSetting?.find((s) => s.name === 'totalFhirQuota')?.valueInteger;
-  const projectLimit = perProjectLimit ?? userLimit * 10;
-
+  const { userLimit, projectLimit } = getFhirQuotaConfig(authState);
   return authState.membership
-    ? new FhirRateLimiter(getRedis(), authState, userLimit, projectLimit, logger ?? globalLogger, async)
+    ? new FhirRateLimiter(getRateLimitRedis(), authState, userLimit, projectLimit, logger ?? globalLogger)
     : undefined;
 }
 
 function getResourceCap(authState: AuthState, logger?: Logger): ResourceCap | undefined {
+  if (!getConfig().rateLimitsEnabled) {
+    return undefined;
+  }
+
   const projectLimit = authState.project?.systemSetting?.find((s) => s.name === 'resourceCap')?.valueInteger;
   return authState.membership && projectLimit
-    ? new ResourceCap(getRedis(), authState, projectLimit, logger ?? globalLogger)
+    ? new ResourceCap(getRateLimitRedis(), authState, projectLimit, logger ?? globalLogger)
     : undefined;
+}
+
+type SuperAdminRequestContext = AuthenticatedRequestContext & {
+  readonly repo: SuperAdminRepository;
+};
+
+function isSuperAdminContext(ctx: AuthenticatedRequestContext): ctx is SuperAdminRequestContext {
+  return ctx.repo.isSuperAdmin();
+}
+
+export function requireSuperAdmin(): SuperAdminRequestContext {
+  const ctx = getAuthenticatedContext();
+  if (!isSuperAdminContext(ctx)) {
+    throw new OperationOutcomeError(forbidden);
+  }
+  return ctx;
 }

@@ -12326,6 +12326,40 @@
           ]
         },
         {
+          "id": "Project.defaultAccessPolicies",
+          "path": "Project.defaultAccessPolicies",
+          "min": 0,
+          "max": "*",
+          "type": [
+            {
+              "code": "BackboneElement"
+            }
+          ]
+        },
+        {
+          "id": "Project.defaultAccessPolicies.profileType",
+          "path": "Project.defaultAccessPolicies.profileType",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "code"
+            }
+          ]
+        },
+        {
+          "id": "Project.defaultAccessPolicies.accessPolicy",
+          "path": "Project.defaultAccessPolicies.accessPolicy",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "Reference",
+              "targetProfile": ["https://medplum.com/fhir/StructureDefinition/AccessPolicy"]
+            }
+          ]
+        },
+        {
           "id": "Project.exportedResourceType",
           "path": "Project.exportedResourceType",
           "min": 0,
@@ -12605,6 +12639,28 @@
           ]
         },
         {
+          "id": "Bot.rawBody",
+          "path": "Bot.rawBody",
+          "min": 0,
+          "max": "1",
+          "type": [
+            {
+              "code": "boolean"
+            }
+          ]
+        },
+        {
+          "id": "Bot.streamingEnabled",
+          "path": "Bot.streamingEnabled",
+          "min": 0,
+          "max": "1",
+          "type": [
+            {
+              "code": "boolean"
+            }
+          ]
+        },
+        {
           "id": "Bot.auditEventTrigger",
           "path": "Bot.auditEventTrigger",
           "min": 0,
@@ -12645,6 +12701,94 @@
           "type": [
             {
               "code": "Attachment"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService",
+          "path": "Bot.cdsService",
+          "min": 0,
+          "max": "1",
+          "type": [
+            {
+              "code": "BackboneElement"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.hook",
+          "path": "Bot.cdsService.hook",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "code"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.title",
+          "path": "Bot.cdsService.title",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "string"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.description",
+          "path": "Bot.cdsService.description",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "string"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.usageRequirements",
+          "path": "Bot.cdsService.usageRequirements",
+          "min": 0,
+          "max": "1",
+          "type": [
+            {
+              "code": "string"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.prefetch",
+          "path": "Bot.cdsService.prefetch",
+          "min": 0,
+          "max": "*",
+          "type": [
+            {
+              "code": "BackboneElement"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.prefetch.key",
+          "path": "Bot.cdsService.prefetch.key",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "code"
+            }
+          ]
+        },
+        {
+          "id": "Bot.cdsService.prefetch.query",
+          "path": "Bot.cdsService.prefetch.query",
+          "min": 1,
+          "max": "1",
+          "type": [
+            {
+              "code": "string"
             }
           ]
         },

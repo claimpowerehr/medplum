@@ -6,7 +6,7 @@ sidebar_position: 70
 
 When self-hosting a Medplum server, you will have access to a "Super Admin" project. When you sign in as a member of the "Super Admin" project, you will have access to very powerful super admin privileges.
 
-:::danger
+:::danger[]
 
 Super admin features can cause unrepairable damage. Proceed with caution. With great power comes great responsibility!
 
@@ -22,12 +22,13 @@ The most important custom resource types are:
 - `Project` - represents a project which contains other resources
 - `ProjectMembership` - link between a `User` and a `Project` which also defines `AccessPolicy` and `UserConfiguration`
 - `Login` - an authentication event and session state
+- `IdentityProvider` - server-scoped external identity provider configuration
 
 ## Server Maintenance
 
 From time to time, you may need to perform system level maintenance. The Medplum app has a special "Super Admin" page to make it easier to perform these tasks. You can find the "Super Admin" page at `/admin/super`.
 
-:::note
+:::note[]
 
 In the future, we hope that most of this maintenance will be 100% automatic and behind the scenes. For now, it is important that you understand this maintenance for system health.
 
@@ -62,3 +63,7 @@ User accounts are global, and can be members of multiple projects. Therefore, no
 ### Inviting Users to Projects
 
 When logged in as super admin you can invite users to any project. To do so navigate to the `admin/invite` page. The first field on the page will allow you to specify which project you want to invite a user to as well as whether you want them to be an admin. This functionality is also available via the [API](/docs/user-management#invite-via-api).
+
+## Server-Scoped Subscriptions
+
+Because only super admins can create project-less (system-scoped) resources, they can create **server-scoped Subscriptions** — a single `Subscription` that evaluates resource changes across every project on the server. This is useful for project-per-tenant deployments that need a central, server-wide data-processing flow. This feature is self-hosted only and must be enabled with the `serverScopedSubscriptionsEnabled` [server config flag](/docs/self-hosting/server-config#serverscopedsubscriptionsenabled). See [Server-Scoped Subscriptions](/docs/subscriptions/server-scoped-subscriptions) for details.

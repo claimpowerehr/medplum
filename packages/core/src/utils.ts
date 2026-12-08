@@ -22,10 +22,22 @@ import type {
   RelatedPerson,
   Resource,
 } from '@medplum/fhirtypes';
+import { arrayify } from './array';
+import { HL7_V2_0203 } from './constants';
 import { getTypedPropertyValue } from './fhirpath/utils';
-import { formatCodeableConcept, formatHumanName } from './format';
+import { formatCodeableConcept, formatDateTime, formatHumanName } from './format';
 import { OperationOutcomeError, validationError } from './outcomes';
 import { isReference, isResource } from './types';
+
+/**
+ * Sleep options.
+ */
+export interface SleepOptions {
+  /**
+   * Optional `AbortSignal` that can be used to cancel the scheduled sleep.
+   */
+  readonly signal?: AbortSignal | null;
+}
 
 /**
  * QueryTypes defines the different ways to specify FHIR search parameters.
@@ -38,11 +50,7 @@ import { isReference, isResource } from './types';
  * See: https://github.com/microsoft/TypeScript/issues/32951
  */
 export type QueryTypes =
-  | URLSearchParams
-  | string[][]
-  | Record<string, string | number | boolean | undefined>
-  | string
-  | undefined;
+  URLSearchParams | string[][] | Record<string, string | number | boolean | undefined> | string | undefined;
 
 export type ProfileResource = Patient | Practitioner | RelatedPerson;
 
@@ -87,11 +95,13 @@ export function getReferenceString(input: Reference | Resource): string | undefi
 export function getReferenceString(
   input: Reference | Resource | (Reference & { reference: string }) | WithId<Resource>
 ): string | undefined {
-  if (isReference(input)) {
-    return input.reference;
-  }
+  // Check for a resource first: some resources (e.g. DetectedIssue) have their own
+  // top-level `reference` element, which would otherwise be mistaken for a Reference.
   if (isResourceWithId(input)) {
     return `${(input as Resource).resourceType}/${input.id}`;
+  }
+  if (isReference(input)) {
+    return input.reference;
   }
   return undefined;
 }
@@ -121,9 +131,27 @@ export function parseReference<T extends Resource>(reference: Reference<T> | und
   if (reference?.reference === undefined) {
     throw new OperationOutcomeError(validationError('Reference missing reference property.'));
   }
+  const parsed = tryParseReference(reference);
+  if (!parsed) {
+    throw new OperationOutcomeError(validationError('Unable to parse reference string.'));
+  }
+  return parsed;
+}
+
+/**
+ * Parses a reference and returns a tuple of [ResourceType, ID], or undefined if the reference cannot be parsed.
+ * @param reference - A reference to a FHIR resource.
+ * @returns A tuple containing the `ResourceType` and the ID of the resource, or undefined if the reference cannot be parsed.
+ */
+export function tryParseReference<T extends Resource>(
+  reference: Reference<T> | undefined
+): [T['resourceType'], string] | undefined {
+  if (reference?.reference === undefined) {
+    return undefined;
+  }
   const [type, id] = reference.reference.split('/') as [T['resourceType'] | '', string];
   if (type === '' || id === '' || id === undefined) {
-    throw new OperationOutcomeError(validationError('Unable to parse reference string.'));
+    return undefined;
   }
   return [type, id];
 }
@@ -173,14 +201,31 @@ export function getDisplayString(resource: Resource): string {
       return profileName;
     }
   }
+  if (resource.resourceType === 'Appointment' && resource.serviceType?.[0]) {
+    return formatCodeableConcept(resource.serviceType[0]);
+  }
   if (resource.resourceType === 'Device') {
     const deviceName = getDeviceDisplayString(resource);
     if (deviceName) {
       return deviceName;
     }
   }
+  if (resource.resourceType === 'DocumentReference') {
+    if (resource.description) {
+      return resource.description;
+    }
+    if (resource.type) {
+      return formatCodeableConcept(resource.type);
+    }
+  }
   if (resource.resourceType === 'MedicationRequest' && resource.medicationCodeableConcept) {
     return formatCodeableConcept(resource.medicationCodeableConcept);
+  }
+  if (resource.resourceType === 'MedicationStatement' && resource.medicationCodeableConcept) {
+    return formatCodeableConcept(resource.medicationCodeableConcept);
+  }
+  if (resource.resourceType === 'Slot' && (resource.start || resource.end)) {
+    return `${formatDateTime(resource.start)} - ${formatDateTime(resource.end)}`;
   }
   if (resource.resourceType === 'Subscription' && resource.criteria) {
     return resource.criteria;
@@ -355,13 +400,11 @@ function buildQuestionnaireAnswerItems(
   items: QuestionnaireResponseItem[] | undefined,
   result: Record<string, QuestionnaireResponseItemAnswer>
 ): void {
-  if (items) {
-    for (const item of items) {
-      if (item.linkId && item.answer && item.answer.length > 0) {
-        result[item.linkId] = item.answer[0];
-      }
-      buildQuestionnaireAnswerItems(item.item, result);
+  for (const item of items ?? EMPTY) {
+    if (item.linkId && item.answer && item.answer.length > 0) {
+      result[item.linkId] = item.answer[0];
     }
+    buildQuestionnaireAnswerItems(item.item, result);
   }
 }
 
@@ -387,17 +430,15 @@ function buildAllQuestionnaireAnswerItems(
   items: QuestionnaireResponseItem[] | undefined,
   result: Record<string, QuestionnaireResponseItemAnswer[]>
 ): void {
-  if (items) {
-    for (const item of items) {
-      if (item.linkId && item.answer && item.answer.length > 0) {
-        if (result[item.linkId]) {
-          result[item.linkId] = [...result[item.linkId], ...item.answer];
-        } else {
-          result[item.linkId] = item.answer;
-        }
+  for (const item of items ?? EMPTY) {
+    if (item.linkId && item.answer && item.answer.length > 0) {
+      if (result[item.linkId]) {
+        result[item.linkId] = [...result[item.linkId], ...item.answer];
+      } else {
+        result[item.linkId] = item.answer;
       }
-      buildAllQuestionnaireAnswerItems(item.item, result);
     }
+    buildAllQuestionnaireAnswerItems(item.item, result);
   }
 }
 
@@ -425,6 +466,42 @@ export function getIdentifier(resource: Resource, system: string): string | unde
   return undefined;
 }
 
+/** The HL7 v2 Table 0203 coding for a medical record number. */
+export const MRN_IDENTIFIER_TYPE: Coding = { system: HL7_V2_0203, code: 'MR' };
+
+/**
+ * Returns the resource identifier for the given identifier type.
+ *
+ * Whereas {@link getIdentifier} matches on `Identifier.system`, i.e. who assigned the identifier,
+ * this matches on `Identifier.type`, i.e. what kind of identifier it is. For example,
+ * {@link MRN_IDENTIFIER_TYPE} finds the medical record number no matter which organization issued it.
+ *
+ * Both the system and the code of the type coding must match. Matching on code alone would be
+ * ambiguous, because the same code means different things in different code systems.
+ *
+ * If multiple identifiers exist with the same type, the first one is returned.
+ *
+ * If the type is not found, then returns undefined.
+ * @param resource - The resource to check.
+ * @param type - The identifier type coding, such as {@link MRN_IDENTIFIER_TYPE}.
+ * @returns The identifier value if found; otherwise undefined.
+ */
+export function getIdentifierByType(resource: Resource, type: Coding): string | undefined {
+  const identifiers = (resource as any).identifier;
+  if (!identifiers || !isCoding(type) || !type.system) {
+    return undefined;
+  }
+  const array = Array.isArray(identifiers) ? identifiers : [identifiers];
+  return array.find((identifier: Identifier) =>
+    identifier.type?.coding?.some((coding) => coding.system === type.system && coding.code === type.code)
+  )?.value;
+}
+
+export interface SetIdentifierOptions {
+  /** IdentifierUse code. See {@link https://build.fhir.org/valueset-identifier-use.html} */
+  use?: Identifier['use'];
+}
+
 /**
  * Sets a resource identifier for the given system.
  *
@@ -439,20 +516,31 @@ export function getIdentifier(resource: Resource, system: string): string | unde
  * @param resource - The resource to add the identifier to.
  * @param system - The identifier system.
  * @param value - The identifier value.
+ * @param options - Optional attributes to set
  */
-export function setIdentifier(resource: Resource & { identifier?: Identifier[] }, system: string, value: string): void {
+export function setIdentifier(
+  resource: Resource & { identifier?: Identifier[] },
+  system: string,
+  value: string,
+  options?: SetIdentifierOptions
+): void {
+  const identifier: Identifier = { system, value };
+  if (options?.use) {
+    identifier.use = options.use;
+  }
+
   const identifiers = resource.identifier;
   if (!identifiers) {
-    resource.identifier = [{ system, value }];
+    resource.identifier = [identifier];
     return;
   }
-  for (const identifier of identifiers) {
-    if (identifier.system === system) {
-      identifier.value = value;
+  for (const existingIdentifier of identifiers) {
+    if (existingIdentifier.system === system) {
+      Object.assign(existingIdentifier, identifier);
       return;
     }
   }
-  identifiers.push({ system, value });
+  identifiers.push(identifier);
 }
 
 /**
@@ -491,6 +579,35 @@ export function getExtension(resource: any, ...urls: string[]): Extension | unde
   }
 
   return curr;
+}
+
+/**
+ * Anything that can carry FHIR extensions: resources such as `Patient`, data types such as
+ * `CodeableConcept`, and extensions themselves. Structural, so any of those is accepted, while a
+ * type that cannot hold extensions, `Binary` being the notable example, is rejected.
+ */
+export interface Extensible {
+  extension?: Extension[];
+}
+
+/**
+ * Returns every extension reachable by the given extension URLs.
+ *
+ * Like `getExtension`, but does not stop at the first match: extensions that repeat under one URL are
+ * all returned, at every level. Use it for extensions defined with a cardinality above one, where
+ * `getExtension` would silently read only the first.
+ * @param extensible - The base resource, data type, or extension. Anything that may hold an `extension` array.
+ * @param urlOrUrls - One extension URL, or an array of them where each entry represents descending a level in a nested extension.
+ * @returns Every matching extension, in document order. Empty if none match or no URL is given.
+ */
+export function getExtensions(extensible: Extensible | undefined, urlOrUrls: string | string[]): Extension[] {
+  const [url, ...rest] = arrayify(urlOrUrls);
+  if (!url) {
+    return [];
+  }
+
+  const matches = extensible?.extension?.filter((e) => e.url === url) ?? [];
+  return rest.length > 0 ? matches.flatMap((match) => getExtensions(match, rest)) : matches;
 }
 
 /**
@@ -650,13 +767,15 @@ export function isEmpty(v: unknown): boolean {
   return false;
 }
 
-export type CanBePopulated = { length: number } | object;
+export type CanBePopulated = { length: number } | Record<string, any>;
 /**
  * Returns true if the value is a non-empty string, an object with a length property greater than zero, or a non-empty object
  * @param arg - Any value
  * @returns True if the value is a non-empty string, an object with a length property greater than zero, or a non-empty object
  */
-export function isPopulated<T extends { length: number } | object>(arg: CanBePopulated | undefined | null): arg is T {
+export function isPopulated<T extends { length: number } | Record<string, any>>(
+  arg: CanBePopulated | undefined | null
+): arg is T {
   if (arg === null || arg === undefined) {
     return false;
   }
@@ -738,8 +857,12 @@ function deepEqualsObject(
   path: string | undefined
 ): boolean {
   const keySet = new Set<string>();
-  Object.keys(object1).forEach((k) => keySet.add(k));
-  Object.keys(object2).forEach((k) => keySet.add(k));
+  for (const k of Object.keys(object1)) {
+    keySet.add(k);
+  }
+  for (const k of Object.keys(object2)) {
+    keySet.add(k);
+  }
   if (path === 'meta') {
     keySet.delete('versionId');
     keySet.delete('lastUpdated');
@@ -873,20 +996,56 @@ export function isCodeableConcept(value: unknown): value is CodeableConcept & { 
  * @returns The code for the matching system, or undefined if not found.
  */
 export function findCodeBySystem(categories: CodeableConcept[] | undefined, system: string): string | undefined {
-  if (!categories) {
-    return undefined;
-  }
-  for (const category of categories) {
-    if (!category.coding) {
-      continue;
-    }
-    for (const coding of category.coding) {
+  for (const category of categories ?? EMPTY) {
+    for (const coding of category.coding ?? EMPTY) {
       if (coding.system === system) {
         return coding.code;
       }
     }
   }
   return undefined;
+}
+
+/**
+ * Checks if a Coding matches a token search string
+ * https://build.fhir.org/search.html#token
+ *
+ * @param coding - The Coding to test
+ * @param token - The token string to test
+ * @returns True if the Coding matches the token
+ */
+export function codingMatchesToken(coding: Coding, token: string): boolean {
+  const [system, code] = splitN(token, '|', 2);
+
+  if (code === undefined) {
+    // There was no '|' delimiter in the token, so we treat the whole token as a code and
+    // match irrespective of the `system` property
+    return coding.code === token;
+  }
+
+  if (system === '') {
+    // The token was of the form '|[code]', which only matches Coding values with no `system`
+    return coding.system === undefined && coding.code === code;
+  }
+
+  if (code === '') {
+    // The token was of the form '[system]|', which matches any Coding belonging to that system
+    return coding.system === system;
+  }
+
+  return coding.system === system && coding.code === code;
+}
+
+/**
+ * Checks if a CodeableConcept matches a token search string
+ * https://build.fhir.org/search.html#token
+ *
+ * @param codeableConcept - The CodeableConcept to test
+ * @param token - The token string to test
+ * @returns True if the CodeableConcept matches the token
+ */
+export function codeableConceptMatchesToken(codeableConcept: CodeableConcept, token: string): boolean {
+  return (codeableConcept.coding ?? EMPTY).some((coding) => codingMatchesToken(coding, token));
 }
 
 /**
@@ -932,7 +1091,7 @@ export function arrayBufferToBase64(arrayBuffer: ArrayBufferLike | ArrayBufferVi
   const bytes = new Uint8Array(buffer);
   const result: string[] = new Array(bytes.length);
   for (let i = 0; i < bytes.length; i++) {
-    result[i] = String.fromCharCode(bytes[i]);
+    result[i] = String.fromCodePoint(bytes[i]);
   }
   return window.btoa(result.join(''));
 }
@@ -996,9 +1155,7 @@ export function getCodeBySystem(concept: CodeableConcept, system: string): strin
  * @param code - The code value.
  */
 export function setCodeBySystem(concept: CodeableConcept, system: string, code: string): void {
-  if (!concept.coding) {
-    concept.coding = [];
-  }
+  concept.coding ??= [];
   const coding = concept.coding.find((c) => c.system === system);
   if (coding) {
     coding.code = code;
@@ -1133,7 +1290,7 @@ export function matchesRange(value: number, range: Range, precision?: number): b
  * @returns The number rounded to the specified number of digits.
  */
 export function preciseRound(a: number, precision: number): number {
-  return parseFloat(a.toFixed(precision));
+  return Number.parseFloat(a.toFixed(precision));
 }
 
 /**
@@ -1224,16 +1381,6 @@ export function findResourceByCode(
   );
 }
 
-export function arrayify<T>(value: T | T[] | undefined): T[] | undefined {
-  if (value === undefined) {
-    return undefined;
-  } else if (Array.isArray(value)) {
-    return value;
-  } else {
-    return [value];
-  }
-}
-
 export function singularize<T>(value: T | T[] | undefined): T | undefined {
   if (Array.isArray(value)) {
     return value[0];
@@ -1244,12 +1391,24 @@ export function singularize<T>(value: T | T[] | undefined): T | undefined {
 
 /**
  * Sleeps for the specified number of milliseconds.
- * @param ms - Time delay in milliseconds
+ * @param ms - Time delay in milliseconds.
+ * @param options - Optional sleep options.
  * @returns A promise that resolves after the specified number of milliseconds.
  */
-export const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    setTimeout(resolve, ms);
+export const sleep = (ms: number, options?: SleepOptions): Promise<void> =>
+  new Promise((resolve, reject) => {
+    options?.signal?.throwIfAborted();
+
+    const timeout = setTimeout(resolve, ms);
+
+    options?.signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timeout);
+        reject(options.signal?.reason);
+      },
+      { once: true }
+    );
   });
 
 /**
@@ -1471,6 +1630,43 @@ export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: nu
   return result;
 }
 
+export function sumBy<T>(items: Iterable<T>, fn: (value: T) => number): number {
+  let sum = 0;
+  for (const value of items) {
+    sum += fn(value);
+  }
+  return sum;
+}
+
+export function countWhere<T>(items: Iterable<T>, fn: (value: T) => boolean): number {
+  let count = 0;
+  for (const value of items) {
+    if (fn(value)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Counts iterable elements by a key function, returning a sparse map of key to count.
+ * Matches Lodash `countBy` semantics (no zero-fill for missing keys).
+ * @param items - The items to count.
+ * @param keyFn - The function to extract the key from each item.
+ * @returns A map of key to count for keys that appear at least once.
+ */
+export function countBy<T, K extends keyof any>(
+  items: Iterable<T>,
+  keyFn: (value: T) => K
+): Partial<Record<K, number>> {
+  const result: Partial<Record<K, number>> = {};
+  for (const item of items) {
+    const key = keyFn(item);
+    result[key] = (result[key] ?? 0) + 1;
+  }
+  return result;
+}
+
 /**
  * Returns the escaped HTML string of the input string.
  * @param unsafe - The unsafe HTML string to escape.
@@ -1478,13 +1674,54 @@ export function flatMapFilter<T, U>(arr: T[] | undefined, fn: (value: T, idx: nu
  */
 export function escapeHtml(unsafe: string): string {
   return unsafe
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/“/g, '&ldquo;')
-    .replace(/”/g, '&rdquo;')
-    .replace(/‘/g, '&lsquo;')
-    .replace(/’/g, '&rsquo;')
-    .replace(/…/g, '&hellip;');
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('“', '&ldquo;')
+    .replaceAll('”', '&rdquo;')
+    .replaceAll('‘', '&lsquo;')
+    .replaceAll('’', '&rsquo;')
+    .replaceAll('…', '&hellip;');
 }
+
+/**
+ * Helper function to narrow a type by excluding undefined/null values.
+ * @param value - The value to refine
+ * @returns boolean
+ *
+ * @example
+ * ```typescript
+ * const arr: Array<number | undefined> = [1,undefined];
+ * const refined: Array<number> = arr.filter(isDefined);
+ * ```
+ */
+export function isDefined<T>(value: T | undefined | null): value is T {
+  return value !== undefined && value !== null;
+}
+
+/**
+ * Checks that a value has type `never`. Useful for ensuring exhaustive
+ * matches.
+ *
+ * @example
+ * ```typescript
+ *   type MyUnion = 'a' | 'b' | 'c'
+ *   function f(arg: MyUnion) {
+ *     if (arg === 'a') { return 1; }
+ *     if (arg === 'b') { return 2; }
+ *     assertNever(arg); // Type error: 'c' is unhandled
+ *   }
+ * ```
+ *
+ * @param value - The value that should never be present
+ */
+export function assertNever(value: never): never {
+  throw new Error(`Unexpected value: ${JSON.stringify(value)}`);
+}
+
+/** Constant empty array. */
+export const EMPTY: readonly [] = Object.freeze([]);
+
+/** No operation function. */
+export const NOOP = (): void => {};

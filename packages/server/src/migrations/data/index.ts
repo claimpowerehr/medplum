@@ -1,5 +1,12 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+/*
+ * This is a generated file
+ * Do not edit manually.
+ */
+
+// organize-imports-ignore - https://github.com/simonhaenisch/prettier-plugin-organize-imports?tab=readme-ov-file#skip-files
+
 export * as v1 from './v1';
 export * as v2 from './v2';
 export * as v3 from './v3';
@@ -9,6 +16,7 @@ export * as v6 from './v6';
 export * as v7 from './v7';
 export * as v8 from './v8';
 export * as v9 from './v9';
+/* CAUTION: LOAD-BEARING COMMENT */
 /* This comment prevents auto-organization of imports in VSCode which would break the numeric ordering of the migrations. */
 export * as v10 from './v10';
 export * as v11 from './v11';
@@ -30,3 +38,26 @@ export * as v26 from './v26';
 export * as v27 from './v27';
 export * as v28 from './v28';
 export * as v29 from './v29';
+export * as v30 from './v30';
+export * as v31 from './v31';
+export * as v32 from './v32';
+export * as v33 from './v33';
+export * as v34 from './v34';
+export * as v35 from './v35';
+export * as v36 from './v36';
+export * as v37 from './v37';
+export * as v38 from './v38';
+export * as v39 from './v39';
+export * as v40 from './v40';
+export * as v41 from './v41';
+export * as v42 from './v42';
+export * as v43 from './v43';
+export * as v44 from './v44';
+export * as v45 from './v45';
+export * as v46 from './v46';
+export * as v47 from './v47';
+export * as v48 from './v48';
+export * as v49 from './v49';
+export * as v50 from './v50';
+export * as v51 from './v51';
+export * as v52 from './v52';

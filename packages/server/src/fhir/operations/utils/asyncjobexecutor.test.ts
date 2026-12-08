@@ -1,23 +1,21 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+import type { AsyncJob } from '@medplum/fhirtypes';
 import express from 'express';
+import { vi } from 'vitest';
 import { initApp, shutdownApp } from '../../../app';
 import { loadTestConfig } from '../../../config/loader';
-import { initTestAuth, waitForAsyncJob, withTestContext } from '../../../test.setup';
-import { getSystemRepo } from '../../repo';
+import { createTestProject, waitForAsyncJob, withTestContext } from '../../../test.setup';
+import { getTestProjectSystemRepo } from '../../repository/test-utils';
 import { AsyncJobExecutor } from './asyncjobexecutor';
 
 describe('AsyncJobExecutor', () => {
   const app = express();
-  const systemRepo = getSystemRepo();
-
-  let accessToken: string;
+  const systemRepo = getTestProjectSystemRepo();
 
   beforeAll(async () => {
     const config = await loadTestConfig();
     await initApp(app, config);
-
-    accessToken = await initTestAuth();
   });
 
   afterAll(async () => {
@@ -35,10 +33,11 @@ describe('AsyncJobExecutor', () => {
 
   test('start', () =>
     withTestContext(async () => {
-      const exec = new AsyncJobExecutor(systemRepo);
+      const testProject = await createTestProject({ withAccessToken: true, withRepo: true });
+      const exec = new AsyncJobExecutor(testProject.repo);
 
       const resource = await exec.init('http://example.com/async');
-      const callback = jest.fn();
+      const callback = vi.fn();
 
       exec.start(async () => {
         callback();
@@ -47,14 +46,14 @@ describe('AsyncJobExecutor', () => {
       expect(resource.status).toBe('accepted');
       expect(callback).toHaveBeenCalled();
 
-      await waitForAsyncJob(exec.getContentLocation('http://example.com/'), app, accessToken);
+      await waitForAsyncJob(exec.getContentLocation('http://example.com/'), app, testProject.accessToken);
     }));
 
   test('start with error', () =>
     withTestContext(async () => {
       const exec = new AsyncJobExecutor(systemRepo);
 
-      const callback = jest.fn();
+      const callback = vi.fn();
 
       try {
         exec.start(async () => {
@@ -72,7 +71,7 @@ describe('AsyncJobExecutor', () => {
       const exec = new AsyncJobExecutor(systemRepo);
 
       const resource = await exec.init('http://example.com/async');
-      const callback = jest.fn();
+      const callback = vi.fn();
 
       await exec.run(async () => {
         callback();
@@ -85,7 +84,7 @@ describe('AsyncJobExecutor', () => {
   test('run with error', async () => {
     const exec = new AsyncJobExecutor(systemRepo);
 
-    const callback = jest.fn();
+    const callback = vi.fn();
 
     try {
       await exec.run(async () => {
@@ -112,10 +111,28 @@ describe('AsyncJobExecutor', () => {
       expect(contentLocation).toContain(resource.id);
     }));
 
+  test('failJob leaves a job that is no longer active unchanged', () =>
+    withTestContext(async () => {
+      const cancelled = await systemRepo.createResource<AsyncJob>({
+        resourceType: 'AsyncJob',
+        status: 'cancelled',
+        requestTime: new Date().toISOString(),
+        request: 'http://example.com/async',
+      });
+
+      const result = await new AsyncJobExecutor(systemRepo, cancelled).failJob(new Error('boom'));
+      expect(result.status).toBe('cancelled');
+
+      const refreshed = await systemRepo.readResource<AsyncJob>('AsyncJob', cancelled.id);
+      expect(refreshed.status).toBe('cancelled');
+      assert(refreshed.meta?.versionId);
+      expect(refreshed.meta.versionId).toStrictEqual(cancelled.meta?.versionId);
+    }));
+
   test('getContentLocation with error', async () => {
     const exec = new AsyncJobExecutor(systemRepo);
 
-    const callback = jest.fn();
+    const callback = vi.fn();
 
     try {
       exec.getContentLocation('http://localhost');

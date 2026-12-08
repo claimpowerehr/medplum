@@ -14,15 +14,15 @@ describe('ResendSubscriptionsModal', () => {
   let medplum: MockClient;
 
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     medplum = new MockClient();
   });
 
   afterEach(async () => {
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      await vi.runOnlyPendingTimersAsync();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
   });
 
   function setup(props: ResendSubscriptionsModalProps): void {
@@ -39,18 +39,18 @@ describe('ResendSubscriptionsModal', () => {
   });
 
   test('Closed', async () => {
-    setup({ resource: undefined, opened: false, onClose: jest.fn() });
+    setup({ resource: undefined, opened: false, onClose: vi.fn() });
     expect(screen.queryByText('Resend Subscriptions')).toBeNull();
   });
 
   test('Submit no options', async () => {
-    const resendCallback = jest.fn(async (_arg: FhirRequest) => [allOk, {} as Resource] as FhirResponse);
+    const resendCallback = vi.fn(async (_arg: FhirRequest) => [allOk, {} as Resource] as FhirResponse);
     medplum.router.router.add('POST', ':resourceType/:id/$resend', resendCallback);
 
     setup({
       resource: HomerSimpson,
       opened: true,
-      onClose: jest.fn(),
+      onClose: vi.fn(),
     });
 
     expect(await screen.findByText('Resend Subscriptions')).toBeInTheDocument();
@@ -64,6 +64,7 @@ describe('ResendSubscriptionsModal', () => {
 
     const request = resendCallback.mock.calls[0][0];
     expect(request.body.subscription).toBeUndefined();
+    expect(request.body.interaction).toBe('update');
     expect(request.body.verbose).toBe(false);
   });
 
@@ -71,20 +72,20 @@ describe('ResendSubscriptionsModal', () => {
     // Create a Subscription to find with autocomplete
     await medplum.createResource({
       resourceType: 'Subscription',
-      id: '123',
+      id: '1234',
       status: 'active',
       reason: 'test',
       criteria: 'Patient',
       channel: { type: 'rest-hook', endpoint: 'http://example.com' },
     });
 
-    const resendCallback = jest.fn(async (_arg: FhirRequest) => [allOk, {} as Resource] as FhirResponse);
+    const resendCallback = vi.fn(async (_arg: FhirRequest) => [allOk, {} as Resource] as FhirResponse);
     medplum.router.router.add('POST', ':resourceType/:id/$resend', resendCallback);
 
     setup({
       resource: HomerSimpson,
       opened: true,
-      onClose: jest.fn(),
+      onClose: vi.fn(),
     });
 
     expect(await screen.findByText('Resend Subscriptions')).toBeInTheDocument();
@@ -94,7 +95,7 @@ describe('ResendSubscriptionsModal', () => {
       fireEvent.click(screen.getByText('Choose subscription', { exact: false }));
     });
 
-    const input = screen.getByPlaceholderText('Subscription') as HTMLInputElement;
+    const input = screen.getByPlaceholderText('Subscription');
 
     // Enter "Patient"
     await act(async () => {
@@ -103,7 +104,7 @@ describe('ResendSubscriptionsModal', () => {
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
 
     // Press the down arrow
@@ -114,6 +115,11 @@ describe('ResendSubscriptionsModal', () => {
     // Press "Enter"
     await act(async () => {
       fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+    });
+
+    // Select the "Delete" interaction
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Interaction'), { target: { value: 'delete' } });
     });
 
     // Check the "Verbose mode" checkbox
@@ -129,18 +135,19 @@ describe('ResendSubscriptionsModal', () => {
     expect(resendCallback).toHaveBeenCalledTimes(1);
 
     const request = resendCallback.mock.calls[0][0];
-    expect(request.body.subscription).toBe('Subscription/123');
+    expect(request.body.subscription).toBe('Subscription/1234');
+    expect(request.body.interaction).toBe('delete');
     expect(request.body.verbose).toBe(true);
   });
 
   test('Handle error', async () => {
-    const resendCallback = jest.fn(async () => [badRequest('Dummy error')] as FhirResponse);
+    const resendCallback = vi.fn(async () => [badRequest('Dummy error')] as FhirResponse);
     medplum.router.router.add('POST', ':resourceType/:id/$resend', resendCallback);
 
     setup({
       resource: HomerSimpson,
       opened: true,
-      onClose: jest.fn(),
+      onClose: vi.fn(),
     });
 
     expect(await screen.findByText('Resend Subscriptions')).toBeInTheDocument();

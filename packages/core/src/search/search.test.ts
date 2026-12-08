@@ -5,7 +5,15 @@ import type { Bundle, Patient, SearchParameter } from '@medplum/fhirtypes';
 import { indexSearchParameterBundle } from '../types';
 import { indexStructureDefinitionBundle } from '../typeschema/types';
 import type { SearchRequest } from './search';
-import { Operator, formatSearchQuery, parseSearchRequest, parseXFhirQuery, splitSearchOnComma } from './search';
+import {
+  Operator,
+  escapeSearchValue,
+  formatSearchQuery,
+  isChainedSearchFilter,
+  parseSearchRequest,
+  parseXFhirQuery,
+  splitSearchOnComma,
+} from './search';
 
 describe('Search Utils', () => {
   beforeAll(() => {
@@ -47,14 +55,44 @@ describe('Search Utils', () => {
       },
     ],
 
+    [
+      'Observation?date=ge2024-10-01T14:30%2B05:30',
+      {
+        resourceType: 'Observation',
+        filters: [{ code: 'date', operator: Operator.GREATER_THAN_OR_EQUALS, value: '2024-10-01T14:30+05:30' }],
+      },
+    ],
+    [
+      'Observation?date=2024-02-29',
+      {
+        resourceType: 'Observation',
+        filters: [{ code: 'date', operator: Operator.EQUALS, value: '2024-02-29' }],
+      },
+    ],
+    [
+      'Observation?date=le2024-10-01T14:30',
+      {
+        resourceType: 'Observation',
+        filters: [{ code: 'date', operator: Operator.LESS_THAN_OR_EQUALS, value: '2024-10-01T14:30' }],
+      },
+    ],
+
     [null as unknown as string, new Error('Invalid search URL')],
     [undefined as unknown as string, new Error('Invalid search URL')],
     ['', new Error('Invalid search URL')],
     ['Observation?date=12/17', new Error('Invalid format for date search parameter: 12/17')],
     ['Observation?date=012522', new Error('Invalid format for date search parameter: 012522')],
-  ])('parseSearchRequest(%p) => %p', (url, expected) => {
+    ['Observation?date=2028-05-15T14', new Error('Invalid format for date search parameter: 2028-05-15T14')],
+    ['Observation?date=2024-10-01T14:30-', new Error('Invalid format for date search parameter: 2024-10-01T14:30-')],
+    ['Observation?date=2025-01-10%2B05:00', new Error('Invalid format for date search parameter: 2025-01-10+05:00')],
+    [
+      'Observation?date=2026-02-28T12:34:60Z',
+      new Error('Invalid format for date search parameter: 2026-02-28T12:34:60Z'),
+    ],
+    ['Observation?date=2024-02-31', new Error('Invalid format for date search parameter: 2024-02-31')],
+  ])('parseSearchRequest($0) => $1', (url, expected) => {
     if (expected instanceof Error) {
-      expect(() => parseSearchRequest(url)).toThrow(expected);
+      expect(() => parseSearchRequest(url)).toThrow(expected.message);
     } else {
       expect(parseSearchRequest(url)).toMatchObject(expected);
       expect(parseSearchRequest(new URL('http://example.com/' + url))).toMatchObject(expected);
@@ -217,26 +255,82 @@ describe('Search Utils', () => {
     });
   });
 
-  test('Parse chained search parameters', () => {
-    const searchReq = parseSearchRequest(
-      'Patient?organization.name=Kaiser%20Permanente&_has:Observation:subject:performer:Practitioner.name=Alice'
-    );
+  test.each([
+    [
+      'Patient?_lastUpdated:in=2025-10-15',
+      { resourceType: 'Patient', filters: [{ code: '_lastUpdated', operator: Operator.IN, value: '2025-10-15' }] },
+    ],
+    [
+      'Patient?_lastUpdated:not-in=2025-10-15',
+      { resourceType: 'Patient', filters: [{ code: '_lastUpdated', operator: Operator.NOT_IN, value: '2025-10-15' }] },
+    ],
+    [
+      'Patient?_lastUpdated:above=2025-10-15',
+      { resourceType: 'Patient', filters: [{ code: '_lastUpdated', operator: Operator.ABOVE, value: '2025-10-15' }] },
+    ],
+    [
+      'Patient?_lastUpdated:foobar=2025-10-15',
+      { resourceType: 'Patient', filters: [{ code: '_lastUpdated', operator: 'foobar', value: '2025-10-15' }] },
+    ],
+  ])('Invalid modifiers still parsed in $0', (url, expected) => {
+    if (expected instanceof Error) {
+      expect(() => parseSearchRequest(url)).toThrow(expected);
+    } else {
+      expect(parseSearchRequest(url)).toMatchObject(expected);
+    }
+  });
 
-    expect(searchReq).toMatchObject<SearchRequest>({
-      resourceType: 'Patient',
-      filters: [
-        {
-          code: 'organization.name',
-          operator: Operator.EQUALS,
-          value: 'Kaiser Permanente',
-        },
-        {
-          code: '_has:Observation:subject:performer:Practitioner.name',
-          operator: Operator.EQUALS,
-          value: 'Alice',
-        },
-      ],
-    });
+  test.each([
+    [
+      'single-link chained search parameter',
+      'Patient?organization.name=Kaiser%20Permanente&_has:Observation:subject:performer:Practitioner.name=Alice',
+      {
+        resourceType: 'Patient',
+        filters: [
+          {
+            code: 'organization.name',
+            operator: Operator.EQUALS,
+            value: 'Kaiser Permanente',
+          },
+          {
+            code: '_has:Observation:subject:performer:Practitioner.name',
+            operator: Operator.EQUALS,
+            value: 'Alice',
+          },
+        ],
+      },
+    ],
+    [
+      'multi-link chained search parameter',
+      'Patient?_has:Observation:subject:encounter:Encounter._has:DiagnosticReport:encounter:result.specimen.parent.collected=2023',
+      {
+        resourceType: 'Patient',
+        filters: [
+          {
+            code: '_has:Observation:subject:encounter:Encounter._has:DiagnosticReport:encounter:result.specimen.parent.collected',
+            operator: Operator.EQUALS,
+            value: '2023',
+          },
+        ],
+      },
+    ],
+    [
+      'prefixes are not processed for chained search parameters',
+      'Patient?_has:EpisodeOfCare:patient:date=ge2026-04-01',
+      {
+        resourceType: 'Patient',
+        filters: [
+          {
+            code: '_has:EpisodeOfCare:patient:date',
+            operator: Operator.EQUALS,
+            value: 'ge2026-04-01',
+          },
+        ],
+      },
+    ],
+  ])('chained search parseSearchRequest %s', (_, url, expected) => {
+    const searchReq = parseSearchRequest(url);
+    expect(searchReq).toMatchObject(expected);
   });
 
   test('Format Patient search', () => {
@@ -476,5 +570,24 @@ describe('Search Utils', () => {
     expect(splitSearchOnComma('x\\,')).toStrictEqual(['x,']);
     expect(splitSearchOnComma('\\,y')).toStrictEqual([',y']);
     expect(splitSearchOnComma('x\\,,y')).toStrictEqual(['x,', 'y']);
+  });
+
+  test.each<[string, boolean]>([
+    ['subject:Patient.name', true],
+    ['_has:Observation:subject:status', true],
+    ['name', false],
+  ])('isChainedSearchFilter(%s)', (code, expected) => {
+    expect(isChainedSearchFilter({ code, operator: Operator.EQUALS, value: 'x' })).toBe(expected);
+  });
+
+  test('Escape search value', () => {
+    expect(escapeSearchValue('')).toStrictEqual('');
+    expect(escapeSearchValue('x')).toStrictEqual('x');
+    expect(escapeSearchValue('x,y')).toStrictEqual('x\\,y');
+    expect(escapeSearchValue('x\\y')).toStrictEqual('x\\\\y');
+    expect(escapeSearchValue('x\\,y')).toStrictEqual('x\\\\\\,y');
+    for (const value of ['', 'x', 'x,y', ',', 'x,,y', 'x\\', 'x\\,y', '\\\\,']) {
+      expect(splitSearchOnComma(escapeSearchValue(value))).toStrictEqual([value]);
+    }
   });
 });

@@ -12,6 +12,21 @@ CURR_VERSION=$(node -p "require('./package.json').version")
 # Convert version string to array using '.' as delimiter
 IFS='.' read -ra CURR_VERSION_PARTS <<< "$CURR_VERSION"
 
+if [[ -z "${GITHUB_REF_NAME}" ]]; then
+  echo "GITHUB_REF_NAME is missing"
+  exit 1
+fi
+
+if [[ -z "${IS_LATEST}" ]]; then
+  echo "IS_LATEST is missing"
+  exit 1
+fi
+
+if [[ "${IS_LATEST}" != "true" && "${IS_LATEST}" != "false" ]]; then
+  echo "IS_LATEST must be 'true' or 'false'"
+  exit 1
+fi
+
 # Check if a new requiredBefore entry has been added to the data migration manifest
 DIFF_OUTPUT=$(git diff v$CURR_VERSION -- packages/server/src/migrations/data/data-version-manifest.json) || true
 ADDED_REQUIRED_BEFORE=$(echo "$DIFF_OUTPUT" | grep -e '^\+.*"requiredBefore"' || true)
@@ -56,7 +71,8 @@ find packages -name 'package.json' -print0 | xargs -0 sed -i'' -E -e "s/(\"@medp
 
 # Set version in charts/Chart.yaml (Helm)
 sed -i'' -E -e "s/^appVersion: ['\"][^\'\"]+['\"]/appVersion: '$NEW_VERSION'/g" charts/Chart.yaml
-sed -i'' -E -e "s/^version: [0-9.]+/version: $NEW_VERSION/g" charts/Chart.yaml
+sed -i'' -E -e "s/^version: ['\"]?[^'\"]+['\"]?/version: '$NEW_VERSION'/g" charts/Chart.yaml
+sed -i'' -E -e "/repository: medplum\/medplum-server/{n;s/^([[:space:]]*)tag: .*/\1tag: '$NEW_VERSION'/;}" charts/values.yaml
 
 # Run `npm version $version --workspaces`
 npm version "$NEW_VERSION" --workspaces
@@ -74,7 +90,7 @@ git commit -s -m "Release Version $NEW_VERSION" -m "$RELEASE_NOTES"
 git push origin "$BRANCH_NAME"
 
 # Create pull request
-gh pr create --title "Release Version $NEW_VERSION" --body "$RELEASE_NOTES"
+gh pr create --title "Release Version $NEW_VERSION" --body "$RELEASE_NOTES" --base "$GITHUB_REF_NAME"
 
 # Create draft release
-gh release create "v$NEW_VERSION" --notes "$RELEASE_NOTES" --title "Version $NEW_VERSION" --draft
+gh release create "v$NEW_VERSION" --notes "$RELEASE_NOTES" --title "Version $NEW_VERSION" --draft --latest=$IS_LATEST

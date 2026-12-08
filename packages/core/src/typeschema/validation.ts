@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { OperationOutcomeIssue, Resource, StructureDefinition } from '@medplum/fhirtypes';
+import { arrayify } from '../array';
 import { LRUCache } from '../cache';
 import { HTTP_HL7_ORG, UCUM } from '../constants';
 import type { FhirPathAtom } from '../fhirpath/atoms';
@@ -16,7 +17,7 @@ import {
 } from '../outcomes';
 import type { TypedValue } from '../types';
 import { PropertyType, isReference, isResource } from '../types';
-import { arrayify, deepEquals, deepIncludes, isEmpty } from '../utils';
+import { EMPTY, append, deepEquals, deepIncludes, isEmpty } from '../utils';
 import type { CrawlerVisitor, TypedValueWithPath } from './crawler';
 import { crawlTypedValue, getNestedProperty } from './crawler';
 import type {
@@ -27,7 +28,7 @@ import type {
   SliceDiscriminator,
   SlicingRules,
 } from './types';
-import { getDataType, parseStructureDefinition } from './types';
+import { getDataType, isResourceType, parseStructureDefinition } from './types';
 
 /*
  * This file provides schema validation utilities for FHIR JSON objects.
@@ -62,6 +63,13 @@ export const fhirTypeToJsType = {
 
 const fhirPathCache = new LRUCache<FhirPathAtom>(1_000);
 
+// FHIR integer is −2,147,483,648..2,147,483,647; positiveInt is 1..2,147,483,647; unsignedInt is 0..2,147,483,647.
+// @see https://hl7.org/fhir/R4/datatypes.html#integer
+const FHIR_INTEGER_MIN = -2_147_483_648;
+const FHIR_INTEGER_MAX = 2_147_483_647;
+const FHIR_POSITIVE_INT_MIN = 1;
+const FHIR_UNSIGNED_INT_MIN = 0;
+
 /**
  * Returns true if the type code is a primitive type.
  * @param code - The type code to check.
@@ -78,7 +86,6 @@ export function isPrimitiveType(code: string): boolean {
  * See: [FHIR Data Types](https://www.hl7.org/fhir/datatypes.html)
  */
 export const validationRegexes: Record<string, RegExp> = {
-  base64Binary: /^([A-Za-z\d+/]{4})*([A-Za-z\d+/]{2}==|[A-Za-z\d+/]{3}=)?$/,
   canonical: /^\S*$/,
   code: /^[^\s]+( [^\s]+)*$/,
   date: /^(\d(\d(\d[1-9]|[1-9]0)|[1-9]00)|[1-9]000)(-(0[1-9]|1[0-2])(-(0[1-9]|[1-2]\d|3[0-1]))?)?$/,
@@ -102,20 +109,24 @@ export const validationRegexes: Record<string, RegExp> = {
  */
 const skippedConstraintKeys: Record<string, boolean> = {
   'ele-1': true,
-  'dom-3': true, // If the resource is contained in another resource, it SHALL be referred to from elsewhere in the resource (requries "descendants()")
+  'dom-3': true, // If the resource is contained in another resource, it SHALL be referred to from elsewhere in the resource (requires "descendants()")
   'org-1': true, // The organization SHALL at least have a name or an identifier, and possibly more than one (back compat)
   'sdf-19': true, // FHIR Specification models only use FHIR defined types
 };
 
 export interface ValidatorOptions {
   profile?: StructureDefinition;
+  collect?: {
+    tokens?: Record<string, TypedValueWithPath[]>;
+  };
+  base64BinaryMaxBytes?: number;
 }
 
 export function validateResource(resource: Resource, options?: ValidatorOptions): OperationOutcomeIssue[] {
-  if (!resource.resourceType) {
-    throw new OperationOutcomeError(validationError('Missing resource type'));
+  if (!isResourceType(resource.resourceType)) {
+    throw new OperationOutcomeError(validationError('Invalid resource type'));
   }
-  return new ResourceValidator(toTypedValue(resource), options).validate();
+  return validateTypedValue(toTypedValue(resource), options);
 }
 
 export function validateTypedValue(typedValue: TypedValue, options?: ValidatorOptions): OperationOutcomeIssue[] {
@@ -125,48 +136,47 @@ export function validateTypedValue(typedValue: TypedValue, options?: ValidatorOp
 class ResourceValidator implements CrawlerVisitor {
   private readonly issues: OperationOutcomeIssue[];
   private readonly root: TypedValue;
-  private currentResource: Resource[];
+  private resourceStack: Resource[];
   private readonly schema: InternalTypeSchema;
+  private readonly base64BinaryMaxBytes: number;
+  private readonly collect: ValidatorOptions['collect'];
 
   constructor(typedValue: TypedValue, options?: ValidatorOptions) {
     this.issues = [];
     this.root = typedValue;
-    this.currentResource = [];
+    this.resourceStack = [];
     if (isResource(typedValue.value)) {
-      this.currentResource.push(typedValue.value);
+      this.resourceStack.push(typedValue.value);
     }
     if (!options?.profile) {
       this.schema = getDataType(typedValue.type);
     } else {
       this.schema = parseStructureDefinition(options.profile);
     }
+    this.base64BinaryMaxBytes = options?.base64BinaryMaxBytes ?? 1 * 1024 * 1024;
+    this.collect = options?.collect;
+  }
+
+  currentResource(): Resource | undefined {
+    return this.resourceStack.at(-1);
   }
 
   validate(): OperationOutcomeIssue[] {
+    checkObjectForNull(this.root.value, this.schema.path, this.issues);
+
     // Check root constraints
     this.constraintsCheck({ ...this.root, path: this.schema.path }, this.schema);
-
-    checkObjectForNull(this.root.value as unknown as Record<string, unknown>, this.schema.path, this.issues);
-
     crawlTypedValue(this.root, this, { schema: this.schema, initialPath: this.schema.path });
 
-    const issues = this.issues;
-
-    let foundError = false;
-    for (const issue of issues) {
+    for (const issue of this.issues) {
       if (issue.severity === 'error') {
-        foundError = true;
+        throw new OperationOutcomeError({
+          resourceType: 'OperationOutcome',
+          issue: this.issues,
+        });
       }
     }
-
-    if (foundError) {
-      throw new OperationOutcomeError({
-        resourceType: 'OperationOutcome',
-        issue: issues,
-      });
-    }
-
-    return issues;
+    return this.issues;
   }
 
   onExitObject(_path: string, obj: TypedValueWithPath, schema: InternalTypeSchema): void {
@@ -176,11 +186,11 @@ class ResourceValidator implements CrawlerVisitor {
   }
 
   onEnterResource(_path: string, obj: TypedValueWithPath): void {
-    this.currentResource.push(obj.value);
+    this.resourceStack.push(obj.value);
   }
 
   onExitResource(): void {
-    this.currentResource.pop();
+    this.resourceStack.pop();
   }
 
   visitProperty(
@@ -237,6 +247,7 @@ class ResourceValidator implements CrawlerVisitor {
         this.constraintsCheck(value, element);
         this.referenceTypeCheck(value, element);
         this.checkPropertyValue(value);
+        this.collectValue(value, element);
 
         const sliceName = checkSliceElement(value, element.slicing);
         if (sliceName && sliceCounts) {
@@ -356,7 +367,7 @@ class ResourceValidator implements CrawlerVisitor {
         choiceOfTypeElements[choiceOfTypeElementName] = key;
         continue;
       }
-      if (!(key in properties) && !(key.startsWith('_') && key.slice(1) in properties)) {
+      if (!(key in properties) && !(key.startsWith('_') && key.slice(1) in properties) && object[key] !== undefined) {
         this.issues.push(createStructureIssue(`${path}.${key}`, `Invalid additional property "${key}"`));
       }
     }
@@ -364,10 +375,7 @@ class ResourceValidator implements CrawlerVisitor {
 
   private constraintsCheck(value: TypedValueWithPath, field: InternalTypeSchema | InternalSchemaElement): void {
     const constraints = field.constraints;
-    if (!constraints) {
-      return;
-    }
-    for (const constraint of constraints) {
+    for (const constraint of constraints ?? EMPTY) {
       if (constraint.severity === 'error' && !(constraint.key in skippedConstraintKeys)) {
         const expression = this.isExpressionTrue(constraint, value);
         if (!expression) {
@@ -401,6 +409,10 @@ class ResourceValidator implements CrawlerVisitor {
 
     if (!referenceResourceType) {
       // Silently ignore empty references - that will get picked up by constraint validation
+      return;
+    }
+
+    if (reference.reference === 'system' && field.path === 'AuditEvent.agent.who') {
       return;
     }
 
@@ -450,14 +462,43 @@ class ResourceValidator implements CrawlerVisitor {
     );
   }
 
+  private collectValue(value: TypedValueWithPath, element: InternalSchemaElement): void {
+    if (element.binding?.valueSet && element.binding.strength === 'required' && isTerminologyType(value.type)) {
+      this.appendToken(element.binding.valueSet, value);
+    }
+  }
+
+  private appendToken(url: string, value: TypedValueWithPath): void {
+    if (!this.collect?.tokens) {
+      return;
+    }
+
+    let tokens = this.collect.tokens[url];
+    if (!tokens) {
+      const existingKeys = Object.keys(this.collect.tokens);
+      for (const key of existingKeys) {
+        if (key.startsWith(url + '|')) {
+          tokens = this.collect.tokens[key];
+        }
+      }
+    }
+    for (const token of tokens ?? EMPTY) {
+      if (token.path === value.path) {
+        return; // Token already exists
+      }
+    }
+    this.collect.tokens[url] = append(tokens, value);
+  }
+
   private isExpressionTrue(constraint: Constraint, value: TypedValueWithPath): boolean {
     const variables: Record<string, TypedValue> = {
       '%context': value,
       '%ucum': toTypedValue(UCUM),
     };
 
-    if (this.currentResource.length > 0) {
-      variables['%resource'] = toTypedValue(this.currentResource[this.currentResource.length - 1]);
+    const resource = this.currentResource();
+    if (resource) {
+      variables['%resource'] = toTypedValue(resource);
     }
 
     if (isResource(this.root.value)) {
@@ -466,7 +507,6 @@ class ResourceValidator implements CrawlerVisitor {
 
     try {
       const evalValues = evalFhirPathTyped(constraint.expression, [value], variables, fhirPathCache);
-
       return evalValues.length === 1 && evalValues[0].value === true;
     } catch (e: any) {
       this.issues.push(
@@ -499,8 +539,11 @@ class ResourceValidator implements CrawlerVisitor {
         }
         return;
       }
+
       // Then, perform additional checks for specialty types
-      if (expectedType === 'string') {
+      if (type === 'base64Binary') {
+        this.validateBase64Binary(value as string, path);
+      } else if (expectedType === 'string') {
         this.validateString(value as string, type, path);
       } else if (expectedType === 'number') {
         this.validateNumber(value as number, type, path);
@@ -508,6 +551,33 @@ class ResourceValidator implements CrawlerVisitor {
     }
     if (extensionElement) {
       crawlTypedValue(extensionElement, this, { schema: getDataType('Element'), initialPath: path });
+    }
+  }
+
+  /**
+   * Validate FHIR base64Binary primitive.
+   * - No generic string checks (whitespace trimming or 1MB limit) apply.
+   * - Validate base64 alphabet and padding.
+   * - Apply an approximate decoded-size limit to guard against pathological payloads.
+   * @param str - The base64-encoded string.
+   * @param path - The FHIR element path for issue reporting.
+   */
+  private validateBase64Binary(str: string, path: string): void {
+    if (!isValidBase64Binary(str)) {
+      this.issues.push(createStructureIssue(path, 'Invalid base64Binary format'));
+      return;
+    }
+
+    // Approximate decoded size: 3/4 of length minus padding
+    let padding = 0;
+    if (str.endsWith('==')) {
+      padding = 2;
+    } else if (str.endsWith('=')) {
+      padding = 1;
+    }
+    const approxBytes = Math.max(0, Math.floor((str.length * 3) / 4) - padding);
+    if (approxBytes > this.base64BinaryMaxBytes) {
+      this.issues.push(createStructureIssue(path, `base64Binary exceeds ${this.base64BinaryMaxBytes} bytes`));
     }
   }
 
@@ -527,6 +597,8 @@ class ResourceValidator implements CrawlerVisitor {
     const regex = validationRegexes[type];
     if (regex && !regex.exec(str)) {
       this.issues.push(createStructureIssue(path, 'Invalid ' + type + ' format'));
+    } else if ((type === 'date' || type === 'dateTime' || type === 'instant') && !isValidCalendarDate(str)) {
+      this.issues.push(createStructureIssue(path, 'Invalid ' + type + ' value'));
     }
   }
 
@@ -535,12 +607,36 @@ class ResourceValidator implements CrawlerVisitor {
       this.issues.push(createStructureIssue(path, 'Invalid numeric value'));
     } else if (isIntegerType(type) && !Number.isInteger(n)) {
       this.issues.push(createStructureIssue(path, 'Expected number to be an integer'));
-    } else if (type === PropertyType.positiveInt && n <= 0) {
-      this.issues.push(createStructureIssue(path, 'Expected number to be positive'));
-    } else if (type === PropertyType.unsignedInt && n < 0) {
-      this.issues.push(createStructureIssue(path, 'Expected number to be non-negative'));
+    } else if (type === PropertyType.integer && (n < FHIR_INTEGER_MIN || n > FHIR_INTEGER_MAX)) {
+      this.issues.push(
+        createStructureIssue(path, `Expected number to be in the range ${FHIR_INTEGER_MIN}..${FHIR_INTEGER_MAX}`)
+      );
+    } else if (type === PropertyType.positiveInt && (n < FHIR_POSITIVE_INT_MIN || n > FHIR_INTEGER_MAX)) {
+      this.issues.push(
+        createStructureIssue(path, `Expected number to be in the range ${FHIR_POSITIVE_INT_MIN}..${FHIR_INTEGER_MAX}`)
+      );
+    } else if (type === PropertyType.unsignedInt && (n < FHIR_UNSIGNED_INT_MIN || n > FHIR_INTEGER_MAX)) {
+      this.issues.push(
+        createStructureIssue(path, `Expected number to be in the range ${FHIR_UNSIGNED_INT_MIN}..${FHIR_INTEGER_MAX}`)
+      );
     }
   }
+}
+
+/**
+ * Checks that the day exists in its month, e.g. rejects 2023-02-29.
+ * Assumes the input already matched the date, dateTime, or instant regex.
+ * @param str - The date, dateTime, or instant string.
+ * @returns True if the day is valid or not present.
+ */
+export function isValidCalendarDate(str: string): boolean {
+  if (str.length < 10) {
+    return true;
+  }
+  const year = Number.parseInt(str.substring(0, 4), 10);
+  const month = Number.parseInt(str.substring(5, 7), 10);
+  const day = Number.parseInt(str.substring(8, 10), 10);
+  return day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
 }
 
 function isIntegerType(propertyType: string): boolean {
@@ -673,12 +769,9 @@ export function matchDiscriminant(
 }
 
 function checkSliceElement(value: TypedValue, slicingRules: SlicingRules | undefined): string | undefined {
-  if (!slicingRules) {
-    return undefined;
-  }
-  for (const slice of slicingRules.slices) {
+  for (const slice of slicingRules?.slices ?? EMPTY) {
     if (
-      slicingRules.discriminator.every((discriminator) =>
+      slicingRules?.discriminator?.every((discriminator) =>
         arrayify(getNestedProperty(value, discriminator.path))?.some((v) => matchDiscriminant(v, discriminator, slice))
       )
     ) {
@@ -703,4 +796,48 @@ function unpackPrimitiveElement(v: TypedValue): [TypedValue | undefined, TypedVa
     { type: v.type, value: primitiveValue },
     { type: 'Element', value: extensionElement },
   ];
+}
+
+/**
+ * Check if a given type can have a terminology binding, i.e. be restricted to a specific set of values.
+ * @param type - The data type.
+ * @returns Whether the type can have a terminology binding.
+ * @see {@link https://hl7.org/fhir/R4/elementdefinition.html#ElementDefinition-inv|eld-11}
+ */
+function isTerminologyType(type: string): boolean {
+  switch (type) {
+    case 'CodeableConcept':
+    case 'Coding':
+    case 'code':
+    case 'Quantity':
+    case 'string':
+    case 'uri':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isValidBase64Binary(str: string): boolean {
+  // validates FHIR base64Binary format without regex backtracking to avoid catastrophic backtracking
+  if (str.length === 0) {
+    return false;
+  }
+  let padding = 0;
+  if (str.endsWith('==')) {
+    padding = 2;
+  } else if (str.endsWith('=')) {
+    padding = 1;
+  }
+
+  const dataLen = str.length - padding;
+  if (dataLen < 0) {
+    return false;
+  }
+  // add padding to dataLen instead of using str.length to check for invalid padding like ===
+  if ((padding + dataLen) % 4 !== 0) {
+    return false;
+  }
+  const dataPart = padding > 0 ? str.slice(0, -padding) : str;
+  return /^[A-Za-z\d+/]+$/.test(dataPart);
 }

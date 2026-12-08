@@ -1,46 +1,27 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { MantineProvider } from '@mantine/core';
-import { Notifications } from '@mantine/notifications';
 import type { OperationOutcomeError } from '@medplum/core';
 import { getReferenceString } from '@medplum/core';
-import type { Bot, Practitioner, Questionnaire, Subscription } from '@medplum/fhirtypes';
+import type { Bot, Practitioner, Questionnaire, Subscription, ValueSet } from '@medplum/fhirtypes';
 import { MockClient } from '@medplum/mock';
-import { ErrorBoundary, Loading, MedplumProvider } from '@medplum/react';
-import { Suspense } from 'react';
-import { MemoryRouter } from 'react-router';
-import { AppRoutes } from '../AppRoutes';
-import { act, fireEvent, render, screen, userEvent } from '../test-utils/render';
+import { act, fireEvent, renderAppRoutes, screen, userEvent } from '../test-utils/render';
 
 describe('ResourcePage', () => {
   async function setup(url: string, medplum = new MockClient()): Promise<void> {
     await act(async () => {
-      render(
-        <MedplumProvider medplum={medplum}>
-          <MemoryRouter initialEntries={[url]} initialIndex={0}>
-            <MantineProvider>
-              <Notifications />
-              <ErrorBoundary>
-                <Suspense fallback={<Loading />}>
-                  <AppRoutes />
-                </Suspense>
-              </ErrorBoundary>
-            </MantineProvider>
-          </MemoryRouter>
-        </MedplumProvider>
-      );
+      renderAppRoutes(medplum, url);
     });
   }
 
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
   });
 
   afterEach(async () => {
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      await vi.runOnlyPendingTimersAsync();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
   });
 
   test('Not found', async () => {
@@ -50,7 +31,7 @@ describe('ResourcePage', () => {
   });
 
   test('Details tab renders', async () => {
-    await setup('/Practitioner/123/details');
+    await setup('/Practitioner/124/details');
     expect((await screen.findAllByText('Name'))[0]).toBeInTheDocument();
     expect(screen.getByText('Gender')).toBeInTheDocument();
   });
@@ -70,8 +51,8 @@ describe('ResourcePage', () => {
     });
 
     try {
-      await medplum.readResource('Practitioner', practitioner.id as string);
-      fail('Should have thrown');
+      await medplum.readResource('Practitioner', practitioner.id);
+      expect.fail('Should have thrown');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.id).toEqual('not-found');
@@ -79,12 +60,12 @@ describe('ResourcePage', () => {
   });
 
   test('History tab renders', async () => {
-    await setup('/Practitioner/123/history');
+    await setup('/Practitioner/124/history');
     expect(await screen.findByText('History')).toBeInTheDocument();
   });
 
   test('Blame tab renders', async () => {
-    await setup('/Practitioner/123/blame');
+    await setup('/Practitioner/124/blame');
     expect(await screen.findByText('Blame')).toBeInTheDocument();
   });
 
@@ -103,17 +84,21 @@ describe('ResourcePage', () => {
     expect(await screen.findByText('Timeline')).toBeInTheDocument();
   });
 
-  test('Questionnaire preview', async () => {
-    await setup('/Questionnaire/123/preview');
+  test('Questionnaire preview tab appears', async () => {
+    await setup('/Questionnaire/123');
     expect(await screen.findByText('Preview')).toBeInTheDocument();
+  });
 
-    window.alert = jest.fn();
-
-    await act(async () => {
-      fireEvent.click(screen.getByText('Submit'));
+  test('ValueSet preview tab appears', async () => {
+    const medplum = new MockClient();
+    const valueSet = await medplum.createResource<ValueSet>({
+      resourceType: 'ValueSet',
+      status: 'active',
+      url: 'http://example.com/valueset/test',
     });
 
-    expect(window.alert).toHaveBeenCalledWith('You submitted the preview');
+    await setup(`/ValueSet/${valueSet.id}`, medplum);
+    expect(await screen.findByText('Preview')).toBeInTheDocument();
   });
 
   test('Questionnaire bots -- create only (default)', async () => {
@@ -127,11 +112,11 @@ describe('ResourcePage', () => {
     await setup('/Questionnaire/123/bots', medplum);
     expect(await screen.findByText('Connect to bot')).toBeInTheDocument();
 
-    const createResourceSpy = jest.spyOn(medplum, 'createResource');
+    const createResourceSpy = vi.spyOn(medplum, 'createResource');
 
     // Select "Test Bot" in the bot input field
 
-    const input = screen.getByRole('searchbox') as HTMLInputElement;
+    const input = screen.getByRole('searchbox');
 
     // Enter "Test"
     await act(async () => {
@@ -140,7 +125,7 @@ describe('ResourcePage', () => {
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
 
     // Press the down arrow
@@ -185,12 +170,12 @@ describe('ResourcePage', () => {
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
   });
 
@@ -206,11 +191,11 @@ describe('ResourcePage', () => {
     await setup('/Questionnaire/123/bots', medplum);
     expect(await screen.findByText('Connect to bot')).toBeInTheDocument();
 
-    const createResourceSpy = jest.spyOn(medplum, 'createResource');
+    const createResourceSpy = vi.spyOn(medplum, 'createResource');
 
     // Select "Test Bot" in the bot input field
 
-    const input = screen.getByRole('searchbox') as HTMLInputElement;
+    const input = screen.getByRole('searchbox');
 
     // Now let's create a subscription without any extension (fires for all interactions)
     // Select "Test Bot" in the bot input field
@@ -222,7 +207,7 @@ describe('ResourcePage', () => {
 
     // Wait for the drop down
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
 
     // Press the down arrow
@@ -240,14 +225,14 @@ describe('ResourcePage', () => {
     });
 
     // We have to disable fake timers for the `selectOptions` to work
-    jest.useRealTimers();
+    vi.useRealTimers();
 
     await act(async () => {
       // Find the dropdown for interaction trigger
       await user.selectOptions(interactionDropdown, ['All Interactions']);
     });
 
-    jest.useFakeTimers();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
 
     // Click on "Connect"
     await act(async () => {
@@ -331,12 +316,12 @@ describe('ResourcePage', () => {
   });
 
   test('Left click on tab', async () => {
-    window.open = jest.fn();
+    window.open = vi.fn();
 
-    await setup('/Practitioner/123/details');
+    await setup('/Practitioner/124/details');
 
     await act(async () => {
-      fireEvent.click(screen.getByText('History'));
+      fireEvent.click(screen.getByRole('tab', { name: 'History' }));
     });
 
     // Change the tab

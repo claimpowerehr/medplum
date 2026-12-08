@@ -67,7 +67,7 @@ See our guide on [Project vs Server Scoped Users](/docs/user-management/project-
 
 ### Profiles
 
-_Within_ each project, a project member is represented by a specific FHIR resource, known as their **profile**. The `ProjectMembership.profile` element links the [` ProjectMembership`](/docs/api/fhir/medplum/projectmembership) to the profile resource.
+_Within_ each project, a project member is represented by a specific FHIR resource, known as their **profile**. The `ProjectMembership.profile` element links the [`ProjectMembership`](/docs/api/fhir/medplum/projectmembership) to the profile resource.
 
 A user's profile can be one of the three resource types in the table below. Incorporating the resources in the table below into ProjectMembership enable sophisticated access controls, as [Access Policies](/docs/access/access-policies) can access the profile of the current user ([read more](/docs/access/access-policies#patient-access))
 
@@ -90,7 +90,7 @@ There are several `ProjectMembership.profile` resources that are related to prog
 
 The simplest way to create a project is to visit https://app.medplum.com/register and fill out the new project registration form.
 
-:::caution Note
+:::caution[Note]
 
 If you are self-hosting, replace `app.medplum.com` with `app.your-base-url.com`
 
@@ -100,7 +100,7 @@ If you are self-hosting, replace `app.medplum.com` with `app.your-base-url.com`
 
 To create a new `Project` resource via the API, you will need to create a `ClientApplication` with super admin privileges.
 
-:::warning
+:::warning[]
 
 Super admin features can cause unrepairable damage. We highly recommend adding an [Access Policy](/docs/access/access-policies) to this `ClientApplication` to reduce it's privileges.
 
@@ -161,17 +161,28 @@ Only administrators can invite users, and can do so on the [Invite](https://app.
 3. Create a ProjectMembership that links User, ProfileResource and access policy
 4. (Optional) send an email invite user
 
-:::danger Note
+:::danger[Note]
 
 Do not delete [`Patient`](/docs/api/fhir/resources/patient), [`Practitioner`](/docs/api/fhir/resources/practitioner) or [`RelatedPerson`](/docs/api/fhir/resources/relatedperson) resources that belong to [`ProjectMemberships`](/docs/api/fhir/medplum/projectmembership). This will cause the login to be non-functional. Do not edit or change the [`ProjectMembership`](/docs/api/fhir/medplum/projectmembership) resources directly. If you do delete one of these resources, you will need to register a new project.
 
 :::
 
+### Deactivating Memberships
+
+To deactivate a user's access to a project without deleting their membership, you can update the `ProjectMembership` resource and set the `active` property to `false`.
+
+This is the preferred method for removing user access for several reasons:
+
+- **Immediate Effect**: The user's access is immediately revoked.
+- **Audit Trail**: The membership record is preserved, maintaining the history of the user's access.
+- **Clean Data**: It avoids the need to delete and recreate memberships if access needs to be restored later.
+- **Cache Consistency**: Deleting memberships can sometimes cause caching issues or "bursts" of deleted resource events. Deactivation is a cleaner state change.
+
 ### Removing Memberships
 
 To remove users from the existing project navigate to your [Project settings](https://app.medplum.com/admin/project) and to the Users and Patient tabs respectively. Click on a specific users or patients and click **Remove User**.
 
-We highly recommend leaving the associated FHIR resource (Patient, Practitioner, etc.) in place for audibility, record keeping and in case the membership needs to be reconstructed for some reason.
+We highly recommend leaving the associated FHIR resource (Patient, Practitioner, etc.) in place for auditability, record keeping and in case the membership needs to be reconstructed for some reason.
 
 ### Searching for Project Members
 
@@ -269,7 +280,7 @@ Check the box under the `Admin` label, and then save the user. This user will no
 
 ![Promote To Admin](promote-to-admin.png)
 
-To _invite_ a user as an admin in the app, please see the [Invite a User docs](https://www.medplum.com/docs/app/invite).
+To _invite_ a user as an admin in the app, please see the [Invite a User docs](/docs/app/invite).
 
 Promoting a user to admin can also be done programmatically. To do so, you will need to update the user's `ProjectMembership`.
 
@@ -341,7 +352,7 @@ For more information, see the [`/invite` endpoint API docs](/docs/api/project-ad
 
 See [Access Control](/docs/access/access-policies) for more details.
 
-:::caution
+:::caution[]
 
 Creating Practitioners via API is an advanced scenario and should be done with extreme caution. If you are planning to do programmatic creation of Practitioners, we highly recommend trying it in a test environment first and ensuring that the logins and associated access controls behave as expected.
 
@@ -372,4 +383,4 @@ There are four major stages in the login flow: **Domain**, **Credentials**, **Pr
 - [Medplum resources](./api/fhir/medplum) related to authentication and authorization
 - [User registration](https://storybook.medplum.com/?path=/docs/medplum-registerform--basic) react component
 - [Sign in form](https://storybook.medplum.com/?path=/docs/medplum-signinform--basic) react component
-- [Auth Features and Fixes](https://github.com/medplum/medplum/pulls?q=is%3Apr+label%3Aauth) on Github
+- [Auth Features and Fixes](https://github.com/medplum/medplum/pulls?q=is%3Apr+label%3Aauth) on GitHub

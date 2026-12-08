@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import { getReferenceString } from '@medplum/core';
-import type { AsyncJob, Binary, Bundle, Parameters, Project, Resource } from '@medplum/fhirtypes';
+import type { AsyncJob, Binary, Parameters, ParametersParameter, Project, Resource } from '@medplum/fhirtypes';
+import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { getBinaryStorage } from '../../../storage/loader';
 import type { Repository } from '../../repo';
-import { getSystemRepo } from '../../repo';
 
 const NDJSON_CONTENT_TYPE = 'application/fhir+ndjson';
 
@@ -23,8 +23,12 @@ class BulkFileWriter {
     this.writerPromise = getBinaryStorage().writeBinary(binary, filename, NDJSON_CONTENT_TYPE, this.stream);
   }
 
-  write(resource: Resource): void {
-    this.stream.write(JSON.stringify(resource) + '\n');
+  async write(resource: Resource): Promise<void> {
+    const data = JSON.stringify(resource) + '\n';
+    // Handle backpressure - if write buffer is full, wait for drain
+    if (!this.stream.write(data)) {
+      await once(this.stream, 'drain');
+    }
   }
 
   close(): Promise<void> {
@@ -37,18 +41,30 @@ export class BulkExporter {
   readonly repo: Repository;
   private resource: WithId<AsyncJob> | undefined;
   readonly writers: Record<string, BulkFileWriter> = {};
-  readonly resourceSet = new Set<string>();
+  readonly resourceSets = new Map<string, Set<string>>();
 
-  constructor(repo: Repository) {
+  constructor(repo: Repository, resource?: WithId<AsyncJob>) {
     this.repo = repo;
+    this.resource = resource;
   }
 
   async start(url: string): Promise<WithId<AsyncJob>> {
-    this.resource = await this.repo.createResource<AsyncJob>({
+    // $export is a read operation, but it creates an AsyncJob to track itself. That write must
+    // not require the caller to have write access -- a read-only scope (e.g. system/*.read) is
+    // sufficient -- so create it with the system repo. Replicate the scoping the caller's own
+    // repo would have applied: their project (so they can read it back) and their access-policy
+    // compartment as the account (so a policy that filters AsyncJob by _compartment still
+    // matches it -- the poll in job.ts / bulkdata.ts reads through the caller's repo).
+    const accountCompartment = this.repo.effectiveAccessPolicy()?.compartment;
+    this.resource = await this.repo.getSystemRepo().createResource<AsyncJob>({
       resourceType: 'AsyncJob',
       status: 'active',
       request: url,
       requestTime: new Date().toISOString(),
+      meta: {
+        project: this.repo.currentProject()?.id,
+        accounts: accountCompartment ? [accountCompartment] : undefined,
+      },
     });
     return this.resource;
   }
@@ -56,9 +72,25 @@ export class BulkExporter {
   async getWriter(resourceType: string): Promise<BulkFileWriter> {
     let writer = this.writers[resourceType];
     if (!writer) {
-      const binary = await this.repo.createResource<Binary>({
+      if (!this.resource) {
+        throw new Error('Export must be started before writing output');
+      }
+      // Like the AsyncJob, the output Binary is bookkeeping for a read operation, so create it
+      // with the system repo (scoped to the caller's project + account compartment so they can
+      // presign/download it). The exported data was already access-checked when read.
+      const accountCompartment = this.repo.effectiveAccessPolicy()?.compartment;
+      const binary = await this.repo.getSystemRepo().createResource<Binary>({
         resourceType: 'Binary',
         contentType: NDJSON_CONTENT_TYPE,
+        // Bind export output Binary authorization to the export job context.
+        // Binary read/presign paths must be able to read this reference.
+        securityContext: {
+          reference: getReferenceString(this.resource),
+        },
+        meta: {
+          project: this.repo.currentProject()?.id,
+          accounts: accountCompartment ? [accountCompartment] : undefined,
+        },
       });
       writer = new BulkFileWriter(binary);
       this.writers[resourceType] = writer;
@@ -66,61 +98,83 @@ export class BulkExporter {
     return writer;
   }
 
-  async writeBundle(bundle: Bundle<WithId<Resource>>): Promise<void> {
-    if (bundle.entry) {
-      for (const entry of bundle.entry) {
-        if (entry.resource) {
-          await this.writeResource(entry.resource);
-        }
-      }
+  async closeWriter(resourceType: string): Promise<void> {
+    const writer = this.writers[resourceType];
+    if (writer) {
+      await writer.close();
+      // Keep reference for formatOutput(), but free the stream resources
+    }
+
+    // Clear tracking for this resource type to free memory
+    this.resourceSets.delete(resourceType);
+  }
+
+  async writeResource(resource: WithId<Resource>, options?: { skipDedupe?: boolean }): Promise<void> {
+    const resourceType = resource.resourceType;
+    if (options?.skipDedupe) {
+      const writer = await this.getWriter(resourceType);
+      await writer.write(resource);
+      return;
+    }
+
+    let exportedIds = this.resourceSets.get(resourceType);
+    if (!exportedIds) {
+      exportedIds = new Set<string>();
+      this.resourceSets.set(resourceType, exportedIds);
+    }
+
+    if (!exportedIds.has(resource.id)) {
+      const writer = await this.getWriter(resourceType);
+      await writer.write(resource);
+      exportedIds.add(resource.id);
     }
   }
 
-  async writeResource(resource: WithId<Resource>): Promise<void> {
-    const ref = getReferenceString(resource);
-    if (!this.resourceSet.has(ref)) {
-      const writer = await this.getWriter(resource.resourceType);
-      writer.write(resource);
-      this.resourceSet.add(ref);
-    }
-  }
-
-  async close(project: Project): Promise<AsyncJob> {
+  async close(project: Project, parameters: ParametersParameter[] = []): Promise<AsyncJob> {
     if (!this.resource) {
-      throw new Error('Export muse be started before calling close()');
+      throw new Error('Export must be started before calling close()');
     }
 
     for (const writer of Object.values(this.writers)) {
       await writer.close();
     }
 
+    // Clear remaining tracked resources to free memory immediately
+    this.resourceSets.clear();
+
     // Update the AsyncJob
-    const systemRepo = getSystemRepo();
+    const systemRepo = this.repo.getSystemRepo();
     const asyncJob = await systemRepo.readResource<AsyncJob>('AsyncJob', this.resource.id);
     if (asyncJob.status !== 'cancelled') {
       return systemRepo.updateResource<AsyncJob>({
         ...this.resource,
         meta: {
           project: project.id,
+          // Preserve the account compartment assigned at start() so a caller whose access
+          // policy filters AsyncJob by _compartment can still read the completed job.
+          accounts: this.resource.meta?.accounts,
         },
         status: 'completed',
         transactionTime: new Date().toISOString(),
-        output: this.formatOutput(),
+        output: this.formatOutput(parameters),
       });
     }
     return this.resource;
   }
 
-  formatOutput(): Parameters {
+  formatOutput(parameters: ParametersParameter[]): Parameters {
     return {
       resourceType: 'Parameters',
-      parameter: Object.entries(this.writers).map(([resourceType, writer]) => ({
-        name: 'output',
-        part: [
-          { name: 'type', valueCode: resourceType },
-          { name: 'url', valueUri: getReferenceString(writer.binary) },
-        ],
-      })),
+      parameter: [
+        ...parameters,
+        ...Object.entries(this.writers).map(([resourceType, writer]) => ({
+          name: 'output',
+          part: [
+            { name: 'type', valueCode: resourceType },
+            { name: 'url', valueUri: getReferenceString(writer.binary) },
+          ],
+        })),
+      ],
     };
   }
 }

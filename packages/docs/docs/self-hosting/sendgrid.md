@@ -6,11 +6,11 @@ sidebar_position: 1100
 
 This page describes how to use [SendGrid](https://app.sendgrid.com/) as an [SMTP Relay](https://sendgrid.com/blog/smtp-relay-service-basics/) to send emails from Medplum.
 
-:::note
+:::note[]
 
-SMTP email is only available when self-hosting Medplum.
+This page covers server-level SMTP configuration for self-hosted Medplum. Project admins can configure their own outbound SMTP provider in both hosted and self-hosted environments; see [Project SMTP](/docs/user-management/project-smtp) for instructions.
 
-Medplum's hosted environment uses [Amazon Simple Email Service (SES)](https://aws.amazon.com/ses/). Amazon SES is the default Medplum email provider.
+Medplum's hosted environment uses [Amazon Simple Email Service (SES)](https://aws.amazon.com/ses/) by default unless project SMTP is configured.
 
 :::
 
@@ -49,7 +49,7 @@ Add a new `smtp` section for the SendGrid SMTP settings. Use your API key as the
 
 Once your configuration settings are saved, restart the Medplum server. All subsequent emails will be sent via SendGrid SMTP Relay. For example, you can [invite a new user](/docs/app/invite) or reset your password to send a new email.
 
-:::tip
+:::tip[]
 
 If your SendGrid account is new, email delivery may be slow for the first 24 hours.
 

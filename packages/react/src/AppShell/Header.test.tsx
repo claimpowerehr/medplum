@@ -2,46 +2,83 @@
 // SPDX-License-Identifier: Apache-2.0
 import { AppShell as MantineAppShell } from '@mantine/core';
 import { locationUtils } from '@medplum/core';
-import { MockClient } from '@medplum/mock';
+import { MockClient, TestProject } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
-import { MemoryRouter } from 'react-router';
 import { Logo } from '../Logo/Logo';
-import { act, fireEvent, render, screen } from '../test-utils/render';
+import { act, fireEvent, render, screen, within } from '../test-utils/render';
 import { Header } from './Header';
 
 const medplum = new MockClient();
-const navigateMock = jest.fn();
-const closeMock = jest.fn();
+const navigateMock = vi.fn();
+const closeMock = vi.fn();
 
-async function setup(initialUrl = '/'): Promise<void> {
+async function setup(client?: MockClient): Promise<void> {
   await act(async () => {
     render(
-      <MemoryRouter initialEntries={[initialUrl]} initialIndex={0}>
-        <MedplumProvider medplum={medplum} navigate={navigateMock}>
-          <MantineAppShell>
-            <Header logo={<Logo size={24} />} version="test.version" navbarToggle={closeMock} />
-          </MantineAppShell>
-        </MedplumProvider>
-      </MemoryRouter>
+      <MedplumProvider medplum={client ?? medplum} navigate={navigateMock}>
+        <MantineAppShell>
+          <Header logo={<Logo size={24} />} version="test.version" navbarToggle={closeMock} />
+        </MantineAppShell>
+      </MedplumProvider>
     );
   });
 }
 
 describe('Header', () => {
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers();
     navigateMock.mockClear();
     closeMock.mockClear();
   });
 
   afterEach(async () => {
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      vi.runOnlyPendingTimers();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
+    window.localStorage.clear();
   });
 
   test('Renders', async () => {
+    await setup();
+    expect(screen.getByText('Alice Smith')).toBeInTheDocument();
+  });
+
+  test('Renders active project name', async () => {
+    // Simulate state where `auth/me` has not finished and so the explicit
+    // project resource has not loaded. In that case, we read the active project
+    // name from localStorage via `getActiveLogin()`
+    const medplum = new MockClient({ project: null });
+    window.localStorage.setItem(
+      'activeLogin',
+      JSON.stringify({
+        accessToken: 'abc',
+        refreshToken: 'xyz',
+        profile: {
+          reference: 'Practitioner/124',
+          display: 'Alice Smith',
+        },
+        project: {
+          reference: 'Project/456',
+          display: 'My Project',
+        },
+      })
+    );
+
+    await setup(medplum);
+    expect(screen.getByText('My Project')).toBeInTheDocument();
+
+    // Simulate auth loading completing. The displayed active project name
+    // should now use the value from that result. These will usually match,
+    // but could differ if the project has been renamed since the local
+    // storage was last written to.
+    await act(() => medplum.mock.setProject(TestProject));
+    expect(screen.getByText(TestProject.name)).toBeInTheDocument();
+
+    window.localStorage.removeItem('activeLogin');
+  });
+
+  test('Renders user name', async () => {
     await setup();
     expect(screen.getByText('Alice Smith')).toBeInTheDocument();
   });
@@ -65,7 +102,7 @@ describe('Header', () => {
   });
 
   test('Switch profile', async () => {
-    const reloadSpy = jest.spyOn(locationUtils, 'reload').mockImplementation(() => {});
+    const reloadSpy = vi.spyOn(locationUtils, 'reload').mockImplementation(() => {});
 
     window.localStorage.setItem(
       'activeLogin',
@@ -73,7 +110,7 @@ describe('Header', () => {
         accessToken: 'abc',
         refreshToken: 'xyz',
         profile: {
-          reference: 'Practitioner/123',
+          reference: 'Practitioner/124',
           display: 'Alice Smith',
         },
         project: {
@@ -89,7 +126,7 @@ describe('Header', () => {
           accessToken: 'abc',
           refreshToken: 'xyz',
           profile: {
-            reference: 'Practitioner/123',
+            reference: 'Practitioner/124',
             display: 'Alice Smith',
           },
           project: {
@@ -119,7 +156,7 @@ describe('Header', () => {
       fireEvent.click(screen.getByText('Alice Smith'));
     });
 
-    expect(await screen.findByText('My Project')).toBeInTheDocument();
+    expect((await screen.findAllByText('Project 123')).length).toBeGreaterThan(0);
     expect(await screen.findByText('My Other Project')).toBeInTheDocument();
 
     // Click on other project to switch
@@ -130,14 +167,53 @@ describe('Header', () => {
     expect(reloadSpy).toHaveBeenCalled();
   });
 
-  test('Add another account', async () => {
+  test('Scrolls extra projects and keeps account actions pinned', async () => {
+    window.localStorage.setItem(
+      'activeLogin',
+      JSON.stringify({
+        accessToken: 'abc',
+        refreshToken: 'xyz',
+        profile: { reference: 'Practitioner/124', display: 'Alice Smith' },
+        project: { reference: 'Project/456', display: 'My Project' },
+      })
+    );
+    window.localStorage.setItem(
+      'logins',
+      JSON.stringify([
+        {
+          accessToken: 'abc',
+          refreshToken: 'xyz',
+          profile: { reference: 'Practitioner/124', display: 'Alice Smith' },
+          project: { reference: 'Project/456', display: 'My Project' },
+        },
+        ...Array.from({ length: 12 }, (_, index) => ({
+          accessToken: `token-${index}`,
+          refreshToken: `refresh-${index}`,
+          profile: { reference: 'Practitioner/124', display: 'Alice Smith' },
+          project: { reference: `Project/stacked-${index}`, display: `Stacked Project ${index}` },
+        })),
+      ])
+    );
+
     await setup();
     await openMenu();
 
-    expect(screen.getByText('Add another account')).toBeInTheDocument();
+    const projectList = screen.getByRole('group', { name: 'Projects', hidden: true });
+    expect(within(projectList).getByText('Stacked Project 0')).toBeInTheDocument();
+    expect(within(projectList).getByText('Stacked Project 11')).toBeInTheDocument();
+    expect(within(projectList).queryByText('Sign out')).not.toBeInTheDocument();
+    expect(within(projectList).queryByText('Switch to another project')).not.toBeInTheDocument();
+    expect(screen.getByText('Sign out')).toBeInTheDocument();
+  });
+
+  test('Switch to another project', async () => {
+    await setup();
+    await openMenu();
+
+    expect(screen.getByText('Switch to another project')).toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByText('Add another account'));
+      fireEvent.click(screen.getByText('Switch to another project'));
     });
 
     expect(navigateMock).toHaveBeenCalledWith('/signin');
@@ -153,7 +229,7 @@ describe('Header', () => {
       fireEvent.click(screen.getByText('Account settings'));
     });
 
-    expect(navigateMock).toHaveBeenCalledWith('/Practitioner/123');
+    expect(navigateMock).toHaveBeenCalledWith('/Practitioner/124');
   });
 
   test('Sign out', async () => {
@@ -183,6 +259,20 @@ describe('Header', () => {
     const html = document.querySelector('html');
     expect(html).toHaveAttribute('data-mantine-color-scheme', 'dark');
   });
+
+  test('Layout version toggle reloads', async () => {
+    const reloadSpy = vi.spyOn(locationUtils, 'reload').mockImplementation(() => {});
+    await setup();
+    await openMenu();
+
+    const layoutControl = screen.getByLabelText('App shell layout version');
+    await act(async () => {
+      fireEvent.click(within(layoutControl).getByText('v2'));
+    });
+
+    expect(localStorage['appShellLayoutVersion']).toBe('v2');
+    expect(reloadSpy).toHaveBeenCalled();
+  });
 });
 
 function isMenuOpen(): boolean {
@@ -192,7 +282,7 @@ function isMenuOpen(): boolean {
 async function openMenu(): Promise<void> {
   if (!isMenuOpen()) {
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Alice Smith Alice Smith' }));
+      fireEvent.click(screen.getByRole('button', { name: 'User menu' }));
     });
 
     await screen.findByText('Sign out');

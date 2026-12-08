@@ -1,95 +1,90 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type {
-  BackgroundJobInteraction,
-  Filter,
-  SearchParameterDetails,
-  SearchRequest,
-  TypedValue,
-  WithId,
-} from '@medplum/core';
+import type { BackgroundJobInteraction, FhirPathPatch, Filter, Operation, SearchRequest, WithId } from '@medplum/core';
 import {
   AccessPolicyInteraction,
   accessPolicySupportsInteraction,
   allOk,
+  append,
   badRequest,
-  convertToSearchableDates,
-  convertToSearchableNumbers,
-  convertToSearchableQuantities,
-  convertToSearchableReferences,
-  convertToSearchableStrings,
-  convertToSearchableTokens,
-  convertToSearchableUris,
-  createReference,
   deepClone,
   deepEquals,
   DEFAULT_MAX_SEARCH_COUNT,
+  EMPTY,
   evalFhirPathTyped,
   extractAccountReferences,
-  flatMapFilter,
+  fhirpathPatchTypedValue,
   forbidden,
   formatSearchQuery,
-  getReferenceString,
   getStatus,
   gone,
   isGone,
   isNotFound,
-  isObject,
   isOk,
   isResource,
+  isResourceType,
   isResourceWithId,
   isUUID,
   normalizeErrorString,
   normalizeOperationOutcome,
   notFound,
   OperationOutcomeError,
-  Operator,
   parseReference,
   parseSearchRequest,
   preconditionFailed,
-  PropertyType,
+  projectAdminResourceTypes,
   protectedResourceTypes,
   readInteractions,
   resolveId,
   satisfiedAccessPolicy,
-  SearchParameterType,
-  serverError,
   sleep,
   stringify,
-  toPeriod,
   toTypedValue,
-  validateResource,
   validateResourceType,
 } from '@medplum/core';
-import type { CreateResourceOptions, ReadHistoryOptions, UpdateResourceOptions } from '@medplum/fhir-router';
+import type {
+  CreateResourceOptions,
+  DeleteResourceOptions,
+  ReadHistoryOptions,
+  UpdateResourceOptions,
+} from '@medplum/fhir-router';
 import { FhirRepository, RepositoryMode } from '@medplum/fhir-router';
 import type {
   AccessPolicy,
   AccessPolicyResource,
+  AuditEvent,
+  AuditEventEntityDetail,
   Binary,
   Bundle,
   BundleEntry,
   Meta,
+  OperationDefinition,
+  OperationDefinitionParameter,
   OperationOutcome,
+  Parameters,
   Project,
   Reference,
   Resource,
   ResourceType,
-  SearchParameter,
-  StructureDefinition,
 } from '@medplum/fhirtypes';
+import assert from 'node:assert';
+import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
-import type { Pool, PoolClient } from 'pg';
-import type { Operation } from 'rfc6902';
-import { v4 } from 'uuid';
+import type { QueryResult, QueryResultRow } from 'pg';
 import { getConfig } from '../config/loader';
-import { syntheticR4Project, systemResourceProjectId } from '../constants';
+import { syntheticR4Project } from '../constants';
 import { AuthenticatedRequestContext, tryGetRequestContext } from '../context';
-import { DatabaseMode, getDatabasePool } from '../database';
+import { DatabaseMode } from '../database';
 import { getLogger } from '../logger';
 import { incrementCounter, recordHistogramValue } from '../otel/otel';
-import { getRedis } from '../redis';
-import { getBinaryStorage } from '../storage/loader';
+import {
+  cleanupUserSubs,
+  getUserActiveWebSocketSubscriptionCount,
+  removeActiveSubscriptions,
+  removeUserActiveWebSocketSubscriptions,
+} from '../pubsub';
+import { getBinaryStorageKey } from '../storage/base';
+import { deleteBinaryStorageObjects, getBinaryStorage } from '../storage/loader';
 import type { AuditEventSubtype } from '../util/auditevent';
 import {
   AuditEventOutcome,
@@ -97,135 +92,76 @@ import {
   CreateInteraction,
   DeleteInteraction,
   HistoryInteraction,
+  isReadOnlyAction,
   logAuditEvent,
   PatchInteraction,
   ReadInteraction,
   RestfulOperationType,
   SearchInteraction,
+  searchResultsDetail,
   UpdateInteraction,
   VreadInteraction,
 } from '../util/auditevent';
 import { patchObject } from '../util/patch';
 import { addBackgroundJobs } from '../workers';
 import { addSubscriptionJobs } from '../workers/subscription';
-import type { FhirRateLimiter } from './fhirquota';
-import { validateResourceWithJsonSchema } from './jsonschema';
-import type { HumanNameResource } from './lookups/humanname';
-import { getHumanNameSortValue } from './lookups/humanname';
-import { getStandardAndDerivedSearchParameters } from './lookups/util';
-import { clamp } from './operations/utils/parameters';
+import { checkWebSocketSubscriptionLimit } from '../ws/subscriptions';
+import { FhirQuotaCost } from './fhirquota';
+import { clamp, makeOperationDefinitionParameter, parseParametersFromDefinitions } from './operations/utils/parameters';
 import { getPatients } from './patient';
 import { preCommitValidation } from './precommit';
-import { replaceConditionalReferences, validateResourceReferences } from './references';
+import { getResourceTypesFromReferences, replaceConditionalReferences, validateResourceReferences } from './references';
+import type {
+  ExecuteSqlOptions,
+  RepositoryAccessOptions,
+  ResourceTypeInput,
+  TransactionSqlOptions,
+} from './repository/access-tracker';
+import { normalizeResourceTypes, repoAccess } from './repository/access-tracker';
+import { removeField } from './repository/field-utils';
+import { removeCachedProfile } from './repository/profile-cache';
+import type {
+  ConnectionScope,
+  RepositoryConnection,
+  StatementTimeoutOptions,
+} from './repository/repository-connection';
+import type { ConnectionEntry } from './repository/repository-connections';
+import { RepositoryConnections } from './repository/repository-connections';
+import type { RepositoryContext } from './repository/repository-context';
+import type { CacheEntry } from './repository/resource-cache';
+import {
+  deleteResourceCacheEntries,
+  deleteResourceCacheEntry,
+  getResourceCacheEntries,
+  getResourceCacheEntry,
+  setResourceCacheEntry,
+} from './repository/resource-cache';
+import type { HistoryRow } from './repository/row-builder';
+import {
+  buildDeletedResourceRow,
+  buildDeleteHistoryContent,
+  buildExpungedHistoryContent,
+  buildResourceRow,
+  parseHistoryContent,
+} from './repository/row-builder';
+import { validateRepositoryResource } from './repository/validation';
 import type { ResourceCap } from './resource-cap';
 import { getFullUrl } from './response';
 import { rewriteAttachments, RewriteMode } from './rewrite';
 import type { SearchOptions } from './search';
 import { buildSearchExpression, searchByReferenceImpl, searchImpl } from './search';
-import type { ColumnSearchParameterImplementation } from './searchparameter';
-import { getSearchParameterImplementation, lookupTables } from './searchparameter';
-import type { Expression, TransactionIsolationLevel } from './sql';
+import { lookupTables } from './searchparameter';
+import type { ShardRouting } from './sharding';
 import {
-  Condition,
-  DeleteQuery,
-  Disjunction,
-  InsertQuery,
-  normalizeDatabaseError,
-  periodToRangeString,
-  PostgresError,
-  SelectQuery,
-} from './sql';
-import { buildTokenColumns } from './token-column';
-
-const defaultTransactionAttempts = 2;
-const defaultExpBackoffBaseDelayMs = 50;
-const retryableTransactionErrorCodes: string[] = [PostgresError.SerializationFailure];
-
-/**
- * The RepositoryContext interface defines standard metadata for repository actions.
- * In practice, there will be one Repository per HTTP request.
- * And the RepositoryContext represents the context of that request,
- * such as "who is the current user?" and "what is the current project?"
- */
-export interface RepositoryContext {
-  /**
-   * The current author reference.
-   * This should be a FHIR reference string (i.e., "resourceType/id").
-   * Where resource type is ClientApplication, Patient, Practitioner, etc.
-   * This value will be included in every resource as meta.author.
-   */
-  author: Reference;
-
-  /**
-   * Optional individual, device, or organization for whom the change was made.
-   * This value will be included in every resource as meta.onBehalfOf.
-   */
-  onBehalfOf?: Reference;
-
-  remoteAddress?: string;
-
-  /**
-   * Projects that the Repository is allowed to access.
-   * This should include the ID/UUID of the current project, but may also include other accessory Projects.
-   * If this is undefined, the current user is a server user (e.g. Super Admin)
-   * The usual case has two elements: the user's Project and the base R4 Project
-   * The user's "primary" Project will be the first element in the array (i.e. projects[0])
-   * This value will be included in every resource as meta.project.
-   */
-  projects?: WithId<Project>[];
-
-  /** Current Project of the authenticated user, or none for the system repository. */
-  currentProject?: WithId<Project>;
-
-  /**
-   * Optional compartment restriction.
-   * If the compartments array is provided,
-   * all queries will be restricted to those compartments.
-   */
-  accessPolicy?: AccessPolicy;
-
-  /**
-   * Optional flag for system administrators,
-   * which grants system-level access.
-   */
-  superAdmin?: boolean;
-
-  /**
-   * Optional flag for project administrators,
-   * which grants additional project-level access.
-   */
-  projectAdmin?: boolean;
-
-  /**
-   * Optional flag to validate resources in strict mode.
-   * Strict mode validates resources against StructureDefinition resources,
-   * which includes strict date validation, backbone elements, and more.
-   * Non-strict mode uses the official FHIR JSONSchema definition, which is
-   * significantly more relaxed.
-   */
-  strictMode?: boolean;
-
-  /**
-   * Optional flag to validate references on write operations.
-   * If enabled, the repository will check that all references are valid,
-   * and that the current user has access to the referenced resource.
-   */
-  checkReferencesOnWrite?: boolean;
-
-  /**
-   * Optional flag to include Medplum extended meta fields.
-   * Medplum tracks additional metadata for each resource, such as:
-   * 1) "author" - Reference to the last user who modified the resource.
-   * 2) "project" - Reference to the project that owns the resource.
-   * 3) "compartment" - References to all compartments the resource is in.
-   */
-  extendedMode?: boolean;
-}
-
-export interface CacheEntry<T extends Resource = Resource> {
-  resource: T;
-  projectId: string;
-}
+  getResourceTypeShardId,
+  GLOBAL_SHARD_ID,
+  normalizeShardId,
+  resolveShardId,
+  shardRoutingError,
+  TODO_SHARD_ID,
+} from './sharding';
+import type { Expression, PgQueryable } from './sql';
+import { Condition, DeleteQuery, Disjunction, InsertQuery, SelectQuery } from './sql';
 
 export interface InteractionOptions {
   verbose?: boolean;
@@ -244,21 +180,83 @@ export interface ProcessAllResourcesOptions {
   delayBetweenPagesMs?: number;
 }
 
+export type { ExecuteSqlOptions, TransactionSqlOptions } from './repository/access-tracker';
+
+/** The shardId and scope of the transaction a Repository is bound to. */
+type TransactionBinding = {
+  readonly shardId: string;
+  readonly scope: ConnectionScope;
+};
+
+function addSyntheticR4ProjectIfMissing(context: RepositoryContext): void {
+  if (context.projects && !context.projects.some((project) => project.id === syntheticR4Project.id)) {
+    // Repositories with a project scope can also see the synthetic R4 project,
+    // but repeated construction from the same context must not append duplicates.
+    context.projects.push(syntheticR4Project);
+  }
+}
+
+/**
+ * Returns the project IDs a caller may read for the given resource type.
+ *
+ * Linked projects are readable only when they export the resource type, and project admin
+ * resource types never cross a link at all.
+ * @param projects - Projects the caller may access; the first is the caller's own.
+ * @param resourceType - The resource type being read.
+ * @returns The permitted project IDs, or undefined if all projects are permitted.
+ */
+export function getPermittedProjectIds(
+  projects: WithId<Project>[] | undefined,
+  resourceType: string
+): string[] | undefined {
+  if (!projects?.length) {
+    // The caller is system-level, so all projects are permitted.
+    return undefined;
+  }
+
+  const projectIds = [projects[0].id]; // Always include the first project
+
+  if (resourceType !== 'Project' && projectAdminResourceTypes.includes(resourceType)) {
+    // If the resource type is a project admin resource, only include the current project (the first project)
+    return projectIds;
+  }
+
+  for (let i = 1; i < projects.length; i++) {
+    const project = projects[i];
+    if (
+      resourceType === 'Project' || // When searching for projects, include all projects
+      !project.exportedResourceType?.length || // Include projects that do not specify exported resource types
+      project.exportedResourceType?.includes(resourceType as ResourceType) // Include projects that export resourceType
+    ) {
+      projectIds.push(project.id);
+    }
+  }
+  return projectIds;
+}
+
 /**
  * The Repository class manages reading and writing to the FHIR repository.
  * It is a thin layer on top of the database.
  * Repository instances should be created per author and project.
  */
-export class Repository extends FhirRepository<PoolClient> implements Disposable {
+export class Repository extends FhirRepository implements Disposable {
   private readonly context: RepositoryContext;
-  private conn?: PoolClient;
-  private readonly disposable: boolean = true;
-  private transactionDepth = 0;
+  private readonly _normalizedShardId: string;
+  /**
+   * Whether this repository created the connection set and is responsible for disposing it. Several
+   * repositories can share one set, e.g. `getSystemRepo`, `withOverrideConfig`, and transaction-scoped
+   * repo;  exactly one must dispose it.
+   */
+  private readonly ownsConnections: boolean;
+  /** Connections this Repository routes operations across, keyed by normalized shard ID. Populated lazily. */
+  private readonly connections: RepositoryConnections;
+  /**
+   * The one shard this repository holds a transaction scope for, if any. A transaction cannot span
+   * databases, so there is never more than one. On every other shard the repository presents that
+   * connection's root scope.
+   */
+  private readonly transaction: TransactionBinding | undefined;
   private closed = false;
-  mode: RepositoryMode;
-
-  private preCommitCallbacks: (() => Promise<void>)[] = [];
-  private postCommitCallbacks: (() => Promise<void>)[] = [];
 
   /**
    * The version to be set on resources when they are inserted/updated into the database.
@@ -278,38 +276,249 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    *  9. 08/19/25 - Added search parameter `ServiceRequest-reason-code` (https://github.com/medplum/medplum/pull/7271)
    * 10. 08/27/25 - Added HumanName sort columns (https://github.com/medplum/medplum/pull/7304)
    * 11. 09/25/25 - Added ConceptMapping lookup table (https://github.com/medplum/medplum/pull/7469)
+   * 12. 12/01/25 - Added search param `Bot-cds-hook` (https://github.com/medplum/medplum/pull/7933)
+   * 13. 01/05/25 - Added search params: ActivityDefinition-code, Communication-priority, Communication-priority-order, ProjectMembership-active (https://github.com/medplum/medplum/pull/8160)
+   * 14. 04/14/26 - Added search params: ProjectMembership-admin, Practitioner-qualification-code (https://github.com/medplum/medplum/pull/8919)
+   *                and sort inline array columns (https://github.com/medplum/medplum/pull/8961)
+   * 15. 05/19/26 - Added range-column search strategy (https://github.com/medplum/medplum/pull/9159)
+   *                Project.features (https://github.com/medplum/medplum/pull/9049)
+   *                Login.preAuthorizedCodeHash (https://github.com/medplum/medplum/pull/9231)
+   *                Project.link (https://github.com/medplum/medplum/pull/9159)
+   * 16. 06/30/26 - Added search param: Provenance-activity (https://github.com/medplum/medplum/pull/9709)
+   * 17. 08/27/26 - Added search param: PractitionerRole-davinci-pdex-network
+   * 18. 09/23/26 - Added search param: Login-project (https://github.com/medplum/medplum/issues/10634)
+   * 19. 10/06/26 - Added search param: CoverageEligibilityRequest-coverage (https://github.com/medplum/medplum/issues/10814)
    */
-  static readonly VERSION: number = 11;
+  static readonly VERSION: number = 19;
 
-  constructor(context: RepositoryContext, conn?: PoolClient) {
+  /**
+   * Constructs a new Repository instance.
+   * @param context - The context of the repository.
+   * @param connections - (optional) An existing connection set to use, making this repository a
+   * facade over the same database sessions. When omitted, the repository creates and owns
+   * its own set.
+   * @param transaction - (optional) The shard and scope of a transaction this repository is
+   * bound to. Must be specified with `connections`, since the transaction belongs to one of
+   * its connections.
+   * @throws If a transaction is specified without connections, or if the transaction's shard does not exist in the connections.
+   */
+  constructor(context: RepositoryContext, connections?: RepositoryConnections, transaction?: TransactionBinding) {
     super();
+
+    if (context.projects?.length === 0) {
+      throw new Error('Repository context.projects must be undefined or have at least one project');
+    }
+    addSyntheticR4ProjectIfMissing(context);
     this.context = context;
-    this.context.projects?.push(syntheticR4Project);
+    if (context.routing.kind === 'global-only') {
+      this._normalizedShardId = normalizeShardId(GLOBAL_SHARD_ID);
+    } else {
+      this._normalizedShardId = normalizeShardId(context.routing.shardId);
+    }
+    this.ownsConnections = connections === undefined;
+    this.connections = connections ?? new RepositoryConnections();
+    // `transaction` is not validated for liveness here: it legitimately outlives its
+    // transaction (post-commit callbacks still carry it, facades like `getSystemRepo` inherit it after
+    // commit), and other connections in the set may be in transactions of their own. Usability is
+    // asserted at point of use instead — see {@link assertUsable}.
+    this.transaction = transaction;
     if (!this.context.author?.reference) {
       throw new Error('Invalid author reference');
     }
-
-    if (conn) {
-      this.conn = conn;
-      this.disposable = false;
-    }
-
-    // Default to writer mode
-    // In the future, as we do more testing and validation, we will explore defaulting to reader mode
-    // However, for now, we default to writer and only use reader mode for requests guaranteed not to have consistency risks
-    this.mode = RepositoryMode.WRITER;
   }
 
-  clone(): Repository {
-    return new Repository(this.context, this.conn);
+  get mode(): RepositoryMode {
+    return this.connections.mode;
+  }
+
+  /**
+   * The scope this repository must present to use a connection: the transaction scope when the
+   * transaction is on that connection's shard, otherwise the connection's root scope.
+   * @param entry - The connection entry being used.
+   * @returns The scope to present.
+   */
+  private scopeFor(entry: ConnectionEntry): ConnectionScope {
+    return this.transaction?.shardId === entry.connection.shardId ? this.transaction.scope : entry.rootScope;
+  }
+
+  /**
+   * Resolves which shard an operation belongs to and returns that shard's connection base on the
+   * resource types the operation touches.
+   * @param options - The access metadata
+   * @returns The connection entry and the scope to present to it.
+   * @throws If the operation cannot be routed to a single shard, specifies no resource types, or lands on
+   * a shard other than the one this repository's open transaction is bound to.
+   */
+  private connectionFor(options: RepositoryAccessOptions): { entry: ConnectionEntry; scope: ConnectionScope } {
+    const { source } = options;
+    const shardId = resolveShardId(this.context.routing, normalizeResourceTypes(options.resourceTypes), source);
+    this.assertShardReachable(shardId, source);
+    const entry = this.connections.entryFor(shardId, source);
+    return { entry, scope: this.scopeFor(entry) };
+  }
+
+  /**
+   * Throws if this repository holds a live transaction on a different shard. Only this
+   * repository's transaction binding is consulted. Other connections may have active
+   * transactions which are legal since separate databases are separate atomicity domains
+   * and do not constrain this repository.
+   * @param shardId - The shard the operation resolved to.
+   * @param source - (optional) The source of the operation, used for logging and debugging.
+   */
+  private assertShardReachable(shardId: string, source?: string): void {
+    if (!this.transaction || this.transaction.shardId === shardId) {
+      return;
+    }
+    // check liveness of the connection itself instead of inferring from the presence of this.transaction
+    // since `this.transaction` outlives the active phase of a transaction due to post-commit callbacks.
+    if (this.connections.peek(this.transaction.shardId)?.connection.isInTransaction()) {
+      throw shardRoutingError(
+        'Cannot use shard while a transaction is active on a different shard',
+        `Requested ${shardId}, active txn on ${this.transaction.shardId}${source ? ', source: ' + source : ''}`
+      );
+    }
+  }
+
+  /**
+   * Convenience method to create a new repository with the same context but a new connection.
+   * Since a cloned Repository doesn't share a connection, cloning is safe at any point of the
+   * Repository's life-cycle for out-of-band work, even after the Repository has been disposed.
+   * @param contextOverrides - Optional overrides for the RepositoryContext.
+   * @returns A new repository with the same context but a new connection.
+   */
+  clone(contextOverrides?: Partial<RepositoryContext>): Repository {
+    return new Repository({ ...this.context, ...contextOverrides });
+  }
+
+  /**
+   * Creates a repository with the same RepositoryContext and connection set as the current
+   * repository, bound to the provided transaction scope. The transaction must already be open on
+   * the named shard.
+   * @param shardId - The shard the transaction is open on.
+   * @param scope - The scope of the repository.
+   * @returns A repository with the same context as the current repository, but valid for the duration of the current transaction as well
+   * as post-commit callbacks.
+   */
+  private createTransactionScopedRepo(shardId: string, scope: ConnectionScope): this {
+    if (!this.connections.peek(shardId)?.connection.isInTransaction()) {
+      throw new Error('Not in transaction');
+    }
+    // use this.constructor to create the same concrete class, e.g. SystemRepository vs Repository, as this instance.
+    const RepositoryConstructor = this.constructor as new (
+      context: RepositoryContext,
+      connections?: RepositoryConnections,
+      transaction?: TransactionBinding
+    ) => this;
+    return new RepositoryConstructor(this.context, this.connections, { shardId, scope });
+  }
+
+  /**
+   * The normalized shardId this repository routes to for project-scoped resource types.
+   * @returns The shard ID.
+   */
+  get shardId(): string {
+    return this._normalizedShardId;
+  }
+
+  /**
+   * Use this when you need elevated privileges within request handling.
+   * This reuses the same DB connection, if one exists, to stay within the same transaction.
+   * @returns a SystemRepository for the same shard as this repository.
+   */
+  getSystemRepo(): SystemRepository {
+    this.assertUsable();
+    const contextDefaults: SystemRepositoryContextDefaults = {
+      skipBackgroundJobs: this.context.skipBackgroundJobs,
+    };
+
+    let systemRepo: SystemRepository;
+    if (this.connections.hasConnection()) {
+      systemRepo = createSystemRepository(this.context.routing, this.connections, this.transaction, contextDefaults);
+    } else {
+      systemRepo = createSystemRepository(this.context.routing, undefined, undefined, contextDefaults);
+    }
+    return systemRepo;
+  }
+
+  withOverrideConfig(config: Pick<RepositoryContext, 'extendedMode'>): Repository {
+    this.assertUsable();
+    let repo: Repository;
+    if (this.connections.hasConnection()) {
+      repo = new Repository({ ...this.context, ...config }, this.connections, this.transaction);
+    } else {
+      repo = new Repository({ ...this.context, ...config });
+    }
+    return repo;
   }
 
   setMode(mode: RepositoryMode): void {
-    this.mode = mode;
+    this.assertUsable();
+    this.connections.setMode(mode);
   }
 
-  private rateLimiter(): FhirRateLimiter | undefined {
-    return !this.isSuperAdmin() ? tryGetRequestContext()?.fhirRateLimiter : undefined;
+  async recordFhirQuota(points: number): Promise<void> {
+    this.assertUsable();
+    const ctx = tryGetRequestContext();
+    const limiter =
+      this.isSuperAdmin() || (ctx instanceof AuthenticatedRequestContext && ctx.isAsync)
+        ? undefined
+        : ctx?.fhirRateLimiter;
+    await limiter?.consume(points);
+  }
+
+  async sqlRead<R extends QueryResultRow = any>(
+    query: { execute(conn: PgQueryable): Promise<R[]> },
+    resourceTypes: ResourceTypeInput,
+    options?: { mode?: DatabaseMode; source?: string }
+  ): Promise<R[]> {
+    return this.executeSql(query, {
+      resourceTypes,
+      operation: 'read',
+      mode: options?.mode ?? DatabaseMode.READER,
+      source: options?.source,
+    });
+  }
+
+  async sqlWrite<R extends QueryResultRow = any>(
+    query: { execute(conn: PgQueryable): Promise<R[]> },
+    resourceTypes: ResourceTypeInput,
+    options?: { source?: string }
+  ): Promise<R[]> {
+    return this.executeSql(query, {
+      resourceTypes,
+      operation: 'write',
+      mode: DatabaseMode.WRITER,
+      source: options?.source,
+    });
+  }
+
+  async executeSql<R extends QueryResultRow = any>(
+    query: { execute(conn: PgQueryable): Promise<R[]> },
+    options: ExecuteSqlOptions
+  ): Promise<R[]> {
+    this.assertUsable();
+    return query.execute(this.getDatabaseClient(options));
+  }
+
+  async executeRawSql<R extends QueryResultRow = any>(
+    query: string,
+    params: any[] | undefined,
+    options: ExecuteSqlOptions
+  ): Promise<R[]> {
+    return this.executeSql(
+      {
+        execute: async (conn): Promise<R[]> => {
+          let result: QueryResult<R>;
+          if (params) {
+            result = await conn.query(query, params);
+          } else {
+            result = await conn.query(query);
+          }
+          return result.rows;
+        },
+      },
+      options
+    );
   }
 
   private resourceCap(): ResourceCap | undefined {
@@ -318,7 +527,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   currentProject(): WithId<Project> | undefined {
-    return this.context.currentProject;
+    return this.context.projects?.[0];
+  }
+
+  effectiveAccessPolicy(): Readonly<AccessPolicy> | undefined {
+    return this.context.accessPolicy;
   }
 
   /**
@@ -332,19 +545,21 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     if (!projectId) {
       return undefined;
     }
-    if (projectId === this.context.currentProject?.id) {
-      return this.context.currentProject;
+    if (projectId === this.currentProject()?.id) {
+      return this.currentProject();
     }
-    return getSystemRepo().readResource<Project>('Project', projectId);
+    return this.getSystemRepo().readResource<Project>('Project', projectId);
   }
 
   async createResource<T extends Resource>(resource: T, options?: CreateResourceOptions): Promise<WithId<T>> {
-    await this.rateLimiter()?.recordWrite();
+    await this.recordFhirQuota(FhirQuotaCost.WRITE);
     await this.resourceCap()?.created();
 
     if (options?.assignedId && resource.id && !this.context.superAdmin) {
       // NB: To be removed after proper client assigned ID support is added
-      const systemRepo = getSystemRepo();
+      const systemRepo = this.getSystemRepo();
+      // ensure writer so the existing read goes to the writer
+      systemRepo.setMode(RepositoryMode.WRITER);
       try {
         const existing = await systemRepo.readResourceImpl(resource.resourceType, resource.id);
         if (existing) {
@@ -381,7 +596,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   generateId(): string {
-    return v4();
+    return randomUUID();
   }
 
   async readResource<T extends Resource>(
@@ -389,7 +604,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     id: string,
     options?: ReadResourceOptions
   ): Promise<WithId<T>> {
-    await this.rateLimiter()?.recordRead();
+    await this.recordFhirQuota(FhirQuotaCost.READ);
 
     const startTime = Date.now();
     try {
@@ -432,7 +647,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       //   throw new OperationOutcomeError(notFound);
       // }
       if (this.canPerformInteraction(AccessPolicyInteraction.READ, cacheRecord.resource)) {
-        return cacheRecord.resource;
+        return this.authorizeBinarySecurityContext(cacheRecord.resource);
       }
     }
 
@@ -443,16 +658,18 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     return this.readResourceFromDatabase(resourceType, id);
   }
 
-  private async readResourceFromDatabase<T extends Resource>(resourceType: string, id: string): Promise<T> {
+  private async readResourceFromDatabase<T extends Resource>(resourceType: string, id: string): Promise<WithId<T>> {
     if (!isUUID(id)) {
       throw new OperationOutcomeError(notFound);
     }
 
+    validateResourceType(resourceType);
+
     const builder = new SelectQuery(resourceType).column('content').column('deleted').where('id', '=', id);
 
-    this.addSecurityFilters(builder, resourceType);
+    this.addSecurityFilters(builder, resourceType, AccessPolicyInteraction.READ);
 
-    const rows = await builder.execute(this.getDatabaseClient(DatabaseMode.READER));
+    const rows = await this.sqlRead<{ content: string; deleted: boolean }>(builder, resourceType as ResourceType);
     if (rows.length === 0) {
       throw new OperationOutcomeError(notFound);
     }
@@ -461,13 +678,28 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       throw new OperationOutcomeError(gone);
     }
 
-    const resource = JSON.parse(rows[0].content as string) as WithId<T>;
-    await this.setCacheEntry(resource);
+    const resource = JSON.parse(rows[0].content) as WithId<T>;
+
+    if (!this.inOwnTransaction()) {
+      // Only set cache entry if not in a transaction
+      await this.setCacheEntry(resource, { force: true });
+    }
+
+    return this.authorizeBinarySecurityContext(resource);
+  }
+
+  private async authorizeBinarySecurityContext<T extends Resource>(resource: T): Promise<T> {
+    if (resource.resourceType === 'Binary' && resource.securityContext && !this.isSuperAdmin()) {
+      if (resource.securityContext.reference?.startsWith('Binary/')) {
+        throw new OperationOutcomeError(notFound);
+      }
+      await this.readReference(resource.securityContext);
+    }
     return resource;
   }
 
-  async readReferences<T extends Resource>(references: Reference<T>[]): Promise<(WithId<T> | Error)[]> {
-    await this.rateLimiter()?.recordRead(references.length);
+  async readReferences<T extends Resource>(references: readonly Reference<T>[]): Promise<(WithId<T> | Error)[]> {
+    await this.recordFhirQuota(references.length * FhirQuotaCost.READ);
     const cacheEntries = await this.getCacheEntries(references);
     const result: (WithId<T> | Error)[] = new Array(references.length);
 
@@ -515,7 +747,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         if (!this.canPerformInteraction(AccessPolicyInteraction.READ, cacheEntry.resource)) {
           return new OperationOutcomeError(notFound);
         }
-        return cacheEntry.resource;
+        return await this.authorizeBinarySecurityContext(cacheEntry.resource);
       }
       return await this.readResourceFromDatabase(resourceType, id);
     } catch (err) {
@@ -527,15 +759,16 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         // Other errors should be treated as database errors
         throw err;
       }
-      throw new OperationOutcomeError(normalizeOperationOutcome(err), err);
+      throw new OperationOutcomeError(normalizeOperationOutcome(err), { cause: err });
     }
   }
 
   async readReference<T extends Resource>(reference: Reference<T>): Promise<WithId<T>> {
+    this.assertUsable();
     let parts: [T['resourceType'], string];
     try {
       parts = parseReference(reference);
-    } catch (_err) {
+    } catch {
       throw new OperationOutcomeError(badRequest('Invalid reference'));
     }
     return this.readResource(parts[0], parts[1]);
@@ -557,7 +790,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     id: string,
     options?: ReadHistoryOptions
   ): Promise<Bundle<T>> {
-    await this.rateLimiter()?.recordHistory();
+    await this.recordFhirQuota(FhirQuotaCost.HISTORY);
     const startTime = Date.now();
     try {
       let resource: T | undefined = undefined;
@@ -581,29 +814,39 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         }
       }
 
-      const rows = await new SelectQuery(resourceType + '_History')
-        .column('versionId')
-        .column('id')
-        .column('content')
-        .column('lastUpdated')
-        .where('id', '=', id)
-        .orderBy('lastUpdated', true)
-        .limit(clamp(0, options?.limit ?? 100, DEFAULT_MAX_SEARCH_COUNT))
-        .offset(Math.max(0, options?.offset ?? 0))
-        .execute(this.getDatabaseClient(DatabaseMode.READER));
+      const rows = await this.sqlRead<{
+        versionId: string;
+        id: string;
+        content?: string;
+        lastUpdated?: string;
+      }>(
+        new SelectQuery(resourceType + '_History')
+          .column('versionId')
+          .column('id')
+          .column('content')
+          .column('lastUpdated')
+          .where('id', '=', id)
+          .orderBy('lastUpdated', true)
+          .limit(clamp(0, options?.limit ?? 100, DEFAULT_MAX_SEARCH_COUNT))
+          .offset(Math.max(0, options?.offset ?? 0)),
+        resourceType,
+        { source: 'repo.readHistory' }
+      );
 
-      const countRows = await new SelectQuery(resourceType + '_History')
-        .raw('COUNT(*)::int AS "count"')
-        .where('id', '=', id)
-        .execute(this.getDatabaseClient(DatabaseMode.READER));
+      const countRows = await this.sqlRead<{ count: number }>(
+        new SelectQuery(resourceType + '_History').raw('COUNT(*)::int AS "count"').where('id', '=', id),
+        resourceType
+      );
 
-      const totalCount = countRows[0].count as number;
+      const totalCount = countRows[0].count;
 
       const entries: BundleEntry<T>[] = [];
 
       for (const row of rows) {
-        const resource = row.content ? this.removeHiddenFields(JSON.parse(row.content as string)) : undefined;
-        const outcome: OperationOutcome = row.content
+        const parsed = parseHistoryContent(row.content);
+        const isDeleted = parsed.meta?.deleted;
+        const resource = !isDeleted ? this.removeHiddenFields(parsed as T) : undefined;
+        const outcome: OperationOutcome = !isDeleted
           ? allOk
           : {
               resourceType: 'OperationOutcome',
@@ -621,8 +864,8 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         entries.push({
           fullUrl: getFullUrl(resourceType, row.id),
           request: {
-            method: 'GET',
-            url: `${resourceType}/${row.id}/_history/${row.versionId}`,
+            method: isDeleted ? 'DELETE' : 'GET',
+            url: isDeleted ? `${resourceType}/${row.id}` : `${resourceType}/${row.id}/_history/${row.versionId}`,
           },
           response: {
             status: getStatus(outcome).toString(),
@@ -650,8 +893,8 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     }
   }
 
-  async readVersion<T extends Resource>(resourceType: T['resourceType'], id: string, vid: string): Promise<T> {
-    await this.rateLimiter()?.recordRead();
+  async readVersion<T extends Resource>(resourceType: T['resourceType'], id: string, vid: string): Promise<WithId<T>> {
+    await this.recordFhirQuota(FhirQuotaCost.READ);
     const startTime = Date.now();
     const versionReference = { reference: `${resourceType}/${id}/_history/${vid}` };
     try {
@@ -670,17 +913,23 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         }
       }
 
-      const rows = await new SelectQuery(resourceType + '_History')
-        .column('content')
-        .where('id', '=', id)
-        .where('versionId', '=', vid)
-        .execute(this.getDatabaseClient(DatabaseMode.READER));
+      const rows = await this.sqlRead<{ content: string }>(
+        new SelectQuery(resourceType + '_History').column('content').where('id', '=', id).where('versionId', '=', vid),
+        resourceType,
+        { source: 'repo.readVersion' }
+      );
 
       if (rows.length === 0) {
         throw new OperationOutcomeError(notFound);
       }
 
-      const result = this.removeHiddenFields(JSON.parse(rows[0].content as string));
+      const parsed = parseHistoryContent(rows[0].content);
+      // FHIR vread of a delete version returns 410 Gone with no resource body.
+      if (parsed.meta?.deleted) {
+        throw new OperationOutcomeError(gone);
+      }
+
+      const result = (await this.authorizeBinarySecurityContext(this.removeHiddenFields(parsed as T))) as WithId<T>;
       const durationMs = Date.now() - startTime;
       this.logEvent(VreadInteraction, AuditEventOutcome.Success, undefined, { resource: versionReference, durationMs });
       return result;
@@ -692,14 +941,16 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   async updateResource<T extends Resource>(resource: T, options?: UpdateResourceOptions): Promise<WithId<T>> {
-    await this.rateLimiter()?.recordWrite();
+    await this.recordFhirQuota(FhirQuotaCost.WRITE);
 
     const startTime = Date.now();
     try {
       let result: WithId<T>;
       if (options?.ifMatch) {
         // Conditional update requires transaction
-        result = await this.withTransaction(() => this.updateResourceImpl(resource, false, options));
+        result = await this.withTransaction((txRepo) => txRepo.updateResourceImpl(resource, false, options), {
+          resourceTypes: resource.resourceType,
+        });
       } else {
         result = await this.updateResourceImpl(resource, false, options);
       }
@@ -739,27 +990,32 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     return resource;
   }
 
+  private validateBinarySecurityContext(resource: Resource): void {
+    if (resource.resourceType === 'Binary' && resource.securityContext?.reference?.startsWith('Binary/')) {
+      throw new OperationOutcomeError(badRequest('Binary.securityContext cannot reference another Binary'));
+    }
+  }
+
   private async updateResourceImpl<T extends Resource>(
     resource: T,
     create: boolean,
     options?: UpdateResourceOptions
   ): Promise<WithId<T>> {
+    // Promote before pre-commit validation and existing-resource reads.
+    this.setMode(RepositoryMode.WRITER);
     const interaction = create ? AccessPolicyInteraction.CREATE : AccessPolicyInteraction.UPDATE;
     let validatedResource = this.checkResourcePermissions(resource, interaction);
+    this.validateBinarySecurityContext(validatedResource);
     const { resourceType, id } = validatedResource;
 
-    const preCommitResult = await preCommitValidation(
-      this.context.author,
-      this.context.projects?.[0],
-      validatedResource,
-      'update'
-    );
+    const preCommitResult = await preCommitValidation(this, validatedResource, 'update');
 
     if (
       isResourceWithId(preCommitResult, validatedResource.resourceType) &&
       preCommitResult.id === validatedResource.id
     ) {
       validatedResource = this.checkResourcePermissions(preCommitResult, interaction);
+      this.validateBinarySecurityContext(validatedResource);
     }
 
     const existing = create ? undefined : await this.checkExistingResource<T>(resourceType, id);
@@ -774,17 +1030,22 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       }
     }
 
-    let updated = await rewriteAttachments(RewriteMode.REFERENCE, this, {
-      ...this.restoreReadonlyFields(validatedResource, existing),
-    });
+    // replaceConditionalReferences rewrites nested references in place, so it needs a resource
+    // that shares no structure with validatedResource or the cached existing resource.
+    let updated = await rewriteAttachments(
+      RewriteMode.REFERENCE,
+      this,
+      deepClone(this.restoreReadonlyFields(validatedResource, existing))
+    );
     updated = await replaceConditionalReferences(this, updated);
 
     const resultMeta: Meta = {
       ...updated.meta,
       versionId: this.generateId(),
       lastUpdated: this.getLastUpdated(existing, validatedResource),
-      author: this.getAuthor(validatedResource),
+      author: this.getAuthor(),
       onBehalfOf: this.context.onBehalfOf,
+      deleted: undefined,
     };
 
     const result = { ...updated, meta: resultMeta };
@@ -801,7 +1062,24 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     resultMeta.compartment = this.getCompartments(result);
 
     // Validate resource after all modifications and touchups above are done
-    await this.validateResource(result);
+    await validateRepositoryResource(this, result);
+    // If this is a Subscription resource we are creating, we want to make sure the user is not over their per-user limit
+    if (create && result.resourceType === 'Subscription' && result.channel?.type === 'websocket') {
+      const projectId = result.meta?.project;
+      const author = result.meta?.author?.reference;
+      if (!(projectId && author)) {
+        throw new OperationOutcomeError(badRequest('No project or author connected to the specified Subscription.'));
+      }
+      const project = await this.getProjectById(projectId);
+      assert(project);
+      try {
+        await checkWebSocketSubscriptionLimit(project, author);
+      } catch {
+        await cleanupUserSubs(author);
+        await checkWebSocketSubscriptionLimit(project, author);
+      }
+    }
+
     if (this.context.checkReferencesOnWrite) {
       await this.preCommit(async () => {
         await validateResourceReferences(this, result);
@@ -813,6 +1091,10 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       return existing;
     }
 
+    if (!existing) {
+      this.logPostMetadataFieldMatch(updated, result);
+    }
+
     if (!this.isResourceWriteable(existing, result, interaction)) {
       // Check after the update
       throw new OperationOutcomeError(forbidden);
@@ -820,10 +1102,12 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
     await this.handleStorage(result, create);
     await this.postCommit(async () => this.handleBinaryUpdate(existing, result));
-    await this.postCommit(async () => {
-      const project = await this.getProjectById(projectId);
-      await addBackgroundJobs(result, existing, { project, interaction });
-    });
+    if (!this.context.skipBackgroundJobs) {
+      await this.postCommit(async () => {
+        const project = await this.getProjectById(projectId);
+        await addBackgroundJobs(result, existing, { project, interaction });
+      });
+    }
 
     const output = deepClone(result);
     return this.removeHiddenFields(output);
@@ -857,6 +1141,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     // Parse result.data as a base64 string
     const buffer = Buffer.from(resource.data as string, 'base64');
 
+    // base64 data should be limited in size
+    const maxBase64Bytes = getConfig().base64BinaryMaxBytes;
+    if (maxBase64Bytes && buffer.length > maxBase64Bytes) {
+      throw new OperationOutcomeError(badRequest(`base64Binary exceeds ${maxBase64Bytes} bytes`));
+    }
     // Convert buffer to a Readable stream
     const stream = new Readable({
       read() {
@@ -882,137 +1171,27 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     if (!this.isCacheOnly(resource)) {
       await this.writeToDatabase(resource, create);
     }
-    await this.setCacheEntry(resource);
+
+    // Skip writing AuditEvents to cache, since they are written in high volume but are seldom read by ID
+    if (resource.resourceType !== 'AuditEvent') {
+      await this.setCacheEntry(resource, { force: this.isCacheOnly(resource) });
+    } else if (!create) {
+      // Explicitly remove old AuditEvents from cache on update, to prevent stale reads from cache
+      await this.deleteCacheEntry(resource.resourceType, resource.id);
+    }
 
     // Handle special cases for resource caching
-    if (resource.resourceType === 'Subscription' && resource.channel?.type === 'websocket') {
-      const redis = getRedis();
-      const project = resource?.meta?.project;
-      if (!project) {
-        throw new OperationOutcomeError(serverError(new Error('No project connected to the specified Subscription.')));
-      }
-      // WebSocket Subscriptions are also cache-only, but also need to be added to a special cache key
-      await redis.sadd(`medplum:subscriptions:r4:project:${project}:active`, `Subscription/${resource.id}`);
+    if (resource.resourceType === 'Subscription' && resource.channel?.type === 'websocket' && create) {
+      getLogger().info('[WS] Subscription created', {
+        subscriptionId: resource.id,
+        criteria: resource.criteria,
+        user: resource.meta?.author?.reference,
+      });
     }
+
     if (resource.resourceType === 'StructureDefinition') {
       await removeCachedProfile(resource);
     }
-  }
-
-  /**
-   * Validates a resource against the current project configuration.
-   * If strict mode is enabled (default), validates against base StructureDefinition and all profiles.
-   * If strict mode is disabled, validates against the legacy JSONSchema validator.
-   * Throws on validation errors.
-   * Returns silently on success.
-   * @param resource - The candidate resource to validate.
-   */
-  async validateResource(resource: Resource): Promise<void> {
-    if (this.context.strictMode) {
-      await this.validateResourceStrictly(resource);
-    } else {
-      // Perform loose validation first to detect any severe issues
-      validateResourceWithJsonSchema(resource);
-
-      // Attempt strict validation and log warnings on failure
-      try {
-        await this.validateResourceStrictly(resource);
-      } catch (err: any) {
-        getLogger().warn('Strict validation would fail', {
-          resource: getReferenceString(resource),
-          err,
-        });
-      }
-    }
-  }
-
-  async validateResourceStrictly(resource: Resource): Promise<void> {
-    const logger = getLogger();
-    const start = process.hrtime.bigint();
-
-    const issues = validateResource(resource);
-    for (const issue of issues) {
-      logger.warn(`Validator warning: ${issue.details?.text}`, { project: this.context.projects?.[0]?.id, issue });
-    }
-
-    const profileUrls = resource.meta?.profile;
-    if (profileUrls) {
-      await this.validateProfiles(resource, profileUrls);
-    }
-
-    const durationMs = Number(process.hrtime.bigint() - start) / 1e6; // Convert nanoseconds to milliseconds
-    recordHistogramValue('medplum.server.validationDurationMs', durationMs, { options: { unit: 'ms' } });
-    if (durationMs > 10) {
-      logger.debug('High validator latency', {
-        resourceType: resource.resourceType,
-        id: resource.id,
-        durationMs,
-      });
-    }
-  }
-
-  private async validateProfiles(resource: Resource, profileUrls: string[]): Promise<void> {
-    const logger = getLogger();
-    for (const url of profileUrls) {
-      const loadStart = process.hrtime.bigint();
-      const profile = await this.loadProfile(url);
-      const loadTime = Number(process.hrtime.bigint() - loadStart);
-      if (!profile) {
-        logger.warn('Unknown profile referenced', {
-          resource: `${resource.resourceType}/${resource.id}`,
-          url,
-        });
-        continue;
-      }
-      const validateStart = process.hrtime.bigint();
-      validateResource(resource, { profile });
-      const validateTime = Number(process.hrtime.bigint() - validateStart);
-      logger.debug('Profile loaded', {
-        url,
-        loadTime,
-        validateTime,
-      });
-    }
-  }
-
-  private async loadProfile(url: string): Promise<StructureDefinition | undefined> {
-    if (this.context.projects?.length) {
-      // Try loading from cache, using all available Project IDs
-      const cacheKeys = this.context.projects.map((p) => getProfileCacheKey(p.id, url));
-      const results = await getRedis().mget(...cacheKeys);
-      const cachedProfile = results.find(Boolean) as string | undefined;
-      if (cachedProfile) {
-        return (JSON.parse(cachedProfile) as CacheEntry<StructureDefinition>).resource;
-      }
-    }
-
-    // Fall back to loading from the DB; descending version sort approximates version resolution for some cases
-    const profile = await this.searchOne<StructureDefinition>({
-      resourceType: 'StructureDefinition',
-      filters: [
-        {
-          code: 'url',
-          operator: Operator.EQUALS,
-          value: url,
-        },
-      ],
-      sortRules: [
-        {
-          code: 'version',
-          descending: true,
-        },
-        {
-          code: 'date',
-          descending: true,
-        },
-      ],
-    });
-
-    if (this.context.projects?.length && profile) {
-      // Store loaded profile in cache
-      await cacheProfile(profile);
-    }
-    return profile;
   }
 
   /**
@@ -1022,11 +1201,14 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param create - If true, then the resource is being created.
    */
   private async writeToDatabase<T extends WithId<Resource>>(resource: T, create: boolean): Promise<void> {
-    await this.ensureInTransaction(async (client) => {
-      await this.writeResource(client, resource);
-      await this.writeResourceVersion(client, resource);
-      await this.writeLookupTables(client, resource, create);
-    });
+    await this.ensureInTransaction(
+      async (txRepo) => {
+        await txRepo.writeResource(resource);
+        await txRepo.writeResourceVersion(resource);
+        await txRepo.writeLookupTables(resource, create);
+      },
+      { resourceTypes: resource.resourceType, source: 'repo.writeToDatabase' }
+    );
   }
 
   /**
@@ -1049,11 +1231,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     } catch (err) {
       const outcome = normalizeOperationOutcome(err);
       if (!isOk(outcome) && !isNotFound(outcome) && !isGone(outcome)) {
-        throw new OperationOutcomeError(outcome, err);
+        throw new OperationOutcomeError(outcome, { cause: err });
       }
 
       if (isNotFound(outcome) && !this.canSetId()) {
-        throw new OperationOutcomeError(outcome, err);
+        throw new OperationOutcomeError(outcome, { cause: err });
       }
 
       // Otherwise, it is ok if the resource is not found.
@@ -1090,26 +1272,39 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @returns Promise to complete.
    */
   async reindexResource<T extends Resource = Resource>(resourceType: T['resourceType'], id: string): Promise<void> {
+    this.assertUsable();
     if (!this.isSuperAdmin()) {
       throw new OperationOutcomeError(forbidden);
     }
 
-    await this.withTransaction(async (conn) => {
-      const resource = await this.readResourceImpl<T>(resourceType, id);
-      return this.reindexResources(conn, [resource]);
-    });
+    await this.withTransaction(
+      async (txRepo) => {
+        const resource = await txRepo.readResourceImpl<T>(resourceType, id);
+        return txRepo.reindexResources([resource]);
+      },
+      { resourceTypes: resourceType, source: 'repo.reindexResource' }
+    );
   }
 
   /**
    * Internal implementation of reindexing a resource.
    * This accepts a resource as a parameter, rather than a resource type and ID.
    * When doing a bulk reindex, this will be more efficient because it avoids unnecessary reads.
-   * @param conn - Database client to use for reindex operations.
    * @param resources - The resource(s) to reindex.
    */
-  async reindexResources<T extends Resource>(conn: PoolClient, resources: WithId<T>[]): Promise<void> {
+  async reindexResources<T extends Resource>(resources: WithId<T>[]): Promise<void> {
+    this.assertUsable();
     if (!this.isSuperAdmin()) {
       throw new OperationOutcomeError(forbidden);
+    }
+    if (!resources.length) {
+      return;
+    }
+    const resourceType = resources[0].resourceType;
+    for (let i = 1; i < resources.length; i++) {
+      if (resources[i].resourceType !== resourceType) {
+        throw new OperationOutcomeError(badRequest('All resources must be of the same type'));
+      }
     }
 
     // Since the page size could be relatively large (1k+), preferring a simple for loop with re-used variables
@@ -1125,8 +1320,116 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       }
     }
 
-    await this.batchWriteLookupTables(conn, resources, false);
-    await this.batchWriteResources(conn, resources);
+    await this.ensureInTransaction(
+      async (txRepo) => {
+        await txRepo.batchWriteLookupTables(resources, false);
+        await txRepo.batchWriteResources(resources);
+      },
+      { resourceTypes: resourceType, source: 'repo.reindexResources' }
+    );
+  }
+
+  /**
+   * Restores archived versions of one resource type, preserving ids, version ids, and meta.
+   * Inserts each version into history, then rebuilds the current row from the latest stored version.
+   * Idempotent, and does not trigger subscriptions or bots.
+   * This is only available to super admins.
+   * @param resourceType - The FHIR resource type.
+   * @param projectId - The project being restored. Every version must belong to it.
+   * @param versions - The archived versions.
+   */
+  async restoreResourceVersions(resourceType: ResourceType, projectId: string, versions: Resource[]): Promise<void> {
+    this.assertUsable();
+    // Protected types are server-wide (e.g. JsonWebKey signing keys), so an archive must never contain them
+    if (!this.isSuperAdmin() || protectedResourceTypes.includes(resourceType)) {
+      throw new OperationOutcomeError(forbidden);
+    }
+    // Super admin Project fields come from the target, never the archive, so reruns keep what the operator set
+    let existingProject: Project | undefined;
+    if (resourceType === 'Project') {
+      const [row] = await this.sqlRead<{ content: string }>(
+        new SelectQuery('Project').column('content').where('id', '=', projectId),
+        'Project',
+        { mode: DatabaseMode.WRITER }
+      );
+      existingProject = row ? (parseHistoryContent(row.content) as Project) : undefined;
+    }
+    const restored = versions.map((v) => {
+      if (v.resourceType !== resourceType || !isRestorableToProject(v, projectId)) {
+        throw new OperationOutcomeError(
+          badRequest(`${v.resourceType}/${v.id} does not belong to Project/${projectId}`)
+        );
+      }
+      return v.resourceType === 'Project' ? replaceSuperAdminProjectFields(v, existingProject) : v;
+    });
+    const ids = [...new Set(versions.map((v) => v.id as string))];
+
+    await this.withTransaction(
+      async (txRepo) => {
+        const conflicts = await txRepo.sqlRead<{ id: string }>(
+          new SelectQuery(resourceType).column('id').where('id', 'IN', ids).where('projectId', '!=', projectId),
+          resourceType,
+          { mode: DatabaseMode.WRITER }
+        );
+        if (conflicts.length) {
+          throw new OperationOutcomeError(badRequest(`${resourceType}/${conflicts[0].id} belongs to another project`));
+        }
+
+        await txRepo.sqlWrite(
+          new InsertQuery(
+            resourceType + '_History',
+            restored.map((v) => ({
+              id: v.id,
+              versionId: v.meta?.versionId,
+              lastUpdated: v.meta?.lastUpdated,
+              content: stringify(v),
+            }))
+          ).ignoreOnConflict(),
+          resourceType
+        );
+
+        // Latest per id from the database, so reruns and versions split across batches resolve correctly
+        const latest = await txRepo.sqlRead<Omit<HistoryRow, 'versionId'>>(
+          new SelectQuery(resourceType + '_History')
+            .distinctOn('id')
+            .column('id')
+            .column('lastUpdated')
+            .column('content')
+            .where('id', 'IN', ids)
+            .orderBy('id')
+            .orderBy('lastUpdated', true)
+            .orderBy('versionId', true),
+          resourceType,
+          { mode: DatabaseMode.WRITER }
+        );
+
+        const current: WithId<Resource>[] = [];
+        const deleted: { id: string; lastUpdated: Date }[] = [];
+        for (const row of latest) {
+          const resource = parseHistoryContent(row.content) as WithId<Resource>;
+          if (resource.meta?.deleted) {
+            deleted.push(row);
+          } else {
+            current.push(resource);
+          }
+        }
+        if (deleted.length) {
+          const deletedRows = deleted.map((row) =>
+            buildDeletedResourceRow(
+              { resourceType, id: row.id, meta: { project: projectId } } as WithId<Resource>,
+              row.lastUpdated
+            )
+          );
+          await txRepo.sqlWrite(new InsertQuery(resourceType, deletedRows).mergeOnConflict(), resourceType);
+          for (const row of deleted) {
+            await txRepo.deleteFromLookupTables({ resourceType, id: row.id } as WithId<Resource>);
+          }
+        }
+        await txRepo.reindexResources(current);
+      },
+      { resourceTypes: resourceType, source: 'repo.restoreResourceVersions' }
+    );
+    await this.deleteCacheEntries(resourceType, ids);
   }
 
   /**
@@ -1143,6 +1446,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     id: string,
     options?: ResendSubscriptionsOptions
   ): Promise<void> {
+    this.assertUsable();
     if (!this.isSuperAdmin() && !this.isProjectAdmin()) {
       throw new OperationOutcomeError(forbidden);
     }
@@ -1170,16 +1474,27 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     );
   }
 
-  async deleteResource<T extends Resource = Resource>(resourceType: T['resourceType'], id: string): Promise<void> {
-    await this.rateLimiter()?.recordWrite();
+  async deleteResource<T extends Resource = Resource>(
+    resourceType: T['resourceType'],
+    id: string,
+    options?: DeleteResourceOptions
+  ): Promise<void> {
+    await this.recordFhirQuota(FhirQuotaCost.WRITE);
 
     const startTime = Date.now();
     let resource: WithId<T>;
     try {
+      // ensure existing resource read goes to the writer
+      this.setMode(RepositoryMode.WRITER);
       resource = await this.readResourceImpl<T>(resourceType, id);
     } catch (err) {
       const outcomeErr = err as OperationOutcomeError;
       if (isGone(outcomeErr.outcome)) {
+        if (options?.ifMatch) {
+          // Trying to delete something that was already deleted tells us that someone mutated this
+          // since our requested version; report that error.
+          throw new OperationOutcomeError(preconditionFailed);
+        }
         return; // Resource is already deleted, return successfully
       }
       throw err;
@@ -1189,54 +1504,100 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       if (!this.canPerformInteraction(AccessPolicyInteraction.DELETE, resource)) {
         throw new OperationOutcomeError(forbidden);
       }
+      if (options?.ifMatch && resource.meta?.versionId !== options.ifMatch) {
+        throw new OperationOutcomeError(preconditionFailed);
+      }
 
-      await preCommitValidation(this.context.author, this.context.projects?.[0], resource, 'delete');
+      await preCommitValidation(this, resource, 'delete');
 
       await this.deleteCacheEntry(resourceType, id);
 
-      await this.ensureInTransaction(async (conn) => {
-        const lastUpdated = new Date();
-        const content = '';
-        const columns: Record<string, any> = {
-          id,
-          lastUpdated,
-          deleted: true,
-          projectId: resource.meta?.project ?? systemResourceProjectId,
-          content,
-          __version: -1,
-        };
-
-        if (resourceType !== 'Binary') {
-          columns['compartments'] = this.getCompartments(resource).map((ref) => resolveId(ref));
+      // Clean up per-user and project active sets for deleted WebSocket subscriptions
+      if (resource.resourceType === 'Subscription' && resource.channel?.type === 'websocket') {
+        const author = resource.meta?.author?.reference;
+        const projectId = resource.meta?.project;
+        const criteriaResourceType = resource.criteria?.split('?')[0];
+        const cleanupPromises: Promise<number>[] = [];
+        if (author) {
+          cleanupPromises.push(removeUserActiveWebSocketSubscriptions(author, [`Subscription/${id}`]));
         }
-
-        for (const searchParam of getStandardAndDerivedSearchParameters(resourceType)) {
-          this.buildColumn({ resourceType } as Resource, columns, searchParam);
+        if (projectId && criteriaResourceType && isResourceType(criteriaResourceType)) {
+          cleanupPromises.push(removeActiveSubscriptions(projectId, criteriaResourceType, [`Subscription/${id}`]));
         }
+        await Promise.all(cleanupPromises);
+        if (author) {
+          const userSubCount = await getUserActiveWebSocketSubscriptionCount(author);
+          getLogger().info('[WS] Subscription deleted', {
+            subscriptionId: resource.id,
+            user: author,
+            userSubscriptions: userSubCount,
+          });
+        }
+      }
 
-        await new InsertQuery(resourceType, [columns]).mergeOnConflict().execute(conn);
+      if (!this.isCacheOnly(resource)) {
+        await this.ensureInTransaction(
+          async (txRepo) => {
+            if (options?.ifMatch) {
+              // Re-check against the snapshot this transaction writes from. A write committed after this
+              // read fails the upsert below with a serialization error, and the retry lands back here.
+              const current = await txRepo.readResourceFromDatabase<T>(resourceType, id);
+              if (current.meta?.versionId !== options.ifMatch) {
+                throw new OperationOutcomeError(preconditionFailed);
+              }
+            }
 
-        await new InsertQuery(resourceType + '_History', [
-          {
-            id,
-            versionId: this.generateId(),
-            lastUpdated,
-            content,
+            // FHIR logical delete: retain history and append a new deleted version. Instance
+            // reads and vread of that version return HTTP 410 Gone; prior versions stay readable.
+            const versionId = txRepo.generateId();
+            const lastUpdated = new Date();
+
+            // Main table: empty content with deleted=true so search/read return 410, not 404.
+            const columns = buildDeletedResourceRow(resource, lastUpdated);
+
+            // History table: minimal tombstone (resourceType, id, meta.deleted) for auditing and
+            // warehouse sync. Public history bundles still omit the body and return 410 per spec.
+            const historyContent = buildDeleteHistoryContent(resource, {
+              versionId,
+              lastUpdated,
+              author: txRepo.getAuthor(),
+            });
+
+            await txRepo.sqlWrite(new InsertQuery(resourceType, [columns]).mergeOnConflict(), resourceType, {
+              source: 'repo.deleteResource',
+            });
+
+            await txRepo.sqlWrite(
+              new InsertQuery(resourceType + '_History', [
+                {
+                  id,
+                  versionId,
+                  lastUpdated: columns.lastUpdated,
+                  content: historyContent,
+                },
+              ]),
+              resourceType
+            );
+
+            await txRepo.deleteFromLookupTables(resource);
+
+            const durationMs = Date.now() - startTime;
+
+            // Delete auditing via AuditEvent; FHIR does not require a searchable Provenance per delete.
+            await txRepo.postCommit(async () => {
+              txRepo.logEvent(DeleteInteraction, AuditEventOutcome.Success, undefined, { resource, durationMs });
+            });
           },
-        ]).execute(conn);
+          { resourceTypes: resourceType, source: 'repo.deleteResource' }
+        );
+      }
 
-        await this.deleteFromLookupTables(conn, resource);
-        const durationMs = Date.now() - startTime;
-
+      if (!this.context.skipBackgroundJobs) {
         await this.postCommit(async () => {
-          this.logEvent(DeleteInteraction, AuditEventOutcome.Success, undefined, { resource, durationMs });
+          const project = await this.getProjectById(resource.meta?.project);
+          await addBackgroundJobs(resource, resource, { project, interaction: 'delete' });
         });
-      });
-
-      await addSubscriptionJobs(resource, resource, {
-        project: await this.getProjectById(resource.meta?.project),
-        interaction: 'delete',
-      });
+      }
     } catch (err) {
       const durationMs = Date.now() - startTime;
       this.logEvent(DeleteInteraction, AuditEventOutcome.MinorFailure, err, {
@@ -1250,33 +1611,55 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   async patchResource<T extends Resource>(
     resourceType: T['resourceType'],
     id: string,
-    patch: Operation[],
+    patch: Operation[] | Parameters,
     options?: UpdateResourceOptions
   ): Promise<WithId<T>> {
-    await this.rateLimiter()?.recordWrite();
+    await this.recordFhirQuota(FhirQuotaCost.WRITE);
 
     const startTime = Date.now();
     try {
-      return await this.ensureInTransaction(async () => {
-        const resource = await this.readResourceFromDatabase<T>(resourceType, id);
+      return await this.ensureInTransaction(
+        async (txRepo) => {
+          const resource = await txRepo.readResourceImpl<T>(resourceType, id);
 
-        if (resource.resourceType !== resourceType) {
-          throw new OperationOutcomeError(badRequest('Incorrect resource type'));
-        }
-        if (resource.id !== id) {
-          throw new OperationOutcomeError(badRequest('Incorrect ID'));
-        }
+          if (resource.resourceType !== resourceType) {
+            throw new OperationOutcomeError(badRequest('Incorrect resource type'));
+          }
+          if (resource.id !== id) {
+            throw new OperationOutcomeError(badRequest('Incorrect ID'));
+          }
 
-        patchObject(resource, patch);
+          // Check before evaluating the patch, which can disclose resource content (e.g. a failed "test" operation)
+          resource.meta ??= {};
+          resource.meta.compartment = txRepo.getCompartments(resource); // Update compartments with latest rules
+          if (!txRepo.canPerformInteraction(AccessPolicyInteraction.UPDATE, resource)) {
+            throw new OperationOutcomeError(forbidden);
+          }
+          // Hidden fields are restored from the existing resource on update
+          txRepo.removeHiddenFields(resource, AccessPolicyInteraction.UPDATE, true);
 
-        const result = await this.updateResourceImpl(resource, false, options);
-        const durationMs = Date.now() - startTime;
+          if (Array.isArray(patch)) {
+            patchObject(resource, patch);
+          } else if (patch.parameter) {
+            const params = parseParametersFromDefinitions(
+              patchOperationDefinition.parameter as OperationDefinitionParameter[],
+              patch.parameter
+            );
+            fhirpathPatchTypedValue(toTypedValue(resource), params.operation as FhirPathPatch[]);
+          } else {
+            return txRepo.removeHiddenFields(resource); // No patch present, return unmodified
+          }
 
-        await this.postCommit(async () => {
-          this.logEvent(PatchInteraction, AuditEventOutcome.Success, undefined, { resource: result, durationMs });
-        });
-        return result;
-      });
+          const result = await txRepo.updateResourceImpl(resource, false, options);
+          const durationMs = Date.now() - startTime;
+
+          await txRepo.postCommit(async () => {
+            txRepo.logEvent(PatchInteraction, AuditEventOutcome.Success, undefined, { resource: result, durationMs });
+          });
+          return result;
+        },
+        { resourceTypes: resourceType, source: 'repo.patchResource' }
+      );
     } catch (err) {
       const durationMs = Date.now() - startTime;
       this.logEvent(PatchInteraction, AuditEventOutcome.MinorFailure, err, {
@@ -1293,7 +1676,8 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param resourceType - The FHIR resource type.
    * @param id - The resource ID.
    */
-  async expungeResource(resourceType: string, id: string): Promise<void> {
+  async expungeResource(resourceType: ResourceType, id: string): Promise<void> {
+    this.assertUsable();
     await this.expungeResources(resourceType, [id]);
   }
 
@@ -1303,29 +1687,95 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param resourceType - The FHIR resource type.
    * @param ids - The resource IDs.
    */
-  async expungeResources(resourceType: string, ids: string[]): Promise<void> {
+  async expungeResources(resourceType: ResourceType, ids: string[]): Promise<void> {
+    this.assertUsable();
     if (!this.isSuperAdmin() && !this.isProjectAdmin()) {
       throw new OperationOutcomeError(forbidden);
     }
     if (ids.length === 0) {
       return;
     }
-    await this.withTransaction(async (client) => {
-      for (const id of ids) {
-        await this.deleteFromLookupTables(client, { resourceType, id } as Resource);
-      }
+    if (ids.length > 10000) {
+      throw new OperationOutcomeError(badRequest('Expunge request contains too many IDs'));
+    }
 
-      const db = this.getDatabaseClient(DatabaseMode.WRITER);
-      await new DeleteQuery(resourceType).where('id', 'IN', ids).execute(db);
-      await new DeleteQuery(resourceType + '_History').where('id', 'IN', ids).execute(db);
-      await this.postCommit(() => this.deleteCacheEntries(resourceType, ids));
-    });
+    const projectId = this.isSuperAdmin() ? undefined : this.currentProject()?.id;
+    const deletedIds = await this.withTransaction<string[]>(
+      async (txRepo) => {
+        const deleteQuery = new DeleteQuery(resourceType).where('id', 'IN', ids).returning('id').returning('projectId');
+        if (projectId) {
+          deleteQuery.where('projectId', '=', projectId);
+        }
+        const deleteResult = await txRepo.sqlWrite<{ id: string; projectId: string }>(deleteQuery, resourceType, {
+          source: 'repo.expungeResources.resource',
+        });
+        if (deleteResult.length === 0) {
+          return [];
+        }
+
+        const deletedIds = new Array<string>(deleteResult.length);
+        for (let i = 0; i < deleteResult.length; i++) {
+          const res = deleteResult[i];
+          deletedIds[i] = res.id;
+          await txRepo.deleteFromLookupTables({ resourceType, id: res.id } as WithId<Resource>);
+        }
+
+        // Expunging a Binary must also remove its bytes from binary storage. Every version of a
+        // Binary has its own stored object (see BaseBinaryStorage.getKey: "binary/<id>/<versionId>"),
+        // so collect the versionIds from the history rows being deleted rather than only the current
+        // version. RETURNING on the delete avoids a separate read, which would target the reader
+        // pool and conflict with the writer client pinned by this transaction.
+        const historyDelete = new DeleteQuery(resourceType + '_History').where('id', 'IN', deletedIds);
+        const collectStorageKeys = resourceType === 'Binary';
+        if (collectStorageKeys) {
+          historyDelete.returning('id').returning('versionId');
+        }
+        const historyResult = await txRepo.sqlWrite<{ id: string; versionId?: string }>(historyDelete, resourceType);
+
+        const lastUpdated = new Date();
+        await txRepo.sqlWrite(
+          new InsertQuery(
+            resourceType + '_History',
+            deleteResult.map((res) => {
+              const versionId = txRepo.generateId();
+              return {
+                id: res.id,
+                versionId,
+                lastUpdated,
+                content: buildExpungedHistoryContent(
+                  resourceType,
+                  res.id,
+                  versionId,
+                  lastUpdated,
+                  txRepo.getAuthor(),
+                  res.projectId
+                ),
+              };
+            })
+          ),
+          resourceType,
+          { source: 'repo.expungeResources.tombstone' }
+        );
+
+        await txRepo.postCommit(() => txRepo.deleteCacheEntries(resourceType, deletedIds));
+
+        if (collectStorageKeys && historyResult.length > 0) {
+          // Deliberately after the transaction commits: deleting stored objects is irreversible, and
+          // this transaction is serializable and may be retried or rolled back.
+          const storageKeys = historyResult.map((row) => getBinaryStorageKey(row.id, row.versionId));
+          await txRepo.postCommit(() => deleteBinaryStorageObjects(storageKeys));
+        }
+
+        return deletedIds;
+      },
+      { serializable: true, resourceTypes: resourceType, source: 'repo.expungeResources' }
+    );
     incrementCounter(
       `medplum.fhir.interaction.delete.count`,
       { attributes: { resourceType, result: 'success' } },
-      ids.length
+      deletedIds.length
     );
-    await this.resourceCap()?.deleted(ids.length);
+    await this.resourceCap()?.deleted(deletedIds.length);
   }
 
   /**
@@ -1335,11 +1785,12 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param before - The date before which resources should be purged.
    */
   async purgeResources(resourceType: ResourceType, before: string): Promise<void> {
+    this.assertUsable();
     if (!this.isSuperAdmin()) {
       throw new OperationOutcomeError(forbidden);
     }
 
-    const client = this.getDatabaseClient(DatabaseMode.WRITER);
+    const client = this.getDatabaseClient(repoAccess.sqlWrite(resourceType, { source: 'repo.purgeResources' }));
 
     // Delete from lookup tables first
     // These operations use the main resource table for lastUpdated, so must come first
@@ -1347,22 +1798,26 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       await lookupTable.purgeValuesBefore(client, resourceType, before);
     }
 
-    await new DeleteQuery(resourceType).where('lastUpdated', '<=', before).execute(client);
-    await new DeleteQuery(resourceType + '_History').where('lastUpdated', '<=', before).execute(client);
+    await this.sqlWrite(new DeleteQuery(resourceType).where('lastUpdated', '<=', before), resourceType);
+    await this.sqlWrite(new DeleteQuery(resourceType + '_History').where('lastUpdated', '<=', before), resourceType);
   }
 
   async search<T extends Resource>(
     searchRequest: SearchRequest<T>,
     options?: SearchOptions
   ): Promise<Bundle<WithId<T>>> {
-    await this.rateLimiter()?.recordSearch();
+    await this.recordFhirQuota(FhirQuotaCost.SEARCH);
 
     const startTime = Date.now();
     try {
       // Resource type validation is performed in the searchImpl function
       const result = await searchImpl(this, searchRequest, options);
       const durationMs = Date.now() - startTime;
-      this.logEvent(SearchInteraction, AuditEventOutcome.Success, undefined, { searchRequest, durationMs });
+      this.logEvent(SearchInteraction, AuditEventOutcome.Success, undefined, {
+        searchRequest,
+        entityDetail: searchResultsDetail(result.entry?.map((e) => e.resource as WithId<Resource>)),
+        durationMs,
+      });
       return result;
     } catch (err) {
       const durationMs = Date.now() - startTime;
@@ -1376,6 +1831,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     process: (resource: WithId<T>) => Promise<void>,
     options?: ProcessAllResourcesOptions
   ): Promise<void> {
+    this.assertUsable();
     let searchRequest: SearchRequest<T> | undefined = initialSearchRequest;
     while (searchRequest) {
       const bundle: Bundle<T> = await this.search<T>(searchRequest);
@@ -1404,7 +1860,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     referenceField: string,
     references: string[]
   ): Promise<Record<string, WithId<T>[]>> {
-    await this.rateLimiter()?.recordSearch(references.length);
+    await this.recordFhirQuota(references.length * FhirQuotaCost.SEARCH);
     const startTime = Date.now();
     try {
       const result = await searchByReferenceImpl(this, searchRequest, referenceField, references);
@@ -1417,6 +1873,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         };
         this.logEvent(SearchInteraction, AuditEventOutcome.Success, undefined, {
           searchRequest: refSearch,
+          entityDetail: searchResultsDetail(result[ref]),
           durationMs,
         });
       }
@@ -1440,13 +1897,33 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * Adds security filters to the select query.
    * @param builder - The select query builder.
    * @param resourceType - The resource type for compartments.
+   * @param interaction - The FHIR interaction being performed.
    */
-  addSecurityFilters(builder: SelectQuery, resourceType: string): void {
+  addSecurityFilters(builder: SelectQuery, resourceType: string, interaction: AccessPolicyInteraction): void {
+    this.addProjectFilters(builder, resourceType);
+    this.addAccessPolicyFilters(builder, resourceType, interaction);
+  }
+
+  /**
+   * Returns the project IDs that searches for the given resource type are restricted to.
+   * @param resourceType - The resource type being searched.
+   * @returns The project IDs, or undefined if searches are not restricted by project.
+   */
+  getSearchProjectIds(resourceType: string): string[] | undefined {
     // No compartment restrictions for admins.
-    if (!this.isSuperAdmin()) {
-      this.addProjectFilters(builder, resourceType);
+    if (this.isSuperAdmin()) {
+      return undefined;
     }
-    this.addAccessPolicyFilters(builder, resourceType);
+    return this.getPermittedProjectIds(resourceType);
+  }
+
+  /**
+   * Returns the permitted project IDs the Repository is allowed to access for the given resource type.
+   * @param resourceType - The resource type.
+   * @returns The permitted project IDs or undefined if all projects are permitted
+   */
+  private getPermittedProjectIds(resourceType: string): string[] | undefined {
+    return getPermittedProjectIds(this.context.projects, resourceType);
   }
 
   /**
@@ -1455,19 +1932,8 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param resourceType - The resource type being searched.
    */
   private addProjectFilters(builder: SelectQuery, resourceType: string): void {
-    if (this.context.projects?.length) {
-      const projectIds = [this.context.projects[0].id]; // Always include the first project
-      for (let i = 1; i < this.context.projects.length; i++) {
-        const project = this.context.projects[i];
-        if (
-          resourceType === 'Project' || // When searching for projects, include all projects
-          project.id === this.context.currentProject?.id || // Always include the current project (usually the same as the first project)
-          !project.exportedResourceType?.length || // Include projects that do not specify exported resource types
-          project.exportedResourceType?.includes(resourceType as ResourceType) // Include projects that export resourceType
-        ) {
-          projectIds.push(project.id);
-        }
-      }
+    const projectIds = this.getSearchProjectIds(resourceType);
+    if (projectIds) {
       builder.where('projectId', 'IN', projectIds);
     }
   }
@@ -1475,9 +1941,14 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   /**
    * Adds access policy filters to the select query.
    * @param builder - The select query builder.
-   * @param resourceType - The resource type being searched.
+   * @param resourceType - The resource type being read or searched.
+   * @param interaction - The FHIR interaction being performed.
    */
-  private addAccessPolicyFilters(builder: SelectQuery, resourceType: string): void {
+  private addAccessPolicyFilters(
+    builder: SelectQuery,
+    resourceType: string,
+    interaction: AccessPolicyInteraction
+  ): void {
     const accessPolicy = this.context.accessPolicy;
     if (!accessPolicy?.resource) {
       return;
@@ -1490,8 +1961,13 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
     const expressions: Expression[] = [];
 
+    const isProjectAdminResource = projectAdminResourceTypes.includes(resourceType);
+
     for (const policy of accessPolicy.resource) {
-      if (policy.resourceType === resourceType || policy.resourceType === '*') {
+      if (
+        (policy.resourceType === resourceType || (policy.resourceType === '*' && !isProjectAdminResource)) &&
+        (!policy.interaction || policy.interaction.includes(interaction))
+      ) {
         const policyCompartmentId = resolveId(policy.compartment);
         if (policyCompartmentId) {
           // Deprecated - to be removed
@@ -1501,12 +1977,13 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
           );
         } else if (policy.criteria) {
           if (!policy.criteria.startsWith(policy.resourceType + '?')) {
-            getLogger().warn('Invalid access policy criteria', {
+            getLogger().error('Invalid access policy criteria', {
               accessPolicy: accessPolicy.id,
               resourceType: policy.resourceType,
               criteria: policy.criteria,
             });
-            return; // Ignore invalid access policy criteria
+            // Fail closed: a criteria that cannot be applied must not leave the type unfiltered
+            throw new OperationOutcomeError(forbidden);
           }
 
           // Add subquery for access policy criteria.
@@ -1537,88 +2014,56 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     }
   }
 
-  private buildResourceRow(resource: Resource): Record<string, any> {
-    const resourceType = resource.resourceType;
-    const meta = resource.meta as Meta;
-    const content = stringify(resource);
-
-    const row: Record<string, any> = {
-      id: resource.id,
-      lastUpdated: meta.lastUpdated,
-      deleted: false,
-      projectId: meta.project ?? systemResourceProjectId,
-      content,
-      __version: Repository.VERSION,
-    };
-
-    const searchParams = getStandardAndDerivedSearchParameters(resourceType);
-    if (searchParams.length > 0) {
-      const startTime = process.hrtime.bigint();
-      try {
-        for (const searchParam of searchParams) {
-          this.buildColumn(resource, row, searchParam);
-        }
-      } catch (err) {
-        getLogger().error('Error building row for resource', {
-          resource: `${resourceType}/${resource.id}`,
-          err,
-        });
-        throw err;
-      }
-      recordHistogramValue(
-        'medplum.server.indexingDurationMs',
-        Number(process.hrtime.bigint() - startTime) / 1e6, // High resolution time, converted from ns to ms
-        {
-          options: { unit: 'ms' },
-        }
-      );
-    }
-
-    return row;
-  }
-
   /**
    * Writes the resource to the resource table.
    * This builds all search parameter columns.
    * This does *not* write the version to the history table.
-   * @param client - The database client inside the transaction.
    * @param resource - The resource.
    */
-  private async writeResource(client: PoolClient, resource: Resource): Promise<void> {
-    await new InsertQuery(resource.resourceType, [this.buildResourceRow(resource)]).mergeOnConflict().execute(client);
+  protected async writeResource(resource: Resource): Promise<void> {
+    const row = buildResourceRow(resource, Repository.VERSION);
+    await this.sqlWrite(new InsertQuery(resource.resourceType, [row]).mergeOnConflict(), resource.resourceType, {
+      source: 'repo.writeResource',
+    });
   }
 
-  private async batchWriteResources(client: PoolClient, resources: Resource[]): Promise<void> {
+  protected async batchWriteResources(resources: Resource[]): Promise<void> {
     if (!resources.length) {
       return;
     }
 
-    await new InsertQuery(
+    await this.sqlWrite(
+      new InsertQuery(
+        resources[0].resourceType,
+        resources.map((r) => buildResourceRow(r, Repository.VERSION))
+      ).mergeOnConflict(),
       resources[0].resourceType,
-      resources.map((r) => this.buildResourceRow(r))
-    )
-      .mergeOnConflict()
-      .execute(client);
+      {
+        source: 'repo.batchWriteResources',
+      }
+    );
   }
 
   /**
    * Writes a version of the resource to the resource history table.
-   * @param client - The database client inside the transaction.
    * @param resource - The resource.
    */
-  private async writeResourceVersion(client: PoolClient, resource: Resource): Promise<void> {
+  protected async writeResourceVersion(resource: Resource): Promise<void> {
     const resourceType = resource.resourceType;
     const meta = resource.meta as Meta;
     const content = stringify(resource);
 
-    await new InsertQuery(resourceType + '_History', [
-      {
-        id: resource.id,
-        versionId: meta.versionId,
-        lastUpdated: meta.lastUpdated,
-        content,
-      },
-    ]).execute(client);
+    await this.sqlWrite(
+      new InsertQuery(resourceType + '_History', [
+        {
+          id: resource.id,
+          versionId: meta.versionId,
+          lastUpdated: meta.lastUpdated,
+          content,
+        },
+      ]),
+      resourceType
+    );
   }
 
   /**
@@ -1671,161 +2116,31 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     return results;
   }
 
-  /**
-   * Builds the columns to write for a given resource and search parameter.
-   * If nothing to write, then no columns will be added.
-   * Some search parameters can result in multiple columns (for example, Reference objects).
-   * @param resource - The resource to write.
-   * @param columns - The output columns to write.
-   * @param searchParam - The search parameter definition.
-   */
-  private buildColumn(resource: Resource, columns: Record<string, any>, searchParam: SearchParameter): void {
-    if (
-      searchParam.code === '_id' ||
-      searchParam.code === '_lastUpdated' ||
-      searchParam.code === '_compartment:identifier' ||
-      searchParam.code === '_deleted' ||
-      searchParam.type === 'composite'
-    ) {
-      return;
-    }
-
-    if (searchParam.code === '_compartment') {
-      columns['compartments'] = resource.meta?.compartment?.map((ref) => resolveId(ref)) ?? [];
-      return;
-    }
-
-    const impl = getSearchParameterImplementation(resource.resourceType, searchParam);
-    if (impl.searchStrategy === 'lookup-table') {
-      if (impl.sortColumnName) {
-        columns[impl.sortColumnName] = getHumanNameSortValue((resource as HumanNameResource).name, searchParam);
-      }
-      return;
-    }
-
-    const typedValues = evalFhirPathTyped(impl.parsedExpression, [toTypedValue(resource)]);
-
-    let columnImpl: ColumnSearchParameterImplementation | undefined;
-    if (impl.searchStrategy === 'token-column') {
-      buildTokenColumns(searchParam, impl, columns, resource);
-    } else {
-      impl satisfies ColumnSearchParameterImplementation;
-      columnImpl = impl;
-    }
-
-    if (columnImpl) {
-      const columnValues = this.buildColumnValues(searchParam, columnImpl, typedValues);
-      if (columnImpl.array) {
-        columns[columnImpl.columnName] = columnValues.length > 0 ? columnValues : undefined;
-      } else {
-        columns[columnImpl.columnName] = columnValues[0];
-      }
-    }
-
-    // Handle special case for "MeasureReport-period"
-    // This is a trial for using "tstzrange" columns for date/time ranges.
-    // Eventually, this special case will go away, and this will become the default behavior for all "date" search parameters.
-    if (searchParam.id === 'MeasureReport-period') {
-      columns['period_range'] = this.buildPeriodColumn(typedValues[0]?.value);
-    }
-  }
-
-  /**
-   * Builds a single value for a given search parameter.
-   * If the search parameter is an array, then this method will be called for each element.
-   * If the search parameter is not an array, then this method will be called for the value.
-   * @param searchParam - The search parameter definition.
-   * @param details - The extra search parameter details.
-   * @param typedValues - The FHIR resource value.
-   * @returns The column value.
-   */
-  private buildColumnValues(
-    searchParam: SearchParameter,
-    details: SearchParameterDetails,
-    typedValues: TypedValue[]
-  ): (boolean | number | string | undefined)[] {
-    if (details.type === SearchParameterType.BOOLEAN) {
-      const value = typedValues[0]?.value;
-      return [value === true || value === 'true'];
-    }
-
-    if (details.type === SearchParameterType.DATE) {
-      // "Date" column is a special case that only applies when the following conditions are true:
-      // 1. The search parameter is a date type.
-      // 2. The underlying FHIR ElementDefinition referred to by the search parameter has a type of "date".
-      return flatMapFilter(convertToSearchableDates(typedValues), (p) => (p.start ?? p.end)?.substring(0, 10));
-    }
-
-    if (details.type === SearchParameterType.DATETIME) {
-      // Future work: write the whole period to the DB after migrating all "date" search parameters to use a tstzrange.
-      return flatMapFilter(convertToSearchableDates(typedValues), (p) => p.start ?? p.end);
-    }
-
-    if (searchParam.type === 'number') {
-      // Future work: write the whole range to the DB after migrating all "number" search parameters to use a range.
-      return flatMapFilter(convertToSearchableNumbers(typedValues), ([low, high]) => low ?? high);
-    }
-
-    if (searchParam.type === 'quantity') {
-      // Future work: write the whole range to the DB after migrating all "quantity" search parameters to use a range.
-      return flatMapFilter(convertToSearchableQuantities(typedValues), (q) => q.value);
-    }
-
-    if (searchParam.type === 'reference') {
-      return flatMapFilter(convertToSearchableReferences(typedValues), truncateTextColumn);
-    }
-
-    if (searchParam.type === 'token') {
-      return flatMapFilter(convertToSearchableTokens(typedValues), (t) => truncateTextColumn(t.value));
-    }
-
-    if (searchParam.type === 'string') {
-      return flatMapFilter(convertToSearchableStrings(typedValues), truncateTextColumn);
-    }
-
-    if (searchParam.type === 'uri') {
-      return flatMapFilter(convertToSearchableUris(typedValues), truncateTextColumn);
-    }
-
-    if (searchParam.type === 'special' || searchParam.type === 'composite') {
-      // Special and composite search parameters are not supported in the database.
-      return [];
-    }
-
-    throw new Error('Unrecognized search parameter type: ' + searchParam.type);
-  }
-
-  /**
-   * Builds the column value for a "date" search parameter.
-   * This is currently in trial mode. The intention is for this to replace all "date" and "date/time" search parameters.
-   * @param value - The FHIRPath result value.
-   * @returns The period column string value.
-   */
-  private buildPeriodColumn(value: any): string | undefined {
-    const period = toPeriod(value);
-    if (period) {
-      return periodToRangeString(period);
-    }
-    return undefined;
+  supportsRangeSearch(): boolean {
+    return Boolean(getConfig().rangeSearch || this.currentProject()?.features?.includes('range-search'));
   }
 
   /**
    * Writes resources values to the lookup tables.
-   * @param client - The database client inside the transaction.
    * @param resource - The resource to index.
    * @param create - If true, then the resource is being created.
    */
-  private async writeLookupTables(client: PoolClient, resource: WithId<Resource>, create: boolean): Promise<void> {
+  protected async writeLookupTables(resource: WithId<Resource>, create: boolean): Promise<void> {
+    const client = this.getDatabaseClient(
+      repoAccess.sqlWrite(resource.resourceType, { source: 'repo.writeLookupTables' })
+    );
     for (const lookupTable of lookupTables) {
       await lookupTable.indexResource(client, resource, create);
     }
   }
 
-  private async batchWriteLookupTables<T extends Resource>(
-    client: PoolClient,
-    resources: WithId<T>[],
-    create: boolean
-  ): Promise<void> {
+  protected async batchWriteLookupTables<T extends Resource>(resources: WithId<T>[], create: boolean): Promise<void> {
+    if (!resources.length) {
+      return;
+    }
+    const client = this.getDatabaseClient(
+      repoAccess.sqlWrite(resources[0].resourceType, { source: 'repo.batchWriteLookupTables' })
+    );
     for (const lookupTable of lookupTables) {
       await lookupTable.batchIndexResources(client, resources, create);
     }
@@ -1833,10 +2148,12 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
   /**
    * Deletes values from lookup tables.
-   * @param client - The database client inside the transaction.
    * @param resource - The resource to delete.
    */
-  private async deleteFromLookupTables(client: Pool | PoolClient, resource: Resource): Promise<void> {
+  protected async deleteFromLookupTables(resource: WithId<Resource>): Promise<void> {
+    const client = this.getDatabaseClient(
+      repoAccess.sqlWrite(resource.resourceType, { source: 'repo.deleteFromLookupTables' })
+    );
     for (const lookupTable of lookupTables) {
       await lookupTable.deleteValuesForResource(client, resource);
     }
@@ -1884,8 +2201,9 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       return resolveId(updated.project);
     }
 
-    if (updated.resourceType === 'User' && this.isSuperAdmin()) {
-      // Super admins can add, remove, and the project compartment of users.
+    if (this.isSuperAdmin() && SuperAdminProjectIdEditableResourceTypes.includes(updated.resourceType)) {
+      // Super admins can add, remove, and the project compartment of users
+      // and subscriptions (to manage server-scoped subscriptions)
       return updated?.meta?.project;
     }
 
@@ -1905,23 +2223,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   /**
-   * Returns the author reference.
-   * If the current context is allowed to write meta,
-   * and the provided resource includes an author reference,
-   * then use the provided value.
-   * Otherwise uses the current context profile.
-   * @param resource - The FHIR resource.
+   * Returns the author reference from the repository context.
+   * meta.author is server-controlled and is never taken from the request body.
    * @returns The author value.
    */
-  private getAuthor(resource: Resource): Reference {
-    // If the resource has an author (whether provided or from existing),
-    // and the current context is allowed to write meta,
-    // then use the provided value.
-    const author = resource.meta?.author;
-    if (author && this.canWriteProtectedMeta()) {
-      return author;
-    }
-
+  getAuthor(): Reference {
     return this.context.author;
   }
 
@@ -1955,13 +2261,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       // When examining a Patient resource, we only look at the individual patient
       // We should not call `getPatients` and `readReference`
       const existingAccounts = extractAccountReferences(existing?.meta);
-      if (existingAccounts?.length) {
-        for (const account of existingAccounts) {
-          accounts.add(account.reference as string);
-        }
+      for (const account of existingAccounts ?? EMPTY) {
+        accounts.add(account.reference as string);
       }
     } else {
-      const systemRepo = getSystemRepo(this.conn); // Re-use DB connection to preserve transaction state
+      const systemRepo = this.getSystemRepo();
       const patients = await systemRepo.readReferences(getPatients(updated));
       for (const patient of patients) {
         if (patient instanceof Error) {
@@ -1971,23 +2275,17 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
         // If the patient has an account, then use it as the resource account.
         const patientAccounts = extractAccountReferences(patient.meta);
-        if (patientAccounts?.length) {
-          for (const account of patientAccounts) {
-            if (account.reference) {
-              accounts.add(account.reference);
-            }
+        for (const account of patientAccounts ?? EMPTY) {
+          if (account.reference) {
+            accounts.add(account.reference);
           }
         }
       }
     }
 
-    if (accounts.size < 1) {
-      return undefined;
-    }
-
-    const result: Reference[] = [];
+    let result: Reference[] | undefined;
     for (const reference of accounts) {
-      result.push({ reference });
+      result = append(result, { reference });
     }
     return result;
   }
@@ -2003,7 +2301,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
   /**
    * Determines if the current user can manually set certain protected meta fields
-   * such as author, project, lastUpdated, etc.
+   * such as project, lastUpdated, etc.
    * @returns True if the current user can manually set protected meta fields.
    */
   private canWriteProtectedMeta(): boolean {
@@ -2046,7 +2344,13 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       }
       // Non-Superusers can only access resources in their Project, with read-only access to linked Projects
       if (readInteractions.includes(interaction)) {
-        if (!this.context.projects?.some((p) => p.id === resource.meta?.project)) {
+        const resourceProjectId = resource.meta?.project;
+        if (!resourceProjectId) {
+          return undefined;
+        }
+
+        const permittedProjectIds = this.getPermittedProjectIds(resource.resourceType);
+        if (permittedProjectIds && !permittedProjectIds.includes(resourceProjectId)) {
           return undefined;
         }
       } else if (resource.meta?.project !== this.context.projects?.[0]?.id) {
@@ -2109,23 +2413,54 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * Removes hidden fields from a resource as defined by the access policy.
    * This should be called for any "read" operation.
    * @param input - The input resource.
+   * @param interaction - The interaction whose access policy defines the hidden fields.
+   * @param extendedMode - Whether to keep internal meta fields. Defaults to the context's extended mode.
    * @returns The resource with hidden fields removed.
    */
-  removeHiddenFields<T extends Resource>(input: T): T {
-    const policy = satisfiedAccessPolicy(input, AccessPolicyInteraction.READ, this.context.accessPolicy);
-    if (policy?.hiddenFields) {
-      for (const field of policy.hiddenFields) {
-        this.removeField(input, field);
-      }
+  removeHiddenFields<T extends Resource>(
+    input: T,
+    interaction: AccessPolicyInteraction = AccessPolicyInteraction.READ,
+    extendedMode = this.context.extendedMode
+  ): T {
+    const policy = satisfiedAccessPolicy(input, interaction, this.context.accessPolicy);
+    for (const field of policy?.hiddenFields ?? EMPTY) {
+      removeField(input, field);
     }
-    if (!this.context.extendedMode) {
-      const meta = input.meta as Meta;
+    if (!extendedMode && input.meta) {
+      const meta = input.meta;
       meta.author = undefined;
       meta.project = undefined;
       meta.account = undefined;
+      meta.accounts = undefined;
       meta.compartment = undefined;
+      meta.deleted = undefined;
     }
     return input;
+  }
+
+  /**
+   * Diagnostic logging for access policy entry selection on create.
+   * Logs the fields listed by the entry that matches the resource with server metadata assigned,
+   * when those fields are present in the resource.
+   * @param updated - The resource before server metadata is assigned.
+   * @param result - The resource with server metadata assigned.
+   */
+  private logPostMetadataFieldMatch(updated: Resource, result: Resource): void {
+    const policy = satisfiedAccessPolicy(result, AccessPolicyInteraction.CREATE, this.context.accessPolicy);
+    const fields = [...(policy?.readonlyFields ?? []), ...(policy?.hiddenFields ?? [])];
+    const present = fields.filter((field) => {
+      const copy = deepClone(updated);
+      removeField(copy, field);
+      return !deepEquals(copy, updated);
+    });
+    if (present.length > 0) {
+      getLogger().warn('Access policy field match after metadata', {
+        resourceType: result.resourceType,
+        projectId: result.meta?.project,
+        criteria: policy?.criteria,
+        fields: present,
+      });
+    }
   }
 
   /**
@@ -2153,7 +2488,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       fieldsToRestore.push(...policy.hiddenFields);
     }
     for (const field of fieldsToRestore) {
-      this.removeField(input, field);
+      removeField(input, field);
       // only top-level fields can be restored.
       // choice-of-type fields technically aren't allowed in readonlyFields/hiddenFields,
       // but that isn't currently enforced at write time, so exclude them here
@@ -2167,44 +2502,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     return input;
   }
 
-  /**
-   * Removes a field from the input resource; supports nested fields.
-   * @param input - The input resource.
-   * @param path - The path to the field to remove
-   */
-  private removeField<T extends Resource>(input: T, path: string): void {
-    let last: any[] = [input];
-    const pathParts = path.split('.');
-    for (let i = 0; i < pathParts.length; i++) {
-      const pathPart = pathParts[i];
-
-      if (i === pathParts.length - 1) {
-        // final key part
-        last.forEach((item) => {
-          resolveFieldName(item, pathPart).forEach((k) => {
-            delete item[k];
-          });
-        });
-      } else {
-        // intermediate key part
-        const next: any[] = [];
-        for (const lastItem of last) {
-          for (const k of resolveFieldName(lastItem, pathPart)) {
-            if (lastItem[k] !== undefined) {
-              if (Array.isArray(lastItem[k])) {
-                next.push(...lastItem[k]);
-              } else if (isObject(lastItem[k])) {
-                next.push(lastItem[k]);
-              }
-            }
-          }
-        }
-        last = next;
-      }
-    }
-  }
-
-  isSuperAdmin(): boolean {
+  isSuperAdmin(): this is SuperAdminRepository {
     return !!this.context.superAdmin;
   }
 
@@ -2220,6 +2518,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param options -
    * @param options.resource - Optional resource to associate with the AuditEvent.
    * @param options.searchRequest - Optional search parameters to associate with the AuditEvent.
+   * @param options.entityDetail - Optional tagged value pairs to record as detail on the AuditEvent's entity.
    * @param options.durationMs - Duration of the operation, used for generating metrics.
    */
   private logEvent(
@@ -2229,11 +2528,33 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     options?: {
       resource?: Resource | Reference;
       searchRequest?: SearchRequest;
+      entityDetail?: AuditEventEntityDetail[];
       durationMs?: number;
     }
   ): void {
-    if (this.context.author.reference === 'system') {
-      // Don't log system events.
+    const resource = options?.resource;
+    const isSystem = this.context.author.reference === 'system';
+    const resourceType = isResource(resource) ? resource?.resourceType : undefined;
+
+    if (options?.durationMs !== undefined && outcome === AuditEventOutcome.Success) {
+      const duration = options.durationMs / 1000; // Report duration in whole seconds
+      recordHistogramValue('medplum.fhir.interaction.' + subtype.code, duration, {
+        attributes: {
+          system: isSystem,
+          resourceType,
+        },
+      });
+    }
+    incrementCounter(`medplum.fhir.interaction.${subtype.code}.count`, {
+      attributes: {
+        system: isSystem,
+        resourceType: isResource(resource) ? resource?.resourceType : undefined,
+        result: outcome === AuditEventOutcome.Success ? 'success' : 'failure',
+      },
+    });
+
+    if (isSystem && (isReadOnlyAction(subtype) || resourceType === 'AuditEvent')) {
+      // Don't log system read or audit events
       return;
     }
     let outcomeDesc: string | undefined = undefined;
@@ -2244,12 +2565,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     if (options?.searchRequest) {
       query = options.searchRequest.resourceType + formatSearchQuery(options.searchRequest);
     }
-    const resource = options?.resource;
 
     const auditEvent = createAuditEvent(
       RestfulOperationType,
       subtype,
-      this.context.projects?.[0]?.id as string,
+      this.context.projects?.[0],
       this.context.author,
       this.context.remoteAddress,
       outcome,
@@ -2257,276 +2577,145 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         description: outcomeDesc,
         resource,
         searchQuery: query,
+        entityDetail: options?.entityDetail,
         durationMs: options?.durationMs,
+        client: this.context.client,
       }
     );
     logAuditEvent(auditEvent);
 
-    if (options?.durationMs && outcome === AuditEventOutcome.Success) {
-      const duration = options.durationMs / 1000; // Report duration in whole seconds
-      recordHistogramValue('medplum.fhir.interaction.' + subtype.code, duration, {
-        attributes: {
-          resourceType: isResource(resource) ? resource?.resourceType : undefined,
-        },
-      });
-    }
-    incrementCounter(`medplum.fhir.interaction.${subtype.code}.count`, {
-      attributes: {
-        resourceType: isResource(resource) ? resource?.resourceType : undefined,
-        result: outcome === AuditEventOutcome.Success ? 'success' : 'failure',
-      },
-    });
-
     if (getConfig().saveAuditEvents && isResource(resource) && resource?.resourceType !== 'AuditEvent') {
       auditEvent.id = this.generateId();
-      this.updateResourceImpl(auditEvent, true).catch(console.error);
+      const profile = this.currentProject()?.defaultProfile?.find((o) => o.resourceType === 'AuditEvent')?.profile;
+      if (profile?.length) {
+        auditEvent.meta = { ...auditEvent.meta, profile };
+      }
+      // Clone the repository to obtain a separate RepositoryConnection for two reasons:
+      // 1. the un-awaited save must outlive the current repo's connection scope, which is marked 'ended'
+      // and closed/unusable as soon as post-commit callbacks returns (before the un-awaited save completes).
+      // 2. the un-awaited save begins a transaction (in handleStorage) which would clash with any subsequent
+      // mainline transactions started on the current Repository and cause one of them to fail.
+      // To reduce AuditEvent overhead, we could consider further decoupling AuditEvent saves from request processing
+      // by pushing them onto an in-process queue (or BullMQ) and drain/write them to the DB on an interval.
+      const accountsRepo = this.clone();
+      const saveRepo = this.clone({ skipBackgroundJobs: true }).getSystemRepo();
+      accountsRepo
+        .getAccounts(undefined, auditEvent as WithId<AuditEvent>)
+        .then((accounts) => {
+          if (accounts) {
+            auditEvent.meta = { ...auditEvent.meta, account: accounts[0], accounts };
+          }
+          return saveRepo.updateResourceImpl(auditEvent, true);
+        })
+        .catch((err) => getLogger().error('Failed to save AuditEvent', err))
+        .finally(() => {
+          accountsRepo[Symbol.dispose]();
+          saveRepo[Symbol.dispose]();
+        });
     }
   }
 
   /**
-   * Returns a database client.
+   * @deprecated Use {@link sqlRead}, {@link sqlWrite},
+   * {@link executeSql}, etc. to facilitate resource-type routing.
+   *
+   * Returns a query-capable database client.
    * Use this method when you don't care if you're in a transaction or not.
    * For example, use this method for "read by ID".
-   * The return value can either be a pool client or a pool.
-   * If in a transaction, then returns the transaction client (PoolClient).
-   * Otherwise, returns the pool (Pool).
-   * @param mode - The database mode.
+   * At runtime, this can be backed by a pool client or a pool, but the public type
+   * intentionally only exposes query operations.
+   * @param options - SQL execution metadata.
    * @returns The database client.
    */
-  getDatabaseClient(mode: DatabaseMode): Pool | PoolClient {
-    this.assertNotClosed();
-    if (this.conn) {
-      // If in a transaction, then use the transaction client.
-      return this.conn;
-    }
-    if (mode === DatabaseMode.WRITER) {
-      // If we ever use a writer, then all subsequent operations must use a writer.
-      this.mode = RepositoryMode.WRITER;
-    }
-    return getDatabasePool(this.mode === RepositoryMode.WRITER ? DatabaseMode.WRITER : mode);
-  }
-
-  /**
-   * Returns a proper database connection.
-   * Unlike getDatabaseClient(), this method always returns a PoolClient.
-   * @param mode - The database mode.
-   * @returns Database connection.
-   */
-  private async getConnection(mode: DatabaseMode): Promise<PoolClient> {
-    this.assertNotClosed();
-    if (!this.conn) {
-      this.conn = await getDatabasePool(mode).connect();
-    }
-    return this.conn;
-  }
-
-  /**
-   * Releases the database connection.
-   * Include an error to remove the connection from the pool.
-   * See: https://github.com/brianc/node-postgres/blob/master/packages/pg-pool/index.js#L333
-   * @param err - Optional error to remove the connection from the pool.
-   */
-  private releaseConnection(err?: boolean | Error): void {
-    if (this.conn) {
-      this.conn.release(err);
-      this.conn = undefined;
-    }
+  getDatabaseClient(options: ExecuteSqlOptions): PgQueryable {
+    this.assertUsable();
+    const { entry, scope } = this.connectionFor(options);
+    return entry.connection.getDatabaseClient(scope, options);
   }
 
   async withTransaction<TResult>(
-    callback: (client: PoolClient) => Promise<TResult>,
-    options?: { serializable: boolean }
+    callback: (repo: this) => Promise<TResult>,
+    options: TransactionSqlOptions
   ): Promise<TResult> {
-    const config = getConfig();
-    const transactionAttempts = config.transactionAttempts ?? defaultTransactionAttempts;
-    let error: OperationOutcomeError | undefined;
-    for (let attempt = 0; attempt < transactionAttempts; attempt++) {
-      const attemptStartTime = Date.now();
-      try {
-        const client = await this.beginTransaction(options?.serializable ? 'SERIALIZABLE' : undefined);
-        const result = await callback(client);
-        await this.commitTransaction();
-        if (attempt > 0) {
-          getLogger().info('Completed transaction', {
-            attempt,
-            attemptDurationMs: Date.now() - attemptStartTime,
-            transactionAttempts,
-            serializable: options?.serializable ?? false,
-          });
-        }
-        return result;
-      } catch (err) {
-        const operationOutcomeError = normalizeDatabaseError(err);
-        // Assigning here and throwing below is necessary to satisfy TypeScript
-        error = operationOutcomeError;
-
-        // Ensure transaction is rolled back before attempting any retry
-        await this.rollbackTransaction(operationOutcomeError);
-        if (!this.isRetryableTransactionError(operationOutcomeError)) {
-          break; // Fall through to throw statement outside of the loop
-        }
-      } finally {
-        this.endTransaction();
-      }
-
-      const attemptDurationMs = Date.now() - attemptStartTime;
-
-      if (attempt + 1 < transactionAttempts) {
-        const baseDelayMs = config.transactionExpBackoffBaseDelayMs ?? defaultExpBackoffBaseDelayMs;
-        // Attempts are 0-indexed, so first wait after first attempt will be somewhere between 75% and 125% of baseDelayMs
-        // This calculation results in something like this for the default values:
-        // Between attempt 0 and 1: 50 * (2^0) = 50 * [0.75, 1.25] = **[37.5, 63.5] ms**
-        // Between attempt 1 and 2: 50 * (2^1) = 100 * [0.75, 1.25] = **[75, 125] ms**
-        // etc...
-        const delayMs = Math.ceil(baseDelayMs * 2 ** attempt * (0.75 + Math.random() * 0.5));
-        getLogger().info('Retrying transaction', {
-          attempt,
-          attemptDurationMs,
-          transactionAttempts,
-          serializable: options?.serializable ?? false,
-          delayMs,
-          baseDelayMs,
-        });
-        await sleep(delayMs);
-      } else {
-        getLogger().info('Transaction failed final attempt', {
-          attempt,
-          attemptDurationMs,
-          transactionAttempts,
-          serializable: options?.serializable ?? false,
-        });
-      }
-    }
-
-    // Cannot be undefined: either the function returns normally from the `try` block,
-    // or `error` is assigned at top of `catch` block before reaching this line
-    throw error;
+    this.assertUsable();
+    // Resolving up front is what binds the transaction to a shard: BEGIN must be sent to one
+    // database, and connectionFor rejects any later statement that resolves elsewhere.
+    // Concurrent calls targeting different shards are safe: each gets its own connection, and the
+    // transaction-scoped repository each one hands to its callback is confined by its own shard/binding.
+    const { entry, scope } = this.connectionFor(options);
+    const shardId = entry.connection.shardId;
+    return entry.connection.withTransaction(
+      scope,
+      async (txScope) => {
+        // create transaction-scoped repository within RepositoryConnection.withTransaction callback
+        // since the callback is only invoked after a sticky PoolClient is established to begin the
+        // transaction.
+        const txnScopedRepo = this.createTransactionScopedRepo(shardId, txScope);
+        return callback(txnScopedRepo);
+      },
+      options
+    );
   }
 
-  private async beginTransaction(isolationLevel: TransactionIsolationLevel = 'REPEATABLE READ'): Promise<PoolClient> {
-    this.assertNotClosed();
-    this.transactionDepth++;
-    const conn = await this.getConnection(DatabaseMode.WRITER);
-    if (this.transactionDepth === 1) {
-      await conn.query('BEGIN ISOLATION LEVEL ' + isolationLevel);
-    } else {
-      await conn.query('SAVEPOINT sp' + this.transactionDepth);
-    }
-    return conn;
-  }
-
-  private async commitTransaction(): Promise<void> {
-    this.assertInTransaction();
-    const conn = await this.getConnection(DatabaseMode.WRITER);
-    if (this.transactionDepth === 1) {
-      await this.processPreCommit();
-      await conn.query('COMMIT');
-      this.transactionDepth--;
-      this.releaseConnection();
-      await this.processPostCommit();
-    } else {
-      await conn.query('RELEASE SAVEPOINT sp' + this.transactionDepth);
-      this.transactionDepth--;
-    }
-  }
-
-  private async rollbackTransaction(error: Error): Promise<void> {
-    this.assertInTransaction();
-    const conn = await this.getConnection(DatabaseMode.WRITER);
-    if (this.transactionDepth === 1) {
-      await conn.query('ROLLBACK');
-      this.transactionDepth--;
-      this.releaseConnection(error);
-    } else {
-      await conn.query('ROLLBACK TO SAVEPOINT sp' + this.transactionDepth);
-      this.transactionDepth--;
-    }
-  }
-
-  private endTransaction(): void {
-    if (this.transactionDepth === 0) {
-      this.releaseConnection();
-    }
-  }
-
-  private assertInTransaction(): void {
-    if (this.transactionDepth <= 0) {
-      throw new Error('Not in transaction');
-    }
-  }
-
-  async preCommit(fn: () => Promise<void>): Promise<void> {
-    if (this.transactionDepth) {
-      this.preCommitCallbacks.push(fn);
-    } else {
-      // rely on thrown errors bubbling up from here to halt the transaction
-      await fn();
-    }
-  }
-
-  private async processPreCommit(): Promise<void> {
-    const callbacks = this.preCommitCallbacks;
-    this.preCommitCallbacks = [];
-    for (const cb of callbacks) {
-      // rely on thrown errors bubbling up from here to halt the transaction
-      await cb();
-    }
-  }
-
-  async postCommit(fn: () => Promise<void>): Promise<void> {
-    if (this.transactionDepth) {
-      this.postCommitCallbacks.push(fn);
-    } else {
-      await this.invokePostCommitCallback(fn);
-    }
-  }
-
-  private async processPostCommit(): Promise<void> {
-    const callbacks = this.postCommitCallbacks;
-    this.postCommitCallbacks = [];
-    for (const cb of callbacks) {
-      await this.invokePostCommitCallback(cb);
-    }
-  }
-
-  private async invokePostCommitCallback(fn: () => Promise<void>): Promise<void> {
-    try {
-      await fn();
-    } catch (err) {
-      if (err instanceof Error) {
-        getLogger().error('Error processing post-commit callback', err);
-      } else {
-        getLogger().error('Error processing post-commit callback', { err });
-      }
-    }
+  async withStatementTimeout<TResult>(
+    options: StatementTimeoutOptions,
+    callback: () => Promise<TResult>
+  ): Promise<TResult> {
+    this.assertUsable();
+    // The timeout is set on one physical connection, so it only covers work on that shard.
+    const { entry } = this.connectionFor(options);
+    return entry.connection.withStatementTimeout(options, callback);
   }
 
   /**
-   * Checks whether an error represents a serialization conflict that can safely be retried.
-   * NOTE: Retrying a transaction must be done in full: the entire `Repository.withTransaction()` block
-   * should be re-executed, in a new transaction.
-   * @param err - The error to check.
-   * @returns True if the error indicates a retryable transaction failure.
+   * Registers work to run just before the current transaction commits, or immediately when there is
+   * no transaction.
+   *
+   * Inside a transaction the callback runs before `COMMIT`, so it is still bound to that
+   * transaction's shard: reaching another shard from it throws, and because the transaction is still
+   * open, the failure rolls it back. Outside a transaction nothing is bound and the callback may
+   * reach any shard.
+   * @param fn - The work to run.
+   * @returns A promise resolving once the callback is registered, or once it has run when there is
+   * no transaction to defer until.
    */
-  private isRetryableTransactionError(err: OperationOutcomeError): boolean {
-    if (this.transactionDepth) {
-      // Nested transactions (i.e. savepoints) are NOT retryable per the Postgres docs;
-      // the entire transaction must have been rolled back before anything can be retried:
-      // "It is important to retry the complete transaction, including all logic
-      // that decides which SQL to issue and/or which values to use"
-      // @see https://www.postgresql.org/docs/16/mvcc-serialization-failure-handling.html
-      return false;
-    }
-    if (err.outcome.issue.length !== 1) {
-      // Multiple errors combined cannot be guaranteed to be retryable
-      return false;
-    }
+  async preCommit(fn: () => void | Promise<void>): Promise<void> {
+    this.assertUsable();
+    const { entry, scope } = this.callbackTarget();
+    return entry.connection.preCommit(scope, async () => fn());
+  }
 
-    const issue = err.outcome.issue[0];
-    return Boolean(
-      issue.code === 'conflict' &&
-        issue.details?.coding?.some((c) => retryableTransactionErrorCodes.includes(c.code as string))
-    );
+  /**
+   * Registers work to run after the current transaction commits, or immediately when there is no
+   * transaction.
+   *
+   * Either way the callback runs with no shard bound — `COMMIT` has already returned — so it may
+   * reach any shard, including one the transaction could not have touched. This is the seam for work
+   * that has to span shards: do it after the single-shard transaction commits rather than inside it.
+   * Errors are swallowed and logged, so a callback that must not fail silently has to report its own
+   * outcome.
+   * @param fn - The work to run.
+   * @returns A promise resolving once the callback is registered, or once it has run when there is
+   * no transaction to defer until.
+   */
+  async postCommit(fn: () => void | Promise<void>): Promise<void> {
+    this.assertUsable();
+    const { entry, scope } = this.callbackTarget();
+    return entry.connection.postCommit(scope, async () => fn());
+  }
+
+  /**
+   * The connection that pre/post-commit callbacks are registered on: the one holding this
+   * repository's active transaction or the default shard's when there is no txn; in which
+   * case the connection invokes the callback immediately.
+   *
+   * Needs no reachability check: the target is by construction either the bound shard or, when
+   * unbound, this repository's own, so {@link assertShardReachable} could never reject it.
+   * @returns The connection entry and the scope to present to it.
+   */
+  private callbackTarget(): { entry: ConnectionEntry; scope: ConnectionScope } {
+    const entry = this.connections.entryFor(this.transaction?.shardId ?? this.shardId);
+    return { entry, scope: this.scopeFor(entry) };
   }
 
   /**
@@ -2536,15 +2725,16 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @returns The cache entry if found; otherwise, undefined.
    */
   private async getCacheEntry<T extends Resource>(
-    resourceType: string,
+    resourceType: ResourceType,
     id: string
   ): Promise<CacheEntry<WithId<T>> | undefined> {
     // No cache access allowed mid-transaction
-    if (this.transactionDepth) {
+    if (this.inOwnTransaction()) {
       return undefined;
     }
-    const cachedValue = await getRedis().get(getCacheKey(resourceType, id));
-    return cachedValue ? (JSON.parse(cachedValue) as CacheEntry<WithId<T>>) : undefined;
+    this.recordCacheAccess('read', resourceType, 'repo.getCacheEntry');
+    const entry = await getResourceCacheEntry<T>(resourceType, id);
+    return this.cacheEntryOnShard(entry);
   }
 
   /**
@@ -2552,42 +2742,51 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param references - Array of FHIR references.
    * @returns Array of cache entries or undefined.
    */
-  private async getCacheEntries(references: Reference[]): Promise<(CacheEntry | undefined)[]> {
+  private async getCacheEntries(references: readonly Reference[]): Promise<(CacheEntry | undefined)[]> {
     // No cache access allowed mid-transaction
-    if (this.transactionDepth) {
+    if (this.inOwnTransaction()) {
       return new Array(references.length);
     }
-    const referenceKeys = references.map((r) => r.reference as string);
-    if (referenceKeys.length === 0) {
-      // Return early to avoid calling mget() with no args, which is an error
-      return [];
+
+    this.recordCacheAccess('read', getResourceTypesFromReferences(references), 'repo.getCacheEntries');
+    const entries = await getResourceCacheEntries(references);
+    for (let i = 0; i < entries.length; i++) {
+      entries[i] = this.cacheEntryOnShard(entries[i]);
     }
-    return (await getRedis().mget(referenceKeys)).map((cachedValue) =>
-      cachedValue ? (JSON.parse(cachedValue) as CacheEntry) : undefined
-    );
+    return entries;
+  }
+
+  /**
+   * An entry cached by a repository on another shard is a copy this repository's database may not hold,
+   * so reads treat it as a miss.
+   * @param entry - The cache entry.
+   * @returns The entry if it was cached from the shard this repository reads its resource type from.
+   */
+  private cacheEntryOnShard<T extends Resource>(entry: CacheEntry<T> | undefined): CacheEntry<T> | undefined {
+    if (entry) {
+      return entry.shardId === getResourceTypeShardId(this.shardId, entry.resource.resourceType) ? entry : undefined;
+    }
+    return undefined;
   }
 
   /**
    * Writes a cache entry to Redis.
    * @param resource - The resource to cache.
+   * @param options - Optional write options.
+   * @param options.force - Create the entry even if it does not already exist.
    */
-  private async setCacheEntry(resource: WithId<Resource>): Promise<void> {
+  private async setCacheEntry(resource: WithId<Resource>, options?: { force?: boolean }): Promise<void> {
     // No cache access allowed mid-transaction
-    if (this.transactionDepth) {
+    if (this.inOwnTransaction()) {
       const cachedResource = deepClone(resource);
       await this.postCommit(() => {
-        return this.setCacheEntry(cachedResource);
+        return this.setCacheEntry(cachedResource, options);
       });
       return;
     }
 
-    const projectId = resource.meta?.project;
-    await getRedis().set(
-      getCacheKey(resource.resourceType, resource.id),
-      stringify({ resource, projectId }),
-      'EX',
-      REDIS_CACHE_EX_SECONDS
-    );
+    this.recordCacheAccess('write', resource.resourceType, 'repo.setCacheEntry');
+    await setResourceCacheEntry(resource, getResourceTypeShardId(this.shardId, resource.resourceType), options);
   }
 
   /**
@@ -2595,14 +2794,15 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param resourceType - The resource type.
    * @param id - The resource ID.
    */
-  private async deleteCacheEntry(resourceType: string, id: string): Promise<void> {
+  private async deleteCacheEntry(resourceType: ResourceType, id: string): Promise<void> {
     // No cache access allowed mid-transaction
-    if (this.transactionDepth) {
+    if (this.inOwnTransaction()) {
       await this.postCommit(() => this.deleteCacheEntry(resourceType, id));
       return;
     }
 
-    await getRedis().del(getCacheKey(resourceType, id));
+    this.recordCacheAccess('write', resourceType, 'repo.deleteCacheEntry');
+    await deleteResourceCacheEntry(resourceType, id);
   }
 
   /**
@@ -2610,168 +2810,328 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @param resourceType - The resource type.
    * @param ids - The resource IDs.
    */
-  private async deleteCacheEntries(resourceType: string, ids: string[]): Promise<void> {
+  private async deleteCacheEntries(resourceType: ResourceType, ids: string[]): Promise<void> {
     // No cache access allowed mid-transaction
-    if (this.transactionDepth) {
+    if (this.inOwnTransaction()) {
       await this.postCommit(() => this.deleteCacheEntries(resourceType, ids));
       return;
     }
 
-    const cacheKeys = ids.map((id) => {
-      return getCacheKey(resourceType, id);
-    });
-
-    await getRedis().del(cacheKeys);
+    this.recordCacheAccess('write', resourceType, 'repo.deleteCacheEntries');
+    await deleteResourceCacheEntries(resourceType, ids);
   }
 
-  async ensureInTransaction<TResult>(callback: (client: PoolClient) => Promise<TResult>): Promise<TResult> {
-    if (this.transactionDepth) {
-      const client = await this.getConnection(DatabaseMode.WRITER);
-      return callback(client);
-    } else {
-      return this.withTransaction(callback);
+  /**
+   * Records a resource cache access against the shard-boundary inventory.
+   *
+   * Called after each cache method's transaction guard, so it reflects an actual Redis round trip: a
+   * write deferred by an open transaction records later, when its post-commit callback re-enters.
+   *
+   * Recorded against this repository's own shard rather than routed by the types it touches. A cache
+   * access that spans shards is exactly what this inventory exists to surface, so it has to be logged
+   * rather than rejected — and `resolveShardId` would throw on it. Revisit once the cache is
+   * partitioned alongside the databases and a cache access has a shard of its own to resolve to.
+   * @param operation - Whether the access reads or writes.
+   * @param resourceTypes - The resource types the access touches.
+   * @param source - Short label identifying the call site.
+   */
+  private recordCacheAccess(operation: 'read' | 'write', resourceTypes: ResourceTypeInput, source: string): void {
+    const types = normalizeResourceTypes(resourceTypes);
+    if (types.size === 0) {
+      return;
     }
+    this.connections.entryFor(this.shardId).connection.recordResourceAccess('cache', operation, types, source);
   }
 
-  getConfig(): RepositoryContext {
+  async ensureInTransaction<TResult>(
+    callback: (repo: this) => Promise<TResult>,
+    options: TransactionSqlOptions
+  ): Promise<TResult> {
+    this.assertUsable();
+    const { entry } = this.connectionFor(options);
+    if (entry.connection.isInTransaction()) {
+      entry.connection.recordResourceAccess('sql', 'transaction', options.resourceTypes, options.source);
+      return callback(this);
+    }
+
+    return this.withTransaction(callback, options);
+  }
+
+  getConfig(): Readonly<RepositoryContext> {
     return this.context;
   }
 
   [Symbol.dispose](removeConnection?: boolean): void {
-    this.assertNotClosed();
-    if (this.disposable) {
-      if (this.transactionDepth > 0) {
-        // Bad state, remove connection from pool
-        getLogger().error('Closing Repository with active transaction');
-        this.releaseConnection(new Error('Closing Repository with active transaction'));
-      } else {
-        // Good state, return healthy connection to pool
-        this.releaseConnection(removeConnection);
-      }
+    // idempotent
+    if (this.closed) {
+      return;
     }
     this.closed = true;
-  }
-
-  private assertNotClosed(): void {
-    if (this.closed) {
-      throw new Error('Already closed');
+    if (this.ownsConnections) {
+      this.connections[Symbol.dispose](removeConnection);
     }
   }
-}
 
-const REDIS_CACHE_EX_SECONDS = 24 * 60 * 60; // 24 hours in seconds
-const PROFILE_CACHE_EX_SECONDS = 5 * 60; // 5 minutes in seconds
-
-/**
- * Returns the redis cache key for the given resource type and resource ID.
- * @param resourceType - The resource type.
- * @param id - The resource ID.
- * @returns The Redis cache key.
- */
-function getCacheKey(resourceType: string, id: string): string {
-  return `${resourceType}/${id}`;
-}
-
-/**
- * Writes a FHIR profile cache entry to Redis.
- * @param profile - The profile structure definition.
- */
-async function cacheProfile(profile: StructureDefinition): Promise<void> {
-  if (!profile.url || !profile.meta?.project) {
-    return;
+  isClosed(): boolean {
+    if (this.closed) {
+      return true;
+    }
+    // Only a transaction scope can end. An unbound repository presents each connection's root scope,
+    // which has no parent and never leaves 'active', so there is nothing else to check.
+    const bound = this.boundEntry();
+    return bound ? bound.connection.isScopeEnded(this.scopeFor(bound)) : false;
   }
-  profile = await getSystemRepo().readReference(createReference(profile));
-  await getRedis().set(
-    getProfileCacheKey(profile.meta?.project as string, profile.url),
-    JSON.stringify({ resource: profile, projectId: profile.meta?.project }),
-    'EX',
-    PROFILE_CACHE_EX_SECONDS
-  );
-}
 
-/**
- * Writes a FHIR profile cache entry to Redis.
- * @param profile - The profile structure definition.
- */
-async function removeCachedProfile(profile: StructureDefinition): Promise<void> {
-  if (!profile.url || !profile.meta?.project) {
-    return;
+  /**
+   * Asserts this repository may currently use the connections it is allowed to reach.
+   */
+  private assertUsable(): void {
+    if (this.isClosed()) {
+      throw new Error('Already closed');
+    }
+    const bound = this.boundEntry();
+    // While bound to a live transaction a repository is confined to that one shard, so only that
+    // connection's scope governs its usability.
+    if (bound) {
+      bound.connection.assertScope(this.scopeFor(bound));
+      return;
+    }
+    // An unbound repository may reach any shard, so every connection must be usable. This is what
+    // locks out a parent repository for the duration of its own child transaction: it presents the
+    // root scope, which is an ancestor of the transaction scope rather than the current one.
+    for (const entry of this.connections.entries()) {
+      entry.connection.assertScope(entry.rootScope);
+    }
   }
-  await getRedis().del(getProfileCacheKey(profile.meta.project, profile.url));
+
+  /**
+   * The connection carrying this repository's transaction binding, live or not.
+   *
+   * Deliberately independent of whether that transaction is still open: a repository bound to an
+   * ended scope must stay dead, which is what {@link isClosed} and {@link assertUsable} rely on.
+   * For "is a transaction actually open right now", use {@link inOwnTransaction}.
+   * @returns The bound entry, or undefined when this repository holds no binding.
+   */
+  private boundEntry(): ConnectionEntry | undefined {
+    return this.transaction && this.connections.peek(this.transaction.shardId);
+  }
+
+  /**
+   * @returns True if this repository is inside its own open transaction.
+   */
+  private inOwnTransaction(): boolean {
+    return this.boundEntry()?.connection.isInTransaction() ?? false;
+  }
 }
+
+declare const superAdminRepository: unique symbol;
+export type SuperAdminRepository = Repository & {
+  readonly [superAdminRepository]: true;
+};
+
+declare const systemRepository: unique symbol;
+export type SystemRepository = SuperAdminRepository & {
+  readonly [systemRepository]: true;
+};
+
+type SystemRepositoryContextDefaults = Pick<RepositoryContext, 'skipBackgroundJobs'>;
 
 /**
- * Returns the redis cache key for the given profile resource.
- * @param projectId - The ID of the Project to which the profile belongs.
- * @param url - The canonical URL of the profile.
- * @returns The Redis cache key.
+ * Creates a SystemRepository for the specified shard.
+ * @param routing - Shard routing information.
+ * @param connections - Optional connection set to share, for transaction support.
+ * @param transaction - Optional transaction binding to inherit from the sharing repository.
+ * @param contextDefaults - Optional context defaults to apply before the fixed SystemRepository context.
+ * @returns A SystemRepository instance.
  */
-function getProfileCacheKey(projectId: string, url: string): string {
-  return `Project/${projectId}/StructureDefinition/${url}`;
-}
-
-export function getSystemRepo(conn?: PoolClient): Repository {
-  return new Repository(
+function createSystemRepository(
+  routing: ShardRouting,
+  connections?: RepositoryConnections,
+  transaction?: TransactionBinding,
+  contextDefaults?: SystemRepositoryContextDefaults
+): SystemRepository {
+  const repo = new Repository(
     {
+      ...contextDefaults,
+      routing,
       superAdmin: true,
       strictMode: true,
       extendedMode: true,
+      accessPolicy: undefined,
       author: {
         reference: 'system',
       },
       // System repo does not have an associated Project; it can write to any
     },
-    conn
+    connections,
+    transaction
+  );
+
+  return asSystemRepository(repo);
+}
+
+function asSystemRepository(repo: Repository): SystemRepository {
+  if (!repo.isSuperAdmin()) {
+    throw new Error('System repository is not a super admin');
+  }
+  const context = repo.getConfig();
+  if (context.author.reference !== 'system') {
+    throw new Error('Repository author is not the system');
+  }
+  if (context.accessPolicy) {
+    throw new Error('System repository cannot have access policy');
+  }
+  if (context.projects) {
+    throw new Error('System repository cannot have projects');
+  }
+
+  return repo as SystemRepository;
+}
+
+/*
+SystemRepository getters in order of preference:
+
+1. repo.getSystemRepo() - If a non-system repo is already available, elevate it to a SystemRepository
+2. AuthenticatedRequestContext.systemRepo() - If in an authenticated request handler, a shortcut for ctx.repo.getSystemRepo()
+3. getProjectSystemRepo(projectOrIdOrReference) - If a project, project ID, or Project reference is available. This should
+    typically be used in pre-authed code before an AuthenticatedRequestContext has been established.
+4. getGlobalSystemRepo() - If none of the above are applicable, the global system last resort. There should
+    be a very good reason for using it; often also in pre-auth code. Supply a comment explaining why its being used.
+
+You'll also notice getShardSystemRepo(), but there's very little reason this one should be needed right now. It's
+mostly intended for system-level, super-admin triggered operations against a particular DB.
+*/
+
+/**
+ * Returns a SystemRepository for the global shard.
+ *
+ * Use this for operations that don't have project context:
+ * - Authentication (before project is known)
+ * - Looking up Users, Logins, ClientApplications
+ * - Cross-project operations by super admins
+ *
+ * @returns A SystemRepository for the global shard.
+ */
+export function getGlobalSystemRepo(): SystemRepository {
+  return createSystemRepository({ kind: 'global-only' });
+}
+
+/**
+ * This is a sharding future-proofing function that returns a SystemRepository for the specified shard.
+ * Prefer using `Repository.getSystemRepo` or `getProjectSystemRepo` if working in the context of a project
+ * or `getGlobalSystemRepo` if intentionally working in the global shard.
+ * @param shardId - The shard ID.
+ * @param connection - Optional caller-owned repository connection to use in the new Repository.
+ * The repository is then limited to that connection's shard; see `RepositoryConnections`.
+ * @param contextDefaults - Optional context defaults to apply before the fixed SystemRepository context.
+ * @returns A SystemRepository for the specified shard.
+ */
+export function getShardSystemRepo(
+  shardId: string,
+  connection?: RepositoryConnection,
+  contextDefaults?: SystemRepositoryContextDefaults
+): SystemRepository {
+  return createSystemRepository(
+    { kind: 'project-shard', shardId },
+    connection && new RepositoryConnections(connection),
+    undefined,
+    contextDefaults
   );
 }
 
-function lowercaseFirstLetter(str: string): string {
-  return str.charAt(0).toLowerCase() + str.slice(1);
+/**
+ * Returns a SystemRepository for the specified project's shard.
+ *
+ * Note: resolves to getShardSystemRepo(TODO_SHARD_ID) until realproject-shard
+ * routing is implemented.
+ *
+ * @param _projectId - The project's ID, reference, or resource.
+ * @returns A SystemRepository for the project's shard.
+ */
+export async function getProjectSystemRepo(
+  _projectId: string | Reference<Project> | WithId<Project>
+): Promise<SystemRepository> {
+  // Eventually, this will resolve the project's shard and return
+  // a SystemRepository for that shard.
+  // But for now, all projects are on the global shard.
+  return getShardSystemRepo(TODO_SHARD_ID);
 }
 
-function resolveFieldName(input: any, fieldName: string): string[] {
-  if (!fieldName.endsWith('[x]')) {
-    return [fieldName];
-  }
+const patchOperationDefinition: OperationDefinition = {
+  resourceType: 'OperationDefinition',
+  name: 'FHIRPatch',
+  code: 'UNUSED',
+  kind: 'operation',
+  status: 'unknown',
+  system: false,
+  type: false,
+  instance: false,
+  parameter: [
+    makeOperationDefinitionParameter('in', 'operation', undefined, 1, '*', [
+      makeOperationDefinitionParameter('in', 'type', 'code', 1, '1'),
+      makeOperationDefinitionParameter('in', 'path', 'string', 1, '1'),
+      makeOperationDefinitionParameter('in', 'name', 'string', 0, '1'),
+      makeOperationDefinitionParameter('in', 'value', 'Any', 0, '1'),
+      makeOperationDefinitionParameter('in', 'index', 'integer', 0, '1'),
+      makeOperationDefinitionParameter('in', 'source', 'integer', 0, '1'),
+      makeOperationDefinitionParameter('in', 'destination', 'integer', 0, '1'),
+    ]),
+  ],
+};
 
-  const baseKey = fieldName.slice(0, -3);
-  return Object.keys(input).filter((k) => {
-    if (k.startsWith(baseKey)) {
-      const maybePropertyType = k.substring(baseKey.length);
-      if (maybePropertyType in PropertyType || lowercaseFirstLetter(maybePropertyType) in PropertyType) {
-        return true;
-      }
-    }
-    return false;
-  });
-}
-
-export function setTypedPropertyValue(target: TypedValue, path: string, replacement: TypedValue): void {
-  let patchPath = '/' + path.replaceAll(/\[|\]\.|\./g, '/');
-  if (patchPath.endsWith(']')) {
-    patchPath = patchPath.slice(0, -1);
-  }
-  patchObject(target.value, [{ op: 'replace', path: patchPath, value: replacement.value }]);
-}
-
-const textEncoder = new TextEncoder();
+const SuperAdminProjectIdEditableResourceTypes = ['User', 'Subscription'];
 
 /**
- * Apply a maximum string length to ensure the value can accommodate the maximum
- * size for a btree index entry: 2704 bytes. If the string is too large,
- * be as conservative as possible to avoid write errors by truncating to 675 characters
- * to accommodate the entire string being 4-byte UTF-8 code points.
- * @param value - The column value to truncate.
- * @returns The possibly truncated column value.
+ * Returns true if an archived version belongs to the project being restored.
+ * Besides meta.project, checks the fields that login and access control use to resolve a project,
+ * so a crafted archive cannot grant itself access to another project.
+ * @param resource - The archived version.
+ * @param projectId - The project being restored.
+ * @returns True if the version belongs to the project.
  */
-function truncateTextColumn(value: string | undefined): string | undefined {
-  if (!value) {
-    return undefined;
+function isRestorableToProject(resource: Resource, projectId: string): boolean {
+  if (resource.meta?.deleted) {
+    // Older tombstones have no meta.project; the conflict check still protects other projects
+    return (resource.meta.project ?? projectId) === projectId;
   }
-
-  if (textEncoder.encode(value).length <= 2704) {
-    return value;
+  if (resource.meta?.project !== projectId) {
+    return false;
   }
+  switch (resource.resourceType) {
+    case 'Project':
+      return resource.id === projectId;
+    case 'ProjectMembership':
+    case 'User':
+      return resolveId(resource.project) === projectId;
+    default:
+      return true;
+  }
+}
 
-  return Array.from(value).slice(0, 675).join('');
+const superAdminProjectFields = [
+  'active',
+  'superAdmin',
+  'features',
+  'link',
+  'systemSetting',
+  'systemSecret',
+  'strictMode',
+] as const;
+
+/**
+ * Replaces the Project fields that only super admins can set with the target's current values.
+ * @param project - The archived Project version.
+ * @param existing - The target's current Project, if any.
+ * @returns The Project with the target's super admin fields.
+ */
+function replaceSuperAdminProjectFields(project: Project, existing: Project | undefined): Project {
+  const result = { ...project };
+  for (const field of superAdminProjectFields) {
+    if (existing?.[field] === undefined) {
+      delete result[field];
+    } else {
+      Object.assign(result, { [field]: existing[field] });
+    }
+  }
+  return result;
 }

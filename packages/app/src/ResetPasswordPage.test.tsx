@@ -24,7 +24,7 @@ function setup(): UserEvent {
 }
 
 describe('ResetPasswordPage', () => {
-  const grecaptchaResolved = jest.fn();
+  const grecaptchaResolved = vi.fn();
 
   beforeAll(() => {
     Object.defineProperty(globalThis, 'grecaptcha', {
@@ -41,16 +41,16 @@ describe('ResetPasswordPage', () => {
   });
 
   beforeEach(() => {
-    jest.resetModules();
+    vi.resetModules();
   });
 
   afterEach(() => {
-    jest.clearAllMocks();
+    vi.clearAllMocks();
   });
 
   test('Renders', () => {
     setup();
-    expect(screen.getByRole('button', { name: 'Reset password' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reset Password' })).toBeInTheDocument();
   });
 
   test('Submit success with recaptcha site key', async () => {
@@ -58,7 +58,7 @@ describe('ResetPasswordPage', () => {
     const user = setup();
 
     await user.type(screen.getByLabelText('Email *'), 'admin@example.com');
-    await user.click(screen.getByRole('button', { name: 'Reset password' }));
+    await user.click(screen.getByRole('button', { name: 'Reset Password' }));
 
     expect(grecaptchaResolved).toHaveBeenCalled();
     expect(screen.getByText('password reset email will be sent', { exact: false })).toBeInTheDocument();
@@ -69,7 +69,7 @@ describe('ResetPasswordPage', () => {
     const user = setup();
 
     await user.type(screen.getByLabelText('Email *'), 'admin@example.com');
-    await user.click(screen.getByRole('button', { name: 'Reset password' }));
+    await user.click(screen.getByRole('button', { name: 'Reset Password' }));
     expect(grecaptchaResolved).not.toHaveBeenCalled();
     expect(screen.getByText('password reset email will be sent', { exact: false })).toBeInTheDocument();
   });

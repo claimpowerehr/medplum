@@ -3,13 +3,12 @@
 import { Notifications } from '@mantine/notifications';
 import type { ProfileResource } from '@medplum/core';
 import { createReference, generateId, getReferenceString, getWebSocketUrl, sleep } from '@medplum/core';
-import type { Bundle, Communication } from '@medplum/fhirtypes';
+import type { Bundle, Communication, DocumentReference } from '@medplum/fhirtypes';
 import { BartSimpson, DrAliceSmith, HomerSimpson, MockClient, MockSubscriptionManager } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
 import crypto from 'node:crypto';
 import type { JSX } from 'react';
 import { useState } from 'react';
-import { MemoryRouter } from 'react-router';
 import { act, fireEvent, render, screen } from '../../test-utils/render';
 import type { BaseChatProps } from './BaseChat';
 import { BaseChat } from './BaseChat';
@@ -83,7 +82,7 @@ describe('BaseChat', () => {
       getWebSocketUrl(defaultMedplum.getBaseUrl(), '/ws/subscriptions-r4'),
       { mockReconnectingWebSocket: true }
     );
-    defaultMedplum.setSubscriptionManager(defaultSubManager);
+    defaultMedplum.mock.setSubscriptionManager(defaultSubManager);
   });
 
   function TestComponent(props: TestComponentProps): JSX.Element | null {
@@ -97,10 +96,10 @@ describe('BaseChat', () => {
   ): Promise<{ rerender: (props: TestComponentProps) => Promise<void> }> {
     const { rerender: _rerender } = await act(async () =>
       render(<TestComponent {...props} />, ({ children }) => (
-        <MemoryRouter>
+        <MedplumProvider medplum={medplum ?? defaultMedplum}>
           <Notifications />
-          <MedplumProvider medplum={medplum ?? defaultMedplum}>{children}</MedplumProvider>
-        </MemoryRouter>
+          {children}
+        </MedplumProvider>
       ))
     );
     return {
@@ -133,7 +132,7 @@ describe('BaseChat', () => {
 
   test('Loads initial messages and can receive new ones', async () => {
     const medplum = new MockClient({ profile: HomerSimpson });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
     await Promise.all([
       createCommunication(medplum, { sender: drAliceReference, recipient: [homerReference] }),
       createCommunication(medplum),
@@ -167,7 +166,7 @@ describe('BaseChat', () => {
   });
 
   test('Sending a message', async () => {
-    const sendMessage = jest.fn();
+    const sendMessage = vi.fn();
 
     await setup({
       title: 'Test Chat',
@@ -175,7 +174,7 @@ describe('BaseChat', () => {
       sendMessage,
     });
 
-    const chatInput = screen.getByPlaceholderText('Type a message...') as HTMLInputElement;
+    const chatInput = screen.getByPlaceholderText('Type a message...');
     expect(chatInput).toBeInTheDocument();
     act(() => {
       fireEvent.change(chatInput, { target: { value: "Doc, I can't feel my legs!" } });
@@ -183,11 +182,11 @@ describe('BaseChat', () => {
     act(() => {
       fireEvent.click(screen.getByRole('button', { name: /send message/i }));
     });
-    expect(sendMessage).toHaveBeenLastCalledWith("Doc, I can't feel my legs!");
+    expect(sendMessage).toHaveBeenLastCalledWith("Doc, I can't feel my legs!", undefined, undefined);
   });
 
   test('`onMessageReceived` called on incoming message', async () => {
-    const onMessageReceived = jest.fn();
+    const onMessageReceived = vi.fn();
 
     await setup({
       title: 'Test Chat',
@@ -216,7 +215,7 @@ describe('BaseChat', () => {
   });
 
   test('`onMessageReceived` not called on outgoing message', async () => {
-    const onMessageReceived = jest.fn();
+    const onMessageReceived = vi.fn();
 
     await setup({
       title: 'Test Chat',
@@ -242,8 +241,8 @@ describe('BaseChat', () => {
   });
 
   test('`onMessageUpdated` called on incoming message update', async () => {
-    const onMessageReceived = jest.fn();
-    const onMessageUpdated = jest.fn();
+    const onMessageReceived = vi.fn();
+    const onMessageUpdated = vi.fn();
 
     await setup({
       title: 'Test Chat',
@@ -313,7 +312,7 @@ describe('BaseChat', () => {
     expect(screen.getByText('Hello again!')).toBeInTheDocument();
 
     await act(async () => {
-      medplum.setProfile(BartSimpson);
+      medplum.mock.setProfile(BartSimpson);
       await rerender(baseProps);
     });
 
@@ -343,7 +342,7 @@ describe('BaseChat', () => {
 
   test('Notifies user when disconnected and reconnected, refetches message after reconnect', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     await Promise.all([
       createCommunication(medplum, { sender: drAliceReference, recipient: [homerReference] }),
@@ -407,7 +406,7 @@ describe('BaseChat', () => {
 
   test('Displays an error notification when a subscription error occurs', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     const baseProps = {
       title: 'Test Chat',
@@ -444,13 +443,13 @@ describe('BaseChat', () => {
 
   test('Calls onError cb when `onError` is specified', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     const baseProps = {
       title: 'Test Chat',
       query: HOMER_DR_ALICE_CHAT_QUERY,
       sendMessage: () => undefined,
-      onError: jest.fn(),
+      onError: vi.fn(),
     };
 
     await Promise.all([
@@ -482,7 +481,7 @@ describe('BaseChat', () => {
 
   test('Day sections are displayed when messages span multiple days', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     const today = new Date();
     const yesterday = new Date(today);
@@ -547,7 +546,7 @@ describe('BaseChat', () => {
 
   test('Day sections are not duplicated for messages on the same day', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     const today = new Date();
     const todayMorning = new Date(today);
@@ -594,9 +593,9 @@ describe('BaseChat', () => {
 
   test('Scrolls to bottom when new messages arrive', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
-    const mockScrollTo = jest.fn();
+    const mockScrollTo = vi.fn();
     Object.defineProperty(HTMLElement.prototype, 'scrollTo', {
       value: mockScrollTo,
       writable: true,
@@ -662,7 +661,7 @@ describe('BaseChat', () => {
 
   test('BaseChat returns null when profile is null', async () => {
     const medplum = new MockClient({ profile: null });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     await setup(
       {
@@ -678,9 +677,184 @@ describe('BaseChat', () => {
     expect(screen.queryByText('Hello, Medplum!')).not.toBeInTheDocument();
   });
 
+  test('uploadEnabled defaults to false - no attach button shown', async () => {
+    await setup({
+      title: 'Test Chat',
+      query: HOMER_DR_ALICE_CHAT_QUERY,
+      sendMessage: () => undefined,
+    });
+    expect(screen.queryByRole('button', { name: /attach file/i })).not.toBeInTheDocument();
+  });
+
+  test('uploadEnabled shows attach button', async () => {
+    await setup({
+      title: 'Test Chat',
+      query: HOMER_DR_ALICE_CHAT_QUERY,
+      sendMessage: () => undefined,
+      uploadEnabled: true,
+    });
+    expect(screen.getByRole('button', { name: /attach file/i })).toBeInTheDocument();
+  });
+
+  test('Messages with contentAttachment show filename and icon', async () => {
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [
+        {
+          contentAttachment: {
+            title: 'report.pdf',
+            url: 'https://example.com/report.pdf',
+            contentType: 'application/pdf',
+          },
+        },
+      ],
+    });
+
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined }, medplum);
+
+    expect(await screen.findByText('report.pdf')).toBeInTheDocument();
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  test('Messages with contentReference show document title', async () => {
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    const docRef = await medplum.createResource<DocumentReference>({
+      resourceType: 'DocumentReference',
+      status: 'current',
+      content: [
+        {
+          attachment: { title: 'summary.pdf', url: 'https://example.com/summary.pdf', contentType: 'application/pdf' },
+        },
+      ],
+    });
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [{ contentReference: createReference(docRef) }],
+    });
+
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined }, medplum);
+
+    expect(await screen.findByText('summary.pdf')).toBeInTheDocument();
+  });
+
+  test('3-dots menu appears for messages with attachment', async () => {
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [{ contentAttachment: { title: 'file.pdf', url: 'https://example.com/file.pdf' } }],
+    });
+
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined }, medplum);
+
+    expect(await screen.findByRole('button', { name: /attachment options/i })).toBeInTheDocument();
+  });
+
+  test('3-dots menu does not appear for text-only messages', async () => {
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined });
+
+    const bundle = await createCommunicationSubBundle(defaultMedplum);
+    act(() => {
+      defaultSubManager.emitEventForCriteria(`Communication?${HOMER_DR_ALICE_CHAT_QUERY}`, {
+        type: 'message',
+        payload: bundle,
+      });
+    });
+
+    expect(await screen.findByText('Hello, Medplum!')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /attachment options/i })).not.toBeInTheDocument();
+  });
+
+  test('onViewInDocuments called when View in Documents clicked', async () => {
+    const onViewInDocuments = vi.fn();
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    const docRef = await medplum.createResource<DocumentReference>({
+      resourceType: 'DocumentReference',
+      status: 'current',
+      content: [{ attachment: { title: 'report.pdf', url: 'https://example.com/report.pdf' } }],
+    });
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [{ contentReference: createReference(docRef) }],
+    });
+
+    await setup(
+      { title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined, onViewInDocuments },
+      medplum
+    );
+
+    const menuButton = await screen.findByRole('button', { name: /attachment options/i });
+    await act(() => fireEvent.click(menuButton));
+
+    const viewItem = await screen.findByRole('menuitem', { name: /view in documents/i });
+    await act(() => fireEvent.click(viewItem));
+
+    expect(onViewInDocuments).toHaveBeenCalledWith(createReference(docRef));
+  });
+
+  test('Download opens new tab with safe https URL', async () => {
+    const mockOpen = vi.spyOn(window, 'open').mockReturnValue(null);
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [{ contentAttachment: { title: 'file.pdf', url: 'https://example.com/file.pdf' } }],
+    });
+
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined }, medplum);
+
+    const menuButton = await screen.findByRole('button', { name: /attachment options/i });
+    await act(() => fireEvent.click(menuButton));
+
+    const downloadItem = await screen.findByRole('menuitem', { name: /download/i });
+    await act(() => fireEvent.click(downloadItem));
+
+    expect(mockOpen).toHaveBeenCalledWith('https://example.com/file.pdf', '_blank', 'noopener,noreferrer');
+    mockOpen.mockRestore();
+  });
+
+  test('Download blocked for non-http URLs', async () => {
+    const mockOpen = vi.spyOn(window, 'open').mockReturnValue(null);
+    const medplum = new MockClient({ profile: DrAliceSmith });
+    medplum.mock.setSubscriptionManager(defaultSubManager);
+
+    await createCommunication(medplum, {
+      sender: homerReference,
+      recipient: [drAliceReference],
+      payload: [{ contentAttachment: { title: 'evil.pdf', url: 'javascript:alert(1)' } }],
+    });
+
+    await setup({ title: 'Test Chat', query: HOMER_DR_ALICE_CHAT_QUERY, sendMessage: () => undefined }, medplum);
+
+    const menuButton = await screen.findByRole('button', { name: /attachment options/i });
+    await act(() => fireEvent.click(menuButton));
+
+    const downloadItem = await screen.findByRole('menuitem', { name: /download/i });
+    await act(() => fireEvent.click(downloadItem));
+
+    expect(mockOpen).not.toHaveBeenCalled();
+    mockOpen.mockRestore();
+  });
+
   test('BaseChat handles multiple communications with undefined sent date via subscription', async () => {
     const medplum = new MockClient({ profile: DrAliceSmith });
-    medplum.setSubscriptionManager(defaultSubManager);
+    medplum.mock.setSubscriptionManager(defaultSubManager);
 
     await createCommunication(medplum, {
       sender: drAliceReference,

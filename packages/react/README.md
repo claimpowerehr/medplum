@@ -22,7 +22,6 @@ Note the following peer dependencies:
 
 Note the following optional peer dependencies:
 
-- [@emotion/react](https://www.npmjs.com/package/@emotion/react)
 - [@mantine/core](https://www.npmjs.com/package/@mantine/core)
 - [@mantine/hooks](https://www.npmjs.com/package/@mantine/hooks)
 - [@mantine/notifications](https://www.npmjs.com/package/@mantine/notifications)
@@ -86,4 +85,4 @@ Medplum is a healthcare platform that helps you quickly develop high-quality com
 
 ## License
 
-Apache 2.0. Copyright &copy; Medplum 2025
+[Apache 2.0](../../LICENSE.txt)

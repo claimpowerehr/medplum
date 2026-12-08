@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { createReference } from '@medplum/core';
+import { createReference, getReferenceString } from '@medplum/core';
 import type { Login, Patient, Project, Questionnaire, ServiceRequest, UserConfiguration } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import { initAppServices, shutdownApp } from '../app';
@@ -12,7 +12,7 @@ import { createTestProject, withTestContext } from '../test.setup';
 import { getRepoForLogin } from './accesspolicy';
 import type { ReferenceTableRow } from './lookups/reference';
 import { ReferenceTable } from './lookups/reference';
-import { getSystemRepo } from './repo';
+import { getGlobalSystemRepo, getProjectSystemRepo } from './repo';
 
 describe('Reference checks', () => {
   beforeAll(async () => {
@@ -33,7 +33,8 @@ describe('Reference checks', () => {
         email: randomUUID() + '@example.com',
         password: randomUUID(),
       });
-      await getSystemRepo().updateResource({
+      const systemRepo = await getProjectSystemRepo(project);
+      const updatedProject = await systemRepo.updateResource({
         ...project,
         checkReferencesOnWrite: true,
       });
@@ -41,7 +42,7 @@ describe('Reference checks', () => {
       const authState: AuthState = {
         login: {} as Login,
         membership,
-        project,
+        project: updatedProject,
         userConfig: {} as UserConfiguration,
       };
 
@@ -89,7 +90,6 @@ describe('Reference checks', () => {
 
   test('References to resources in linked Project', () =>
     withTestContext(async () => {
-      const systemRepo = getSystemRepo();
       const { membership, project } = await registerNew({
         firstName: randomUUID(),
         lastName: randomUUID(),
@@ -105,7 +105,8 @@ describe('Reference checks', () => {
         email: randomUUID() + '@example.com',
         password: randomUUID(),
       });
-      const updatedProject = await systemRepo.updateResource({
+      const globalSystemRepo = getGlobalSystemRepo();
+      const updatedProject = await globalSystemRepo.updateResource({
         ...project,
         checkReferencesOnWrite: true,
         link: [{ project: createReference(project2) }],
@@ -135,7 +136,7 @@ describe('Reference checks', () => {
       expect(patient.link?.[0]?.other).toStrictEqual(createReference(patient2));
 
       // Unlink Project and verify that access is revoked
-      const unlinkedProject = await systemRepo.updateResource({
+      const unlinkedProject = await globalSystemRepo.updateResource({
         ...updatedProject,
         link: undefined,
       });
@@ -172,8 +173,7 @@ describe('Reference checks', () => {
       });
       project1.checkReferencesOnWrite = true;
       project1.link = [{ project: createReference(project2) }];
-      const systemRepo = getSystemRepo();
-      await systemRepo.updateResource(project1);
+      await getGlobalSystemRepo().updateResource(project1);
 
       const repo = await getRepoForLogin({
         login: { resourceType: 'Login' } as Login,
@@ -193,6 +193,14 @@ describe('Reference checks', () => {
 
   test('ProjectMembership reference validation', () =>
     withTestContext(async () => {
+      // User is server-scoped admin of other project
+      const { user } = await registerNew({
+        firstName: randomUUID(),
+        lastName: randomUUID(),
+        projectName: randomUUID(),
+        email: randomUUID() + '@example.com',
+        password: randomUUID(),
+      });
       let { membership, project } = await registerNew({
         firstName: randomUUID(),
         lastName: randomUUID(),
@@ -201,7 +209,7 @@ describe('Reference checks', () => {
         password: randomUUID(),
       });
 
-      const systemRepo = getSystemRepo();
+      const systemRepo = await getProjectSystemRepo(project);
       project = await systemRepo.updateResource({ ...project, checkReferencesOnWrite: true });
 
       const repo = await getRepoForLogin({
@@ -211,13 +219,9 @@ describe('Reference checks', () => {
         userConfig: {} as UserConfiguration,
       });
 
-      // Checking the externalId change is ancillary; mostly confirming that the update
-      // doesn't throw due to reference validation failure
-      const id = randomUUID();
-      expect(membership.externalId).toBeUndefined();
-      membership.externalId = id;
-      membership = await repo.updateResource(membership);
-      expect(membership.externalId).toStrictEqual(id);
+      // User reference should validate
+      membership = await repo.updateResource({ ...membership, invitedBy: createReference(user) });
+      expect(membership.invitedBy?.reference).toStrictEqual(getReferenceString(user));
     }));
 
   test('Check references with non-literal reference', () =>
@@ -236,7 +240,7 @@ describe('Reference checks', () => {
         ],
       };
 
-      await expect(repo.createResource<Patient>(patient)).resolves.toBeDefined();
+      await expect(repo.createResource(patient)).resolves.toBeDefined();
     }));
 
   test('Check references with reference placeholder', () =>
@@ -285,8 +289,8 @@ describe('Reference checks', () => {
         ],
       };
 
-      await expect(repo.createResource<Patient>(patient)).resolves.toBeDefined();
-      await expect(repo.createResource<Questionnaire>(questionnaire)).resolves.toBeDefined();
+      await expect(repo.createResource(patient)).resolves.toBeDefined();
+      await expect(repo.createResource(questionnaire)).resolves.toBeDefined();
     }));
 
   test('Resources with identical references', () => {

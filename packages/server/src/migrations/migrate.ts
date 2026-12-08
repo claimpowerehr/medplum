@@ -1,26 +1,28 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+import type { FileBuilder } from '@medplum/core';
 import {
   deepClone,
   deepEquals,
-  FileBuilder,
+  EMPTY,
   getResourceTypes,
   indexSearchParameterBundle,
   indexStructureDefinitionBundle,
-  isPopulated,
+  isString,
   SearchParameterType,
 } from '@medplum/core';
 import { readJson, SEARCH_PARAMETER_BUNDLE_FILES } from '@medplum/definitions';
 import type { Bundle, ResourceType, SearchParameter } from '@medplum/fhirtypes';
-import { readdirSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { Client, escapeIdentifier } from 'pg';
+import assert from 'node:assert';
+import type { PoolClient } from 'pg';
+import { escapeIdentifier } from 'pg';
 import { systemResourceProjectId } from '../constants';
 import { getStandardAndDerivedSearchParameters } from '../fhir/lookups/util';
-import type { SearchParameterImplementation } from '../fhir/searchparameter';
+import type { ColumnSearchParameterImplementation, SearchParameterImplementation } from '../fhir/searchparameter';
 import { getSearchParameterImplementation } from '../fhir/searchparameter';
-import type { SqlFunctionDefinition } from '../fhir/sql';
-import { TokenArrayToTextFn } from '../fhir/sql';
+import type { PgQueryable, SqlFunctionDefinition } from '../fhir/sql';
+import { getSearchParamColumnType, MedplumUnaccentFn, TokenArrayToTextFn } from '../fhir/sql';
+import { globalLogger } from '../logger';
 import * as fns from './migrate-functions';
 import {
   ColumnNameAbbreviations,
@@ -35,17 +37,15 @@ import {
 import type {
   CheckConstraintDefinition,
   ColumnDefinition,
-  DbClient,
   IndexDefinition,
   IndexType,
   MigrationAction,
   MigrationActionResult,
+  PhasalMigration,
   SchemaDefinition,
   TableDefinition,
 } from './types';
 import { SerialColumnTypes } from './types';
-
-const SCHEMA_DIR = resolve(__dirname, 'schema');
 
 // Custom SQL functions should be avoided unless absolutely necessary.
 // Do not add any functions to this list unless you have a really good reason for doing so.
@@ -59,75 +59,22 @@ export function indexStructureDefinitionsAndSearchParameters(): void {
   for (const filename of SEARCH_PARAMETER_BUNDLE_FILES) {
     const bundle = readJson(filename) as Bundle<SearchParameter>;
     indexSearchParameterBundle(bundle);
-
-    if (!isPopulated(bundle.entry)) {
-      throw new Error('Empty search parameter bundle: ' + filename);
-    }
-  }
-}
-
-export async function main(): Promise<void> {
-  const dryRun = process.argv.includes('--dryRun');
-
-  indexStructureDefinitionsAndSearchParameters();
-
-  const dbClient = new Client({
-    host: 'localhost',
-    port: 5432,
-    database: 'medplum',
-    user: 'medplum',
-    password: 'medplum',
-  });
-  const options: BuildMigrationOptions = {
-    dbClient,
-    skipPostDeployActions: process.argv.includes('--skipPostDeploy'),
-    allowPostDeployActions: process.argv.includes('--allowPostDeploy'),
-    dropUnmatchedIndexes: process.argv.includes('--dropUnmatchedIndexes'),
-    analyzeResourceTables: process.argv.includes('--analyzeResourceTables'),
-    writeSchema: process.argv.includes('--writeSchema'),
-    skipMigration: process.argv.includes('--skipMigration'),
-  };
-
-  if (!options.skipMigration) {
-    await dbClient.connect();
-
-    const b = new FileBuilder();
-    await buildMigration(b, options);
-
-    await dbClient.end();
-
-    if (dryRun) {
-      console.log(b.toString());
-    } else {
-      writeFileSync(`${SCHEMA_DIR}/v${getNextSchemaVersion()}.ts`, b.toString(), 'utf8');
-      rewriteMigrationExports();
-    }
-  }
-
-  if (options.writeSchema) {
-    const schemaBuilder = new FileBuilder();
-    buildSchema(schemaBuilder);
-    if (dryRun) {
-      console.log(schemaBuilder.toString());
-    } else {
-      writeFileSync(`${SCHEMA_DIR}/schema.sql`, schemaBuilder.toString(), 'utf8');
-    }
   }
 }
 
 export type BuildMigrationOptions = {
-  dbClient: DbClient;
+  dbClient: PgQueryable;
   dropUnmatchedIndexes?: boolean;
-  skipPostDeployActions?: boolean;
-  allowPostDeployActions?: boolean;
   analyzeResourceTables?: boolean;
   writeSchema?: boolean;
   skipMigration?: boolean;
 };
 
-export async function buildMigration(b: FileBuilder, options: BuildMigrationOptions): Promise<void> {
-  const actions = await generateMigrationActions(options);
-  writeActionsToBuilder(b, actions);
+export function combine(migrations: PhasalMigration[]): PhasalMigration {
+  return {
+    preDeploy: migrations.flatMap((m) => m.preDeploy),
+    postDeploy: migrations.flatMap((m) => m.postDeploy),
+  };
 }
 
 export function buildSchema(builder: FileBuilder): void {
@@ -149,29 +96,18 @@ export function buildSchema(builder: FileBuilder): void {
   writeSchema(builder, actions);
 }
 
-export async function generateMigrationActions(options: BuildMigrationOptions): Promise<MigrationAction[]> {
-  const ctx: GenerateActionsContext = {
-    postDeployAction: (action, description) => {
-      if (options.skipPostDeployActions) {
-        console.log(`Skipping post-deploy migration for: ${description}`);
-        return;
-      }
-
-      if (!options.allowPostDeployActions) {
-        throw new Error(`Post-deploy migration required for: ${description}`);
-      }
-
-      action();
-    },
+export async function generateMigrationActions(options: BuildMigrationOptions): Promise<PhasalMigration> {
+  let actions: PhasalMigration = {
+    preDeploy: [],
+    postDeploy: [],
   };
   const startDefinition = await buildStartDefinition(options);
   const targetDefinition = buildTargetDefinition();
-  const actions: MigrationAction[] = [];
 
   for (const targetFunction of targetDefinition.functions) {
     const startFunction = startDefinition.functions.find((f) => f.name === targetFunction.name);
     if (!startFunction) {
-      actions.push({
+      actions.preDeploy.push({
         type: 'CREATE_FUNCTION',
         name: targetFunction.name,
         createQuery: targetFunction.createQuery,
@@ -184,25 +120,26 @@ export async function generateMigrationActions(options: BuildMigrationOptions): 
     const startTable = startDefinition.tables.find((t) => t.name === targetTable.name);
     if (startTable) {
       matchedStartTables.add(startTable);
-      actions.push(
-        ...generateColumnsActions(ctx, startTable, targetTable),
-        ...generateIndexesActions(ctx, startTable, targetTable, options),
-        ...generateConstraintsActions(ctx, startTable, targetTable)
-      );
+      actions = combine([
+        actions,
+        generateColumnsActions(startTable, targetTable),
+        generateIndexesActions(startTable, targetTable, options),
+        generateConstraintsActions(startTable, targetTable),
+      ]);
     } else {
-      actions.push({ type: 'CREATE_TABLE', definition: targetTable });
+      actions.preDeploy.push({ type: 'CREATE_TABLE', definition: targetTable });
     }
   }
 
   for (const startTable of startDefinition.tables) {
     if (!matchedStartTables.has(startTable)) {
-      actions.push({ type: 'DROP_TABLE', tableName: startTable.name });
+      actions.postDeploy.push({ type: 'DROP_TABLE', tableName: startTable.name });
     }
   }
 
   if (options.analyzeResourceTables) {
     for (const resourceType of getResourceTypes()) {
-      actions.push({ type: 'ANALYZE_TABLE', tableName: resourceType });
+      actions.preDeploy.push({ type: 'ANALYZE_TABLE', tableName: resourceType });
     }
   }
   return actions;
@@ -229,12 +166,12 @@ async function buildStartDefinition(options: BuildMigrationOptions): Promise<Sch
   return { tables, functions };
 }
 
-async function getTableNames(db: DbClient): Promise<string[]> {
+async function getTableNames(db: PgQueryable): Promise<string[]> {
   const rs = await db.query("SELECT * FROM information_schema.tables WHERE table_schema='public'");
   return rs.rows.map((row) => row.table_name);
 }
 
-async function getTableDefinition(db: DbClient, name: string): Promise<TableDefinition> {
+async function getTableDefinition(db: PgQueryable, name: string): Promise<TableDefinition> {
   return {
     name,
     columns: await getColumns(db, name),
@@ -243,7 +180,7 @@ async function getTableDefinition(db: DbClient, name: string): Promise<TableDefi
   };
 }
 
-async function getIndexes(db: DbClient, tableName: string): Promise<IndexDefinition[]> {
+async function getIndexes(db: PgQueryable, tableName: string): Promise<IndexDefinition[]> {
   const rs = await db.query(`SELECT indexdef FROM pg_indexes WHERE schemaname='public' AND tablename=$1`, [tableName]);
   return rs.rows.map((row) => parseIndexDefinition(row.indexdef));
 }
@@ -253,7 +190,7 @@ export function parseIndexName(indexdef: string): string | undefined {
 }
 
 export async function getCheckConstraints(
-  db: DbClient,
+  db: PgQueryable,
   tableName: string
 ): Promise<(CheckConstraintDefinition & { valid: boolean })[]> {
   const rs = await db.query<{
@@ -273,9 +210,7 @@ WHERE connamespace = 'public'::regnamespace AND conrelid IN($1::regclass) AND co
   for (const row of rs.rows) {
     if (row.contype === 'c') {
       const expressionMatch = /CHECK \((.*)\)/.exec(row.condef);
-      if (!expressionMatch) {
-        throw new Error('Could not parse check constraint expression from ' + row.condef);
-      }
+      assert(expressionMatch, 'Could not parse check constraint expression from ' + row.condef);
       cds.push({
         name: row.conname,
         type: 'check',
@@ -383,7 +318,7 @@ export function buildCreateTables(result: SchemaDefinition, resourceType: Resour
   );
 }
 
-const IgnoredSearchParameters = new Set(['_id', '_lastUpdated', '_profile', '_compartment', '_source']);
+const IgnoredSearchParameters = new Set(['_id', '_lastUpdated', '_profile', '_compartment', '_source', '_project']);
 
 function buildSearchColumns(tableDefinition: TableDefinition, resourceType: string): void {
   for (const searchParam of getStandardAndDerivedSearchParameters(resourceType)) {
@@ -395,27 +330,25 @@ function buildSearchColumns(tableDefinition: TableDefinition, resourceType: stri
       continue;
     }
 
-    if (!searchParam.base?.includes(resourceType as ResourceType)) {
-      throw new Error(
-        `${searchParam.id}: SearchParameter.base ${searchParam.base.join(',')} does not include resourceType ${resourceType}`
-      );
-    }
+    assert(
+      searchParam.base?.includes(resourceType as ResourceType),
+      `${searchParam.id}: SearchParameter.base ${searchParam.base.join(',')} does not include resourceType ${resourceType}`
+    );
 
     const impl = getSearchParameterImplementation(resourceType, searchParam);
     for (const column of getSearchParameterColumns(impl)) {
       const existing = tableDefinition.columns.find((c) => c.name === column.name);
       if (existing) {
-        if (!columnDefinitionsEqual(tableDefinition, existing, column)) {
-          throw new Error(
-            `Search Parameter ${searchParam.id ?? searchParam.code} attempting to define the same column on ${tableDefinition.name} with conflicting types: ${existing.type} vs ${column.type}`
-          );
-        }
+        assert(
+          columnDefinitionsEqual(tableDefinition, existing, column),
+          `Search Parameter ${searchParam.id ?? searchParam.code} attempting to define the same column on ${tableDefinition.name} with conflicting types: ${existing.type} vs ${column.type}`
+        );
         continue;
       }
       tableDefinition.columns.push(column);
     }
 
-    for (const index of getSearchParameterIndexes(searchParam, impl)) {
+    for (const index of getSearchParameterIndexes(resourceType, searchParam, impl)) {
       const existing = tableDefinition.indexes.find((i) => indexDefinitionsEqual(i, index));
       if (existing) {
         continue;
@@ -433,12 +366,15 @@ function buildSearchColumns(tableDefinition: TableDefinition, resourceType: stri
   }
 }
 
+const dateTimeRangeTypes: readonly SearchParameterType[] = [SearchParameterType.DATETIME, SearchParameterType.PERIOD];
+const numericRangeTypes: readonly SearchParameterType[] = [SearchParameterType.NUMBER, SearchParameterType.QUANTITY];
 function getSearchParameterColumns(impl: SearchParameterImplementation): ColumnDefinition[] {
   switch (impl.searchStrategy) {
     case 'token-column': {
-      if (impl.type !== SearchParameterType.TEXT) {
-        throw new Error('Expected SearchParameterDetails.type to be TEXT but got ' + impl.type);
-      }
+      assert(
+        impl.type === SearchParameterType.TEXT,
+        'Expected SearchParameterDetails.type to be TEXT for token-column search strategy but got ' + impl.type
+      );
       const columns = [
         { name: impl.tokenColumnName, type: 'UUID[]' },
         { name: impl.textSearchColumnName, type: 'TEXT[]' },
@@ -447,8 +383,33 @@ function getSearchParameterColumns(impl: SearchParameterImplementation): ColumnD
 
       return columns;
     }
+    case 'range-column':
+      if (impl.type === SearchParameterType.DATE) {
+        return [
+          { name: impl.rangeColumnName, type: impl.array ? 'DATEMULTIRANGE' : 'DATERANGE' },
+          { name: impl.sortColumnName, type: 'DATE' },
+          // Keep original column during migration
+          getColumnDefinition(impl as unknown as ColumnSearchParameterImplementation),
+        ];
+      } else if (dateTimeRangeTypes.includes(impl.type)) {
+        return [
+          { name: impl.rangeColumnName, type: impl.array ? 'TSTZMULTIRANGE' : 'TSTZRANGE' },
+          { name: impl.sortColumnName, type: 'TIMESTAMPTZ' },
+          // Keep original column during migration
+          getColumnDefinition(impl as unknown as ColumnSearchParameterImplementation),
+        ];
+      } else if (numericRangeTypes.includes(impl.type)) {
+        return [
+          { name: impl.rangeColumnName, type: impl.array ? 'NUMMULTIRANGE' : 'NUMRANGE' },
+          { name: impl.sortColumnName, type: 'NUMERIC' },
+          // Keep original column during migration
+          getColumnDefinition(impl as unknown as ColumnSearchParameterImplementation),
+        ];
+      } else {
+        throw new Error('Unsupported range column type: ' + impl.type);
+      }
     case 'column':
-      return [getColumnDefinition(impl.columnName, impl)];
+      return [getColumnDefinition(impl)];
     case 'lookup-table': {
       if (impl.sortColumnName) {
         return [{ name: impl.sortColumnName, type: 'TEXT' }];
@@ -460,13 +421,103 @@ function getSearchParameterColumns(impl: SearchParameterImplementation): ColumnD
   }
 }
 
+interface SearchParameterIndexVariant {
+  prefix?: string[];
+  suffix?: string[];
+  indexTypes?: IndexType[];
+}
+
+const Unmodified: SearchParameterIndexVariant = {};
+const ProjectScoped: SearchParameterIndexVariant = { prefix: ['projectId'] };
+
+/**
+ * Per-resource index variants, keyed by search parameter code. The listed variants replace the defaults
+ * from {@link getSearchParameterIndexVariants}, so include `Unmodified` to keep the plain indexes as well.
+ */
+const SearchParameterIndexVariants: Partial<Record<ResourceType, Record<string, SearchParameterIndexVariant[]>>> = {
+  Observation: {
+    subject: [Unmodified, { suffix: ['date'] }],
+    category: [ProjectScoped],
+    code: [ProjectScoped],
+    'value-quantity': [ProjectScoped],
+    status: [ProjectScoped],
+  },
+  Task: {
+    _tag: [ProjectScoped],
+    'authored-on': [ProjectScoped],
+    code: [ProjectScoped],
+    'due-date': [ProjectScoped],
+    priority: [ProjectScoped],
+    status: [{ prefix: ['projectId'], suffix: ['lastUpdated'] }],
+  },
+  Appointment: {
+    'appointment-type': [ProjectScoped],
+    status: [ProjectScoped],
+  },
+  Communication: {
+    category: [ProjectScoped],
+    medium: [ProjectScoped],
+    received: [ProjectScoped],
+    status: [ProjectScoped],
+    topic: [ProjectScoped],
+  },
+  DocumentReference: {
+    status: [ProjectScoped],
+    category: [ProjectScoped],
+    type: [ProjectScoped],
+  },
+  Encounter: {
+    status: [ProjectScoped],
+    class: [ProjectScoped],
+    _tag: [ProjectScoped],
+  },
+};
+
+function getSearchParameterIndexVariants(
+  resourceType: string,
+  searchParam: SearchParameter,
+  impl: SearchParameterImplementation
+): SearchParameterIndexVariant[] {
+  const override = SearchParameterIndexVariants[resourceType as ResourceType]?.[searchParam.code];
+  if (override) {
+    return override;
+  }
+  if (
+    (impl.searchStrategy === 'column' || impl.searchStrategy === 'range-column') &&
+    !impl.array &&
+    (searchParam.code === 'date' || searchParam.code === 'sent')
+  ) {
+    // Don't add Project scope to range indexes yet
+    return [Unmodified, { ...ProjectScoped, indexTypes: ['btree'] }];
+  }
+  return [Unmodified];
+}
+
+function applyIndexVariant(index: IndexDefinition, variant: SearchParameterIndexVariant): IndexDefinition {
+  assert(
+    !variant.suffix?.length || index.indexType === 'btree',
+    `Index suffix columns are only supported on btree indexes, got ${index.indexType}`
+  );
+  return { ...index, columns: [...(variant.prefix ?? EMPTY), ...index.columns, ...(variant.suffix ?? EMPTY)] };
+}
+
 function getSearchParameterIndexes(
+  resourceType: string,
   searchParam: SearchParameter,
   impl: SearchParameterImplementation
 ): IndexDefinition[] {
+  const baseIndexes = getBaseSearchParameterIndexes(impl);
+  return getSearchParameterIndexVariants(resourceType, searchParam, impl).flatMap((variant) =>
+    baseIndexes
+      .filter((index) => !variant.indexTypes || variant.indexTypes.includes(index.indexType))
+      .map((index) => applyIndexVariant(index, variant))
+  );
+}
+
+function getBaseSearchParameterIndexes(impl: SearchParameterImplementation): IndexDefinition[] {
   switch (impl.searchStrategy) {
-    case 'token-column': {
-      const indexes: IndexDefinition[] = [
+    case 'token-column':
+      return [
         { columns: [impl.tokenColumnName], indexType: 'gin' },
         {
           columns: [
@@ -478,22 +529,19 @@ function getSearchParameterIndexes(
           indexType: 'gin',
         },
       ];
-
-      return indexes;
-    }
-    case 'column': {
-      const indexes: IndexDefinition[] = [{ columns: [impl.columnName], indexType: impl.array ? 'gin' : 'btree' }];
-      if (!impl.array && (searchParam.code === 'date' || searchParam.code === 'sent')) {
-        indexes.push({ columns: ['projectId', impl.columnName], indexType: 'btree' });
-      }
-      return indexes;
-    }
-    case 'lookup-table': {
-      if (impl.sortColumnName) {
-        return [{ columns: [impl.sortColumnName], indexType: 'btree' }];
-      }
-      return [];
-    }
+    case 'range-column':
+      return [
+        // legacy index prior to range-column search strategy
+        { columns: [impl.columnName], indexType: impl.array ? 'gin' : 'btree' },
+        {
+          columns: [impl.rangeColumnName, impl.sortColumnName],
+          indexType: 'gist',
+        },
+      ];
+    case 'column':
+      return [{ columns: [impl.columnName], indexType: impl.array ? 'gin' : 'btree' }];
+    case 'lookup-table':
+      return impl.sortColumnName ? [{ columns: [impl.sortColumnName], indexType: 'btree' }] : [];
     default:
       throw new Error('Unexpected searchStrategy: ' + (impl as SearchParameterImplementation).searchStrategy);
   }
@@ -503,48 +551,14 @@ const additionalSearchColumns: { table: string; column: string; type: string; in
   { table: 'MeasureReport', column: 'period_range', type: 'TSTZRANGE', indexType: 'gist' },
 ];
 
-function getColumnDefinition(name: string, impl: SearchParameterImplementation): ColumnDefinition {
-  let baseColumnType: string;
-  switch (impl.type) {
-    case SearchParameterType.BOOLEAN:
-      baseColumnType = 'BOOLEAN';
-      break;
-    case SearchParameterType.DATE:
-      baseColumnType = 'DATE';
-      break;
-    case SearchParameterType.DATETIME:
-      baseColumnType = 'TIMESTAMPTZ';
-      break;
-    case SearchParameterType.NUMBER:
-    case SearchParameterType.QUANTITY:
-      if ('columnName' in impl && impl.columnName === 'priorityOrder') {
-        baseColumnType = 'INTEGER';
-      } else {
-        baseColumnType = 'DOUBLE PRECISION';
-      }
-      break;
-    default:
-      baseColumnType = 'TEXT';
-      break;
-  }
-
-  if (impl.searchStrategy === 'token-column') {
-    if (baseColumnType.toLocaleUpperCase() !== 'TEXT') {
-      throw new Error('Token columns must have TEXT column type');
-    }
-
-    return { name, type: 'TEXT[]' };
-  }
-
-  return { name, type: impl.array ? baseColumnType + '[]' : baseColumnType, notNull: false };
+function getColumnDefinition(impl: ColumnSearchParameterImplementation): ColumnDefinition {
+  return { name: impl.columnName, type: getSearchParamColumnType(impl), notNull: false };
 }
 
 function buildSearchIndexes(result: TableDefinition, resourceType: ResourceType): void {
   if (resourceType === 'UserConfiguration') {
     const nameCol = result.columns.find((c) => c.name === 'name');
-    if (!nameCol) {
-      throw new Error('Could not find UserConfiguration.name column');
-    }
+    assert(nameCol, 'Could not find UserConfiguration.name column');
     nameCol.defaultValue = "''::text";
   }
 
@@ -566,25 +580,19 @@ function buildSearchIndexes(result: TableDefinition, resourceType: ResourceType)
   // getSearchParameterDetails looks for
   if (resourceType === 'DomainConfiguration') {
     const domainIdx = result.indexes.find((i) => i.columns.length === 1 && i.columns[0] === 'domain');
-    if (!domainIdx) {
-      throw new Error('DomainConfiguration.domain index not found');
-    }
+    assert(domainIdx, 'Could not find DomainConfiguration.domain index');
     domainIdx.unique = true;
   }
 
   if (resourceType === 'ServiceRequest') {
     const orderDetail = result.columns.find((c) => c.name === 'orderDetail');
-    if (!orderDetail) {
-      throw new Error('Could not find ServiceRequest.orderDetail column');
-    }
+    assert(orderDetail, 'Could not find ServiceRequest.orderDetail column');
     orderDetail.defaultValue = "'{}'::text[]";
   }
 
   if (resourceType === 'ProjectMembership') {
     const profileCol = result.columns.find((c) => c.name === 'profile');
-    if (!profileCol) {
-      throw new Error('Could not find ProjectMembership.profile column');
-    }
+    assert(profileCol, 'Could not find ProjectMembership.profile column');
     profileCol.defaultValue = "''::text";
 
     result.indexes.push(
@@ -647,7 +655,7 @@ function buildIdentifierTable(result: SchemaDefinition): void {
 }
 
 function buildHumanNameTable(result: SchemaDefinition): void {
-  buildLookupTable(
+  const tableDefinition = buildLookupTable(
     result,
     'HumanName',
     ['name', 'given', 'family'],
@@ -684,6 +692,17 @@ function buildHumanNameTable(result: SchemaDefinition): void {
       },
     ]
   );
+
+  // Unscoped btree indexes stay for searches without a project filter; a multicolumn GIN index serves conditions
+  // on any subset of its columns, so the scoped GIN indexes replace the unscoped ones
+  tableDefinition.columns.push({ name: 'projectId', type: 'UUID', notNull: true });
+  tableDefinition.indexes = tableDefinition.indexes.flatMap((index) => {
+    if (index.columns[0] === 'resourceId') {
+      return [index];
+    }
+    const scoped = applyIndexVariant(index, ProjectScoped);
+    return index.indexType === 'gin' ? [scoped] : [index, scoped];
+  });
 }
 
 function buildLookupTable(
@@ -691,7 +710,7 @@ function buildLookupTable(
   tableName: string,
   columns: string[],
   additionalIndexes?: IndexDefinition[]
-): void {
+): TableDefinition {
   const tableDefinition: TableDefinition = {
     name: tableName,
     columns: [{ name: 'resourceId', type: 'UUID', notNull: true }],
@@ -708,25 +727,22 @@ function buildLookupTable(
   }
 
   result.tables.push(tableDefinition);
+  return tableDefinition;
 }
 
 function buildCodingTable(result: SchemaDefinition): void {
   result.tables.push({
     name: 'Coding',
     columns: [
-      {
-        name: 'id',
-        type: 'BIGSERIAL',
-        primaryKey: true,
-      },
+      { name: 'id', type: 'BIGSERIAL', primaryKey: true },
       { name: 'system', type: 'UUID', notNull: true },
       { name: 'code', type: 'TEXT', notNull: true },
       { name: 'display', type: 'TEXT' },
       { name: 'isSynonym', type: 'BOOLEAN', notNull: true },
       { name: 'synonymOf', type: 'BIGINT' },
+      { name: 'language', type: 'TEXT' },
     ],
     indexes: [
-      { columns: ['id'], indexType: 'btree', unique: true },
       {
         columns: ['system', 'code'],
         indexType: 'btree',
@@ -745,7 +761,22 @@ function buildCodingTable(result: SchemaDefinition): void {
         indexType: 'btree',
         unique: true,
       },
+      // Accent- and normalization-insensitive substring matching on display, e.g. filter "systeme"  matching "Système"
+      {
+        columns: [
+          'system',
+          { expression: `${MedplumUnaccentFn.name}(display) gin_trgm_ops`, name: 'displayUnaccentTrgm' },
+        ],
+        indexType: 'gin',
+      },
       { columns: ['system', { expression: 'display gin_trgm_ops', name: 'displayTrgm' }], indexType: 'gin' },
+      // Supports case-insensitive prefix matching on code, e.g. LOWER(code) LIKE 'abc%' under non-C collations
+      // Partial on canonical rows only: this mirrors the primary_idx above and makes the index ~40% smaller
+      {
+        columns: ['system', { expression: 'lower(code) text_pattern_ops', name: 'codeLowerPattern' }],
+        indexType: 'btree',
+        where: `"synonymOf" IS NULL`,
+      },
     ],
   });
 }
@@ -760,7 +791,13 @@ function buildCodingPropertyTable(result: SchemaDefinition): void {
       { name: 'value', type: 'TEXT', notNull: true },
     ],
     indexes: [
-      { columns: ['target', 'property', 'coding'], indexType: 'btree', unique: false, where: 'target IS NOT NULL' },
+      {
+        columns: ['target', 'property', 'coding'],
+        indexType: 'btree',
+        unique: false,
+        where: '(target IS NOT NULL) AND (target > 0)',
+        indexNameOverride: 'Coding_Property_reverse_rel_lookup_idx',
+      },
       { columns: ['coding', 'property'], indexType: 'btree', unique: false, indexNameSuffix: '_idx' },
       {
         columns: ['property', 'value', 'coding', 'target'],
@@ -776,11 +813,7 @@ function buildCodeSystemPropertyTable(result: SchemaDefinition): void {
   result.tables.push({
     name: 'CodeSystem_Property',
     columns: [
-      {
-        name: 'id',
-        type: 'BIGSERIAL',
-        primaryKey: true,
-      },
+      { name: 'id', type: 'BIGSERIAL', primaryKey: true },
       { name: 'system', type: 'UUID', notNull: true },
       { name: 'code', type: 'TEXT', notNull: true },
       { name: 'type', type: 'TEXT', notNull: true },
@@ -808,10 +841,9 @@ function buildConceptMappingTable(result: SchemaDefinition): void {
     ],
     indexes: [
       {
-        indexNameOverride: 'ConceptMapping_map_source_target_idx',
+        indexNameOverride: 'ConceptMapping_map_forward_idx',
         indexType: 'btree',
         columns: ['conceptMap', 'sourceSystem', 'sourceCode', 'targetSystem', 'targetCode'],
-        unique: true,
       },
       {
         indexNameOverride: 'ConceptMapping_map_reverse_idx',
@@ -862,7 +894,7 @@ function buildDatabaseMigrationTable(result: SchemaDefinition): void {
 }
 
 export async function executeMigrationActions(
-  client: DbClient,
+  client: PoolClient,
   results: MigrationActionResult[],
   actions: MigrationAction[]
 ): Promise<void> {
@@ -929,6 +961,14 @@ export async function executeMigrationActions(
         await fns.query(client, results, getDropIndexQuery(action.indexName));
         break;
       }
+      case 'DROP_INVALID_INDEX': {
+        await fns.dropInvalidIndexConcurrently(client, results, action.schemaName, action.indexName);
+        break;
+      }
+      case 'REINDEX_CONCURRENTLY': {
+        await fns.reindexConcurrently(client, results, action.target, action.name);
+        break;
+      }
       case 'ADD_CONSTRAINT': {
         await fns.nonBlockingAddCheckConstraint(
           client,
@@ -964,7 +1004,9 @@ function writeSchema(b: FileBuilder, actions: MigrationAction[]): void {
   b.newLine();
 
   b.appendNoWrap(`CREATE EXTENSION IF NOT EXISTS btree_gin;`);
+  b.appendNoWrap(`CREATE EXTENSION IF NOT EXISTS btree_gist;`);
   b.appendNoWrap(`CREATE EXTENSION IF NOT EXISTS pg_trgm;`);
+  b.appendNoWrap(`CREATE EXTENSION IF NOT EXISTS pgstattuple;`);
   b.newLine();
 
   for (const action of actions) {
@@ -987,15 +1029,42 @@ function writeSchema(b: FileBuilder, actions: MigrationAction[]): void {
     }
   }
 }
-function writeActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void {
-  b.append("import { PoolClient } from 'pg';");
+
+export function writePostDeployActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void {
+  b.append("import type { PoolClient } from 'pg';");
+  b.append("import { prepareCustomMigrationJobData, runCustomMigration } from '../../workers/post-deploy-migration';");
+  b.append("import * as fns from '../migrate-functions';");
+  b.append("import type { MigrationActionResult } from '../types';");
+  b.append("import type { CustomPostDeployMigration } from './types';");
+  b.newLine();
+  b.append('export const migration: CustomPostDeployMigration = {');
+  b.append("  type: 'custom',");
+  b.append('  prepareJobData: prepareCustomMigrationJobData,');
+  b.append('  run: async (repo, job, jobData) => runCustomMigration(repo, job, jobData, callback),');
+  b.append('};');
+  b.newLine();
+  b.append('// prettier-ignore'); // To prevent prettier from reformatting the SQL statements
+  b.append('async function callback(client: PoolClient, results: MigrationActionResult[]): Promise<void> {');
+  b.indentCount++;
+  writeActionsToBuilder(b, actions);
+  b.indentCount--;
+  b.append('}');
+}
+
+export function writePreDeployActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void {
+  b.append("import type { PoolClient } from 'pg';");
   b.append("import * as fns from '../migrate-functions';");
   b.newLine();
   b.append('// prettier-ignore'); // To prevent prettier from reformatting the SQL statements
   b.append('export async function run(client: PoolClient): Promise<void> {');
   b.indentCount++;
   b.append('const results: { name: string; durationMs: number }[] = []');
+  writeActionsToBuilder(b, actions);
+  b.indentCount--;
+  b.append('}');
+}
 
+export function writeActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void {
   for (const action of actions) {
     switch (action.type) {
       case 'ANALYZE_TABLE':
@@ -1064,6 +1133,18 @@ function writeActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void
         b.appendNoWrap(`await fns.query(client, results, \`${query}\`);`);
         break;
       }
+      case 'DROP_INVALID_INDEX': {
+        b.appendNoWrap(
+          `await fns.dropInvalidIndexConcurrently(client, results, '${action.schemaName}', '${action.indexName}');`
+        );
+        break;
+      }
+      case 'REINDEX_CONCURRENTLY': {
+        b.appendNoWrap(
+          `await fns.reindexConcurrently(client, results, '${action.target}', ${JSON.stringify(action.name)});`
+        );
+        break;
+      }
       case 'ADD_CONSTRAINT': {
         b.appendNoWrap(
           `await fns.nonBlockingAddConstraint(client, results, '${action.tableName}', '${action.constraintName}', \`${action.constraintExpression}\`);`
@@ -1076,93 +1157,71 @@ function writeActionsToBuilder(b: FileBuilder, actions: MigrationAction[]): void
       }
     }
   }
-
-  b.indentCount--;
-  b.append('}');
 }
 
-function generateColumnsActions(
-  ctx: GenerateActionsContext,
-  startTable: TableDefinition,
-  targetTable: TableDefinition
-): MigrationAction[] {
-  const actions: MigrationAction[] = [];
+function generateColumnsActions(startTable: TableDefinition, targetTable: TableDefinition): PhasalMigration {
+  let actions: PhasalMigration = {
+    preDeploy: [],
+    postDeploy: [],
+  };
   for (const targetColumn of targetTable.columns) {
     const startColumn = startTable.columns.find((c) => c.name === targetColumn.name);
     if (!startColumn) {
-      actions.push({ type: 'ADD_COLUMN', tableName: targetTable.name, columnDefinition: targetColumn });
+      actions.preDeploy.push({ type: 'ADD_COLUMN', tableName: targetTable.name, columnDefinition: targetColumn });
     } else if (!columnDefinitionsEqual(startTable, startColumn, targetColumn)) {
-      actions.push(...generateAlterColumnActions(ctx, targetTable, startColumn, targetColumn));
+      actions = combine([actions, generateAlterColumnActions(targetTable, startColumn, targetColumn)]);
     }
   }
   for (const startColumn of startTable.columns) {
     if (!targetTable.columns.some((c) => c.name === startColumn.name)) {
-      ctx.postDeployAction(() => {
-        actions.push({ type: 'DROP_COLUMN', tableName: targetTable.name, columnName: startColumn.name });
-      }, `Dropping column ${startColumn.name} from ${targetTable.name}`);
+      actions.postDeploy.push({ type: 'DROP_COLUMN', tableName: targetTable.name, columnName: startColumn.name });
     }
   }
   return actions;
 }
 
-type GenerateActionsContext = {
-  /**
-   * Guard function that should be called before writes of post-deploy actions.
-   * If `--skipPostDeploy` is provided, the action is skipped.
-   * If `--allowPostDeploy` is not provided, the action is performed.
-   * Otherwise, an error is thrown to halt the migration generation process.
-   * @param action - The post-deploy action to perform if the guard passes.
-   * @param description - A human-readable description of the action that is being checked
-   */
-  postDeployAction: (action: () => void, description: string) => void;
-};
-
 function generateAlterColumnActions(
-  ctx: GenerateActionsContext,
   tableDefinition: TableDefinition,
   startDef: ColumnDefinition,
   targetDef: ColumnDefinition
-): MigrationAction[] {
-  const actions: MigrationAction[] = [];
+): PhasalMigration {
+  const actions: PhasalMigration = {
+    preDeploy: [],
+    postDeploy: [],
+  };
   if (startDef.defaultValue !== targetDef.defaultValue) {
-    ctx.postDeployAction(() => {
-      if (targetDef.defaultValue) {
-        actions.push({
-          type: 'ALTER_COLUMN_SET_DEFAULT',
-          tableName: tableDefinition.name,
-          columnName: targetDef.name,
-          defaultValue: targetDef.defaultValue,
-        });
-      } else {
-        actions.push({
-          type: 'ALTER_COLUMN_DROP_DEFAULT',
-          tableName: tableDefinition.name,
-          columnName: targetDef.name,
-        });
-      }
-    }, `Change default value of ${tableDefinition.name}.${targetDef.name}`);
+    if (targetDef.defaultValue) {
+      actions.postDeploy.push({
+        type: 'ALTER_COLUMN_SET_DEFAULT',
+        tableName: tableDefinition.name,
+        columnName: targetDef.name,
+        defaultValue: targetDef.defaultValue,
+      });
+    } else {
+      actions.postDeploy.push({
+        type: 'ALTER_COLUMN_DROP_DEFAULT',
+        tableName: tableDefinition.name,
+        columnName: targetDef.name,
+      });
+    }
   }
 
   if (startDef.notNull !== targetDef.notNull) {
-    ctx.postDeployAction(() => {
-      actions.push({
-        type: 'ALTER_COLUMN_UPDATE_NOT_NULL',
-        tableName: tableDefinition.name,
-        columnName: targetDef.name,
-        notNull: targetDef.notNull ?? false,
-      });
-    }, `Change NOT NULL of ${tableDefinition.name}.${targetDef.name}`);
+    actions.postDeploy.push({
+      type: 'ALTER_COLUMN_UPDATE_NOT_NULL',
+      tableName: tableDefinition.name,
+      columnName: targetDef.name,
+      notNull: targetDef.notNull ?? false,
+    });
   }
 
   if (startDef.type !== targetDef.type) {
-    ctx.postDeployAction(() => {
-      actions.push({
-        type: 'ALTER_COLUMN_TYPE',
-        tableName: tableDefinition.name,
-        columnName: targetDef.name,
-        columnType: targetDef.type,
-      });
-    }, `Change type of ${tableDefinition.name}.${targetDef.name}`);
+    actions.postDeploy.push({
+      type: 'ALTER_COLUMN_TYPE',
+      tableName: tableDefinition.name,
+      columnName: targetDef.name,
+      columnType: targetDef.type,
+    });
   }
   return actions;
 }
@@ -1182,9 +1241,10 @@ export function getCreateTableQueries(tableDef: TableDefinition, options: { incl
       parts.push('NOT NULL');
     }
     if (column.defaultValue) {
-      if (column.identity) {
-        throw new Error(`Cannot set default value on identity column ${tableDef.name}.${column.name}`);
-      }
+      assert(
+        column.identity === undefined,
+        `Cannot set default value on identity column ${tableDef.name}.${column.name}`
+      );
       parts.push(`DEFAULT ${column.defaultValue}`);
     }
     createTableLines.push(`  ${parts.join(' ')}`);
@@ -1194,12 +1254,9 @@ export function getCreateTableQueries(tableDef: TableDefinition, options: { incl
     createTableLines.push(`  PRIMARY KEY (${tableDef.compositePrimaryKey.map(escapeMixedCaseIdentifier).join(', ')})`);
   }
 
-  for (const constraint of tableDef.constraints ?? []) {
-    if (constraint.type === 'check') {
-      createTableLines.push(`  CONSTRAINT "${constraint.name}" CHECK (${constraint.expression})`);
-    } else {
-      throw new Error(`Unsupported constraint type: ${constraint.type}`);
-    }
+  for (const constraint of tableDef.constraints ?? EMPTY) {
+    assert(constraint.type === 'check', `Unsupported constraint type: ${constraint.type}`);
+    createTableLines.push(`  CONSTRAINT "${constraint.name}" CHECK (${constraint.expression})`);
   }
 
   queries.push(
@@ -1258,13 +1315,15 @@ function getDropIndexQuery(indexName: string): string {
   return `DROP INDEX CONCURRENTLY IF EXISTS "${indexName}"`;
 }
 
-function generateIndexesActions(
-  ctx: GenerateActionsContext,
+export function generateIndexesActions(
   startTable: TableDefinition,
   targetTable: TableDefinition,
   options: BuildMigrationOptions
-): MigrationAction[] {
-  const actions: MigrationAction[] = [];
+): PhasalMigration {
+  const actions: PhasalMigration = {
+    preDeploy: [],
+    postDeploy: [],
+  };
 
   const matchedIndexes = new Set<IndexDefinition>();
   const seenIndexNames = new Set<string>();
@@ -1294,85 +1353,81 @@ function generateIndexesActions(
   }
   for (const targetIndex of [...targetTable.indexes, ...computedIndexes]) {
     const indexName = getIndexName(targetTable.name, targetIndex);
-    if (seenIndexNames.has(indexName)) {
-      throw new Error('Duplicate index name: ' + indexName, { cause: targetIndex });
-    }
+    assert(!seenIndexNames.has(indexName), new Error('Duplicate index name: ' + indexName, { cause: targetIndex }));
     seenIndexNames.add(indexName);
 
-    const startIndex = startTable.indexes.find((i) => indexDefinitionsEqual(i, targetIndex));
+    // A physical index can satisfy multiple structurally identical target declarations, such as a unique index
+    // declaration that duplicates a primary key. Preserve that compatibility while preferring the expected name.
+    const matchingStartIndexes = startTable.indexes.filter((i) => indexDefinitionsEqual(i, targetIndex));
+    // REINDEX CONCURRENTLY can leave a duplicate _ccnew/_ccold index behind after a failure. Prefer the expected
+    // name, then any established legacy name, so the temporary copy is the index classified as unmatched.
+    const startIndex =
+      matchingStartIndexes.find((i) => parseIndexName(i.indexdef ?? '') === indexName) ??
+      matchingStartIndexes.find((i) => !isConcurrentReindexTemporaryIndex(i)) ??
+      matchingStartIndexes[0];
     if (startIndex) {
       matchedIndexes.add(startIndex);
     } else {
-      ctx.postDeployAction(
-        () => {
-          const createIndexSql = buildIndexSql(targetTable.name, indexName, targetIndex, {
-            concurrent: true,
-            ifNotExists: true,
-          });
-          actions.push({ type: 'CREATE_INDEX', indexName, createIndexSql });
-        },
-        `CREATE INDEX ${escapeIdentifier(indexName)} ON ${escapeIdentifier(targetTable.name)} ...`
-      );
+      const createIndexSql = buildIndexSql(targetTable.name, indexName, targetIndex, {
+        concurrent: true,
+        ifNotExists: true,
+      });
+      actions.postDeploy.push({ type: 'CREATE_INDEX', indexName, createIndexSql });
     }
   }
 
   for (const startIndex of startTable.indexes) {
     if (!matchedIndexes.has(startIndex)) {
-      console.log(
-        `[${startTable.name}] Existing index should not exist:`,
-        startIndex.indexdef || JSON.stringify(startIndex)
+      globalLogger.info(
+        `[${startTable.name}] Existing index should not exist: ${startIndex.indexdef || JSON.stringify(startIndex)}`
       );
       if (options?.dropUnmatchedIndexes) {
         const indexName = parseIndexName(startIndex.indexdef ?? '');
-        if (!indexName) {
-          throw new Error('Could not extract index name from ' + startIndex.indexdef, { cause: startIndex });
-        }
-        actions.push({ type: 'DROP_INDEX', indexName });
+        assert(indexName, new Error('Could not extract index name from ' + startIndex.indexdef, { cause: startIndex }));
+        actions.preDeploy.push({ type: 'DROP_INDEX', indexName });
       }
     }
   }
   return actions;
 }
 
-function generateConstraintsActions(
-  ctx: GenerateActionsContext,
-  startTable: TableDefinition,
-  targetTable: TableDefinition
-): MigrationAction[] {
-  const actions: MigrationAction[] = [];
+function isConcurrentReindexTemporaryIndex(index: IndexDefinition): boolean {
+  return /_cc(?:new|old)\d*$/.test(parseIndexName(index.indexdef ?? '') ?? '');
+}
+
+export function generateConstraintsActions(startTable: TableDefinition, targetTable: TableDefinition): PhasalMigration {
+  const actions: PhasalMigration = {
+    preDeploy: [],
+    postDeploy: [],
+  };
 
   const matchedConstraints = new Set<CheckConstraintDefinition>();
-  const seenConstraintNames = new Set<string>();
+  const seenNames = new Set<string>();
 
-  for (const targetConstraint of targetTable.constraints ?? []) {
-    if (seenConstraintNames.has(targetConstraint.name)) {
-      throw new Error('Duplicate constraint name: ' + targetConstraint.name, { cause: targetConstraint });
-    }
-    seenConstraintNames.add(targetConstraint.name);
+  for (const targetConstraint of targetTable.constraints ?? EMPTY) {
+    assert(
+      !seenNames.has(targetConstraint.name),
+      new Error('Duplicate constraint name: ' + targetConstraint.name, { cause: targetConstraint })
+    );
+    seenNames.add(targetConstraint.name);
 
     const startConstraint = startTable.constraints?.find((c) => constraintDefinitionsEqual(c, targetConstraint));
     if (startConstraint) {
       matchedConstraints.add(startConstraint);
     } else {
-      ctx.postDeployAction(
-        () => {
-          actions.push({
-            type: 'ADD_CONSTRAINT',
-            tableName: targetTable.name,
-            constraintName: targetConstraint.name,
-            constraintExpression: targetConstraint.expression,
-          });
-        },
-        `ADD CONSTRAINT ${escapeIdentifier(targetConstraint.name)} ON ${escapeIdentifier(targetTable.name)} ...`
-      );
+      actions.postDeploy.push({
+        type: 'ADD_CONSTRAINT',
+        tableName: targetTable.name,
+        constraintName: targetConstraint.name,
+        constraintExpression: targetConstraint.expression,
+      });
     }
   }
 
-  for (const startConstraint of startTable.constraints ?? []) {
+  for (const startConstraint of startTable.constraints ?? EMPTY) {
     if (!matchedConstraints.has(startConstraint)) {
-      console.log(
-        `[${startTable.name}] Existing constraint should not exist:`,
-        startConstraint.expression || JSON.stringify(startConstraint)
+      globalLogger.info(
+        `[${startTable.name}] Existing constraint should not exist: ${startConstraint.expression || JSON.stringify(startConstraint)}`
       );
     }
   }
@@ -1388,18 +1443,21 @@ function getIndexName(tableName: string, index: IndexDefinition): string {
     return tableName + '_pkey';
   }
 
-  let indexName = applyAbbreviations(tableName, TableNameAbbreviations) + '_';
+  let columnNames = index.columns.map((c) => (typeof c === 'string' ? c : c.name));
+  let suffix = index.indexNameSuffix ?? 'idx';
 
-  indexName += index.columns
-    .map((c) => (typeof c === 'string' ? c : c.name))
-    .map((c) => applyAbbreviations(c, ColumnNameAbbreviations))
-    .join('_');
-  indexName += '_' + (index.indexNameSuffix ?? 'idx');
-
-  if (indexName.length > 63) {
-    throw new Error('Index name too long: ' + indexName);
+  // Range indexes end with (value, valueSort); name them by the value column, after any prefix columns
+  const [value, sort] = index.columns.slice(-2);
+  if (index.columns.length >= 2 && isString(value) && isString(sort) && sort === `${value}Sort`) {
+    columnNames = columnNames.slice(0, -1);
+    suffix = 'sorted_idx';
   }
 
+  let indexName = applyAbbreviations(tableName, TableNameAbbreviations) + '_';
+  indexName += columnNames.map((c) => applyAbbreviations(c, ColumnNameAbbreviations)).join('_');
+  indexName += '_' + suffix;
+
+  assert(indexName.length <= 63, 'Index name too long: ' + indexName);
   return indexName;
 }
 
@@ -1452,40 +1510,6 @@ function buildIndexSql(
   }
 
   return result;
-}
-
-function getMigrationFilenames(): string[] {
-  return readdirSync(SCHEMA_DIR).filter((filename) => /^v\d+\.ts$/.test(filename));
-}
-
-function getVersionFromFilename(filename: string): number {
-  return Number.parseInt(filename.replace('v', '').replace('.ts', ''), 10);
-}
-
-function getNextSchemaVersion(): number {
-  const [lastSchemaVersion] = getMigrationFilenames()
-    .map(getVersionFromFilename)
-    .sort((a, b) => b - a);
-
-  return lastSchemaVersion + 1;
-}
-
-function rewriteMigrationExports(): void {
-  const b = new FileBuilder();
-  const filenamesWithoutExt = getMigrationFilenames()
-    .map(getVersionFromFilename)
-    .sort((a, b) => a - b)
-    .map((version) => `v${version}`);
-  for (const filename of filenamesWithoutExt) {
-    b.append(`export * as ${filename} from './${filename}';`);
-    if (filename === 'v9') {
-      b.append('/* CAUTION: LOAD-BEARING COMMENT */');
-      b.append(
-        '/* This comment prevents auto-organization of imports in VSCode which would break the numeric ordering of the migrations. */'
-      );
-    }
-  }
-  writeFileSync(`${SCHEMA_DIR}/index.ts`, b.toString(), { flag: 'w' });
 }
 
 export function indexDefinitionsEqual(a: IndexDefinition, b: IndexDefinition): boolean {
@@ -1570,11 +1594,4 @@ function ensureEndsWithSemicolon(query: string): string {
     return query;
   }
   return query + ';';
-}
-
-if (require.main === module) {
-  main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-  });
 }

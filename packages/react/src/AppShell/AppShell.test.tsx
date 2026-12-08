@@ -2,60 +2,63 @@
 // SPDX-License-Identifier: Apache-2.0
 import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react-hooks';
-import { MemoryRouter } from 'react-router';
 import { Logo } from '../Logo/Logo';
-import { act, fireEvent, render, screen } from '../test-utils/render';
+import { act, fireEvent, render, screen, selectAutocompleteOption } from '../test-utils/render';
+import type { AppShellAnnouncement } from './AnnouncementBanners';
 import { AppShell } from './AppShell';
 
 const medplum = new MockClient();
-const navigateMock = jest.fn();
+const navigateMock = vi.fn();
 
-async function setup(): Promise<void> {
+async function setup(layoutVersion: 'v1' | 'v2' = 'v1', announcements?: AppShellAnnouncement[]): Promise<void> {
+  // Reset localStorage before each test
+  localStorage.clear();
+
   await act(async () => {
     render(
-      <MemoryRouter>
-        <MedplumProvider medplum={medplum} navigate={navigateMock}>
-          <AppShell
-            logo={<Logo size={24} />}
-            version="test.version"
-            menus={[
-              {
-                title: 'Menu 1',
-                links: [
-                  { label: 'Link 1', href: '/link1' },
-                  { label: 'Link 2', href: '/link2' },
-                  { label: 'Link 3', href: '/link3' },
-                ],
-              },
-              {
-                title: 'Menu 2',
-                links: [
-                  { label: 'Link 4', href: '/link4' },
-                  { label: 'Link 5', href: '/link5' },
-                  { label: 'Link 6', href: '/link6' },
-                ],
-              },
-            ]}
-          >
-            Your application here
-          </AppShell>
-        </MedplumProvider>
-      </MemoryRouter>
+      <MedplumProvider medplum={medplum} navigate={navigateMock}>
+        <AppShell
+          logo={<Logo size={24} />}
+          version="test.version"
+          layoutVersion={layoutVersion}
+          announcements={announcements}
+          menus={[
+            {
+              title: 'Menu 1',
+              links: [
+                { label: 'Link 1', href: '/link1' },
+                { label: 'Link 2', href: '/link2' },
+                { label: 'Link 3', href: '/link3' },
+              ],
+            },
+            {
+              title: 'Menu 2',
+              links: [
+                { label: 'Link 4', href: '/link4' },
+                { label: 'Link 5', href: '/link5' },
+                { label: 'Link 6', href: '/link6' },
+              ],
+            },
+          ]}
+        >
+          Your application here
+        </AppShell>
+      </MedplumProvider>
     );
   });
 }
 
-describe('AppShell', () => {
+describe('AppShell v1', () => {
   beforeEach(() => {
-    jest.useFakeTimers();
+    vi.useFakeTimers();
     navigateMock.mockClear();
   });
 
   afterEach(async () => {
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      vi.runOnlyPendingTimers();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
   });
 
   test('Renders', async () => {
@@ -92,32 +95,168 @@ describe('AppShell', () => {
       fireEvent.click(screen.getByTitle('Medplum Logo'));
     });
 
-    const input = screen.getByPlaceholderText('Resource Type') as HTMLInputElement;
+    const input = screen.getByPlaceholderText('Resource Type');
 
-    // Enter random text
     await act(async () => {
       fireEvent.change(input, { target: { value: 'Different' } });
     });
 
+    await selectAutocompleteOption(input, 'Test');
+  });
+
+  test('Dismissible announcement', async () => {
+    await setup('v1', [
+      {
+        id: 'maintenance',
+        message: 'Expected system maintenance tonight',
+        dismissible: true,
+      },
+    ]);
+
+    expect(screen.getByText('Expected system maintenance tonight')).toBeInTheDocument();
+
     await act(async () => {
-      fireEvent.change(input, { target: { value: 'Test' } });
+      fireEvent.click(screen.getByLabelText('Dismiss announcement'));
     });
 
-    // Wait for the drop down
+    expect(screen.queryByText('Expected system maintenance tonight')).not.toBeInTheDocument();
+    expect(localStorage['appShellDismissedAnnouncements']).toBe(JSON.stringify(['maintenance']));
+  });
+});
+
+describe('AppShell v2', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    navigateMock.mockClear();
+  });
+
+  afterEach(async () => {
     await act(async () => {
-      jest.advanceTimersByTime(1000);
+      vi.runOnlyPendingTimers();
+    });
+    vi.useRealTimers();
+  });
+
+  test('Renders v2', async () => {
+    await setup('v2');
+
+    expect(screen.getByText('Your application here')).toBeInTheDocument();
+  });
+
+  test('Toggle sidebar v2 via logo', async () => {
+    await setup('v2');
+    expect(screen.getByText('Your application here')).toBeInTheDocument();
+
+    const logoButton = screen.getByRole('button', { name: 'Medplum Logo' });
+    const menuTitle = screen.getByText('Menu 1');
+
+    expect(logoButton).toHaveAttribute('aria-expanded', 'false');
+    expect(menuTitle.getAttribute('data-opened')).toBeNull();
+
+    // Click on the logo to open the menu
+    await act(async () => {
+      fireEvent.click(logoButton);
     });
 
-    // Press the down arrow
+    expect(logoButton).toHaveAttribute('aria-expanded', 'true');
+    expect(menuTitle.getAttribute('data-opened')).toBe('true');
+
+    // Click on the logo to close the menu
     await act(async () => {
-      fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown' });
+      fireEvent.click(logoButton);
     });
 
-    // Press "Enter"
+    expect(logoButton).toHaveAttribute('aria-expanded', 'false');
+    expect(menuTitle.getAttribute('data-opened')).toBeNull();
+  });
+
+  test('Toggle sidebar v2 via toggle button', async () => {
+    await setup('v2');
+    expect(screen.getByText('Your application here')).toBeInTheDocument();
+
+    const toggleButton = screen.getByLabelText('Open Sidebar');
+    const menuTitle = screen.getByText('Menu 1');
+
+    expect(toggleButton).toHaveAttribute('aria-expanded', 'false');
+    expect(menuTitle.getAttribute('data-opened')).toBeNull();
+
+    // Click on the toggle button to open the menu
     await act(async () => {
-      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      fireEvent.click(toggleButton);
     });
 
-    expect(navigateMock).toHaveBeenCalledWith('/test-code');
+    expect(screen.getByLabelText('Close Sidebar')).toHaveAttribute('aria-expanded', 'true');
+    expect(menuTitle.getAttribute('data-opened')).toBe('true');
+
+    // Click again to close the menu
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText('Close Sidebar'));
+    });
+
+    expect(screen.getByLabelText('Open Sidebar')).toHaveAttribute('aria-expanded', 'false');
+    expect(menuTitle.getAttribute('data-opened')).toBeNull();
+  });
+
+  test('Spotlight search', async () => {
+    await setup('v2');
+
+    await act(async () => {
+      fireEvent.click(screen.getByTitle('Medplum Logo'));
+    });
+
+    const searchButton = screen.getByText('Search');
+
+    await act(async () => {
+      fireEvent.click(searchButton);
+    });
+
+    const input = await screen.findByPlaceholderText(/Start typing to search/i);
+
+    // Expect the initial keyboard shortcut hint when nothing is in recent history
+    expect(screen.getByText(/open Search next time/i)).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'jibberish' } });
+    });
+
+    // Expect the "No results found" message:
+    expect(await screen.findByText('No results found')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '' } });
+    });
+
+    // Back to the initial keyboard shortcut hint:
+    expect(await screen.findByText(/open Search next time/i)).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'Homer' } });
+    });
+
+    // Find the Homer Simpson option
+    // Note that the Spotlight control uses extra HTML markup to highlight the search term,
+    // so instead we cheat and find the element by partial text match on birth date.
+    const homerOption = await screen.findByText('1956-05-12', { exact: false });
+    expect(homerOption).toBeInTheDocument();
+
+    // Click on Homer
+    await act(async () => {
+      fireEvent.click(homerOption);
+    });
+
+    expect(navigateMock).toHaveBeenCalledWith('/Patient/123');
+  });
+
+  test('Persistent announcement', async () => {
+    await setup('v2', [
+      {
+        message: 'Warning: logged in as super admin',
+        color: 'red',
+        role: 'alert',
+      },
+    ]);
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Warning: logged in as super admin');
+    expect(screen.queryByLabelText('Dismiss announcement')).not.toBeInTheDocument();
   });
 });

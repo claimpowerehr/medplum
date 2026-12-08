@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { TypedValue } from '@medplum/core';
 import {
+  EMPTY,
   HTTP_HL7_ORG,
   PropertyType,
+  append,
   capitalize,
   deepClone,
+  deepEquals,
   evalFhirPathTyped,
   getExtension,
   getReferenceString,
@@ -59,6 +62,8 @@ export const QUESTIONNAIRE_ENABLED_WHEN_EXPRESSION_URL = `${HTTP_HL7_ORG}/fhir/u
 export const QUESTIONNAIRE_CALCULATED_EXPRESSION_URL = `${HTTP_HL7_ORG}/fhir/uv/sdc/StructureDefinition/sdc-questionnaire-calculatedExpression`;
 export const QUESTIONNAIRE_SIGNATURE_REQUIRED_URL = `${HTTP_HL7_ORG}/fhir/StructureDefinition/questionnaire-signatureRequired`;
 export const QUESTIONNAIRE_SIGNATURE_RESPONSE_URL = `${HTTP_HL7_ORG}/fhir/StructureDefinition/questionnaireresponse-signature`;
+export const QUESTIONNAIRE_HIDDEN_URL = `${HTTP_HL7_ORG}/fhir/StructureDefinition/questionnaire-hidden`;
+export const QUESTIONNAIRE_OPTION_EXCLUSIVE_URL = `${HTTP_HL7_ORG}/fhir/StructureDefinition/questionnaire-optionExclusive`;
 
 /**
  * Returns true if the item is a choice question.
@@ -67,6 +72,56 @@ export const QUESTIONNAIRE_SIGNATURE_RESPONSE_URL = `${HTTP_HL7_ORG}/fhir/Struct
  */
 export function isChoiceQuestion(item: QuestionnaireItem): boolean {
   return item.type === 'choice' || item.type === 'open-choice';
+}
+
+/**
+ * Returns a copy of the questionnaire response with response items for disabled
+ * questionnaire items removed.
+ *
+ * Per the FHIR R4 spec, a QuestionnaireResponse should not include answers for items
+ * whose `enableWhen` evaluates to false or whose `questionnaire-hidden` extension is
+ * true. The form preserves answers in local state so that re-enabling an item
+ * restores its previous value, so callers must strip disabled items before
+ * persisting or transmitting the response.
+ *
+ * @param questionnaire - The questionnaire defining the items.
+ * @param response - The current questionnaire response.
+ * @returns A new questionnaire response with disabled items removed.
+ */
+export function removeDisabledItems(
+  questionnaire: Questionnaire,
+  response: QuestionnaireResponse
+): QuestionnaireResponse {
+  return {
+    ...response,
+    item: filterEnabledResponseItems(questionnaire.item, response.item, response),
+  };
+}
+
+function filterEnabledResponseItems(
+  items: QuestionnaireItem[] | undefined,
+  responseItems: QuestionnaireResponseItem[] | undefined,
+  response: QuestionnaireResponse
+): QuestionnaireResponseItem[] | undefined {
+  if (!responseItems) {
+    return responseItems;
+  }
+  const result: QuestionnaireResponseItem[] = [];
+  for (const responseItem of responseItems) {
+    const item = items?.find((i) => i.linkId === responseItem.linkId);
+    if (item && !isQuestionEnabled(item, response)) {
+      continue;
+    }
+    if (item?.item && responseItem.item) {
+      result.push({
+        ...responseItem,
+        item: filterEnabledResponseItems(item.item, responseItem.item, response),
+      });
+    } else {
+      result.push(responseItem);
+    }
+  }
+  return result;
 }
 
 /**
@@ -79,6 +134,12 @@ export function isQuestionEnabled(
   item: QuestionnaireItem,
   questionnaireResponse: QuestionnaireResponse | undefined
 ): boolean {
+  // Check for questionnaire-hidden extension first - if present and true, the item is permanently hidden
+  const hiddenExtension = getExtension(item, QUESTIONNAIRE_HIDDEN_URL);
+  if (hiddenExtension?.valueBoolean === true) {
+    return false;
+  }
+
   const extensionResult = isQuestionEnabledViaExtension(item, questionnaireResponse);
   if (extensionResult !== undefined) {
     return extensionResult;
@@ -136,7 +197,7 @@ function isQuestionEnabledViaEnabledWhen(
 
   const enableBehavior = item.enableBehavior ?? 'any';
   for (const enableWhen of item.enableWhen) {
-    const actualAnswers = getByLinkId(questionnaireResponse?.item, enableWhen.question as string);
+    const actualAnswers = getByLinkId(questionnaireResponse?.item, enableWhen.question);
 
     if (enableWhen.operator === 'exists' && !enableWhen.answerBoolean && !actualAnswers?.length) {
       if (enableBehavior === 'any') {
@@ -291,15 +352,60 @@ export function getNewMultiSelectValues(
   return result;
 }
 
+/**
+ * Applies the `questionnaire-optionExclusive` rule to an answer change.
+ *
+ * Given the previous and newly requested answers for an item, enforces that selecting an answer
+ * option marked exclusive clears every other answer, and selecting any other option clears a
+ * previously selected exclusive answer. Returns the new answers unchanged if the item has no
+ * exclusive options or the change only removed answers.
+ *
+ * See: https://hl7.org/fhir/extensions/StructureDefinition-questionnaire-optionExclusive.html
+ *
+ * @param item - The questionnaire item being answered.
+ * @param previousAnswers - The item's answers before the change.
+ * @param newAnswers - The answers requested by the change.
+ * @returns The reconciled answers.
+ */
+export function applyOptionExclusive(
+  item: QuestionnaireItem,
+  previousAnswers: QuestionnaireResponseItemAnswer[] | undefined,
+  newAnswers: QuestionnaireResponseItemAnswer[]
+): QuestionnaireResponseItemAnswer[] {
+  const exclusiveValues: TypedValue[] = [];
+  for (const option of item.answerOption ?? EMPTY) {
+    if (getExtension(option, QUESTIONNAIRE_OPTION_EXCLUSIVE_URL)?.valueBoolean === true) {
+      const optionValue = getItemAnswerOptionValue(option);
+      if (optionValue?.value !== undefined) {
+        exclusiveValues.push(optionValue);
+      }
+    }
+  }
+  if (exclusiveValues.length === 0) {
+    return newAnswers;
+  }
+
+  const isExclusive = (answer: QuestionnaireResponseItemAnswer): boolean => {
+    const answerValue = getResponseItemAnswerValue(answer);
+    return !!answerValue && exclusiveValues.some((exclusiveValue) => deepEquals(exclusiveValue, answerValue));
+  };
+
+  const added = newAnswers.filter((answer) => !previousAnswers?.some((prev) => deepEquals(prev, answer)));
+  const addedExclusive = added.find(isExclusive);
+  if (addedExclusive) {
+    return [addedExclusive];
+  }
+  if (added.some((answer) => !isExclusive(answer))) {
+    return newAnswers.filter((answer) => !isExclusive(answer));
+  }
+  return newAnswers;
+}
+
 function getByLinkId(
   responseItems: QuestionnaireResponseItem[] | undefined,
   linkId: string
 ): QuestionnaireResponseItemAnswer[] | undefined {
-  if (!responseItems) {
-    return undefined;
-  }
-
-  for (const response of responseItems) {
+  for (const response of responseItems ?? EMPTY) {
     if (response.linkId === linkId) {
       return response.answer;
     }
@@ -310,7 +416,6 @@ function getByLinkId(
       }
     }
   }
-
   return undefined;
 }
 
@@ -463,30 +568,26 @@ function buildInitialResponseItems(
   items: QuestionnaireItem[] | undefined,
   responseItems: QuestionnaireResponseItem[] | undefined
 ): QuestionnaireResponseItem[] | undefined {
-  if (!items) {
-    return undefined;
-  }
-
-  const result = [];
-  for (const item of items) {
+  let result: QuestionnaireResponseItem[] | undefined;
+  for (const item of items ?? EMPTY) {
     if (item.type === QuestionnaireItemType.display) {
       // Display items do not have response items, so we skip them.
       continue;
     }
 
     const existingResponseItems = responseItems?.filter((responseItem) => responseItem.linkId === item.linkId);
-    if (existingResponseItems && existingResponseItems?.length > 0) {
+    if (existingResponseItems?.length) {
       for (const existingResponseItem of existingResponseItems) {
         // Update existing response item
         existingResponseItem.id = existingResponseItem.id ?? generateId();
         existingResponseItem.text = existingResponseItem.text ?? item.text;
         existingResponseItem.item = buildInitialResponseItems(item.item, existingResponseItem.item);
         existingResponseItem.answer = buildInitialResponseAnswer(item, existingResponseItem);
-        result.push(existingResponseItem);
+        result = append(result, existingResponseItem);
       }
     } else {
       // Add new response item
-      result.push(buildInitialResponseItem(item));
+      result = append(result, buildInitialResponseItem(item));
     }
   }
 
@@ -561,6 +662,5 @@ export function getItemEnableWhenValueAnswer(enableWhen: QuestionnaireItemEnable
 
 export function getResponseItemAnswerValue(answer: QuestionnaireResponseItemAnswer): TypedValue | undefined {
   return getTypedPropertyValueWithoutSchema({ type: 'QuestionnaireResponseItemAnswer', value: answer }, 'value') as
-    | TypedValue
-    | undefined;
+    TypedValue | undefined;
 }

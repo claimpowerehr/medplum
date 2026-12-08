@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { Filter, SortRule, WithId } from '@medplum/core';
-import { Operator as FhirOperator, splitSearchOnComma } from '@medplum/core';
+import {
+  Operator as FhirOperator,
+  invalidSearchOperator,
+  OperationOutcomeError,
+  splitSearchOnComma,
+} from '@medplum/core';
 import type { Resource, ResourceType, SearchParameter } from '@medplum/fhirtypes';
-import type { Pool, PoolClient } from 'pg';
 import { getLogger } from '../../logger';
 import type { LookupTableSearchParameterImplementation } from '../searchparameter';
-import type { Expression } from '../sql';
+import type { Expression, PgQueryable } from '../sql';
 import {
   Column,
   Condition,
@@ -40,7 +44,7 @@ export type TableJoin = {
  *   2) Human Names - structured names on Patients, Practitioners, and other person resource types
  *   3) Contact Points - email addresses and phone numbers
  */
-export abstract class LookupTable {
+abstract class LookupTable {
   /**
    * Returns the unique name of the lookup table.
    * @param resourceType - The resource type.
@@ -76,7 +80,7 @@ export abstract class LookupTable {
    * @param create - True if the resource should be created (vs updated).
    * @returns Promise on completion.
    */
-  indexResource(client: PoolClient, resource: WithId<Resource>, create: boolean): Promise<void> {
+  indexResource(client: PgQueryable, resource: WithId<Resource>, create: boolean): Promise<void> {
     return this.batchIndexResources(client, [resource], create);
   }
 
@@ -85,11 +89,13 @@ export abstract class LookupTable {
    * @param client - The database client.
    * @param resources - The resources to index.
    * @param create - True if the resource should be created (vs updated).
+   * @param resourceBatchSize - (optional) The resource batch size to yield to the event loop between. Default is 200.
    */
   async batchIndexResources<T extends Resource>(
-    client: PoolClient,
+    client: PgQueryable,
     resources: WithId<T>[],
-    create: boolean
+    create: boolean,
+    resourceBatchSize: number = 200
   ): Promise<void> {
     if (resources.length === 0) {
       return;
@@ -103,7 +109,6 @@ export abstract class LookupTable {
 
     // Batch at the resource level to avoid tying up the event loop for too long
     // with synchronous work without any async breaks between DB calls.
-    const resourceBatchSize = 200;
     for (let i = 0; i < resources.length; i += resourceBatchSize) {
       const newRows: LookupTableRow[] = [];
       for (let j = i; j < i + resourceBatchSize && j < resources.length; j++) {
@@ -125,12 +130,15 @@ export abstract class LookupTable {
       }
 
       if (newRows.length > 0) {
-        await this.insertValuesForResource(client, resourceType, newRows);
+        await this.batchInsertRows(client, resourceType, newRows);
       }
     }
   }
 
   protected readonly CONTAINS_SQL_OPERATOR: 'ILIKE' | 'LOWER_LIKE' = 'LOWER_LIKE';
+
+  /** True if the lookup table has a `projectId` column that search subqueries can filter on. */
+  protected readonly hasProjectIdColumn: boolean = false;
 
   /**
    * Builds a "where" condition for the select query builder.
@@ -139,6 +147,7 @@ export abstract class LookupTable {
    * @param table - The resource table.
    * @param _param - The search parameter.
    * @param filter - The search filter details.
+   * @param projectIds - The project IDs the search is restricted to, or undefined if unrestricted.
    * @returns The select query where expression.
    */
   buildWhere(
@@ -146,8 +155,13 @@ export abstract class LookupTable {
     resourceType: ResourceType,
     table: string,
     _param: SearchParameter,
-    filter: Filter
+    filter: Filter,
+    projectIds?: string[]
   ): Expression {
+    if (filter.operator === FhirOperator.IN || filter.operator === FhirOperator.NOT_IN) {
+      throw new OperationOutcomeError(invalidSearchOperator(filter.operator, filter.code));
+    }
+
     const lookupTableName = this.getTableName(resourceType);
     const columnName = this.getColumnName(filter.code);
 
@@ -179,14 +193,15 @@ export abstract class LookupTable {
       }
     }
 
-    const exists = new SqlFunction('EXISTS', [
-      new SelectQuery(lookupTableName).whereExpr(
-        new Conjunction([
-          new Condition(new Column(table, 'id'), '=', new Column(lookupTableName, 'resourceId')),
-          disjunction,
-        ])
-      ),
-    ]);
+    const conditions: Expression[] = [
+      new Condition(new Column(table, 'id'), '=', new Column(lookupTableName, 'resourceId')),
+    ];
+    if (this.hasProjectIdColumn && projectIds) {
+      conditions.push(new Condition(new Column(lookupTableName, 'projectId'), 'IN', projectIds));
+    }
+    conditions.push(disjunction);
+
+    const exists = new SqlFunction('EXISTS', [new SelectQuery(lookupTableName).whereExpr(new Conjunction(conditions))]);
 
     if (filter.operator === FhirOperator.NOT_EQUALS || filter.operator === FhirOperator.NOT) {
       return new Negation(exists);
@@ -243,8 +258,8 @@ export abstract class LookupTable {
    * @param resourceType - The resource type.
    * @param values - The values to insert.
    */
-  protected async insertValuesForResource(
-    client: Pool | PoolClient,
+  protected async batchInsertRows(
+    client: PgQueryable,
     resourceType: ResourceType,
     values: LookupTableRow[]
   ): Promise<void> {
@@ -264,13 +279,12 @@ export abstract class LookupTable {
    * @param client - The database client.
    * @param resource - The resource to delete.
    */
-  async deleteValuesForResource(client: Pool | PoolClient, resource: Resource): Promise<void> {
+  async deleteValuesForResource(client: PgQueryable, resource: WithId<Resource>): Promise<void> {
     const tableName = this.getTableName(resource.resourceType);
-    const resourceId = resource.id;
-    await new DeleteQuery(tableName).where('resourceId', '=', resourceId).execute(client);
+    await new DeleteQuery(tableName).where('resourceId', '=', resource.id).execute(client);
   }
 
-  async batchDeleteValuesForResources<T extends Resource>(client: Pool | PoolClient, resources: T[]): Promise<void> {
+  async batchDeleteValuesForResources<T extends Resource>(client: PgQueryable, resources: T[]): Promise<void> {
     const tableName = this.getTableName(resources[0].resourceType);
     const resourceIds = resources.map((r) => r.id);
     await new DeleteQuery(tableName).where('resourceId', 'IN', resourceIds).execute(client);
@@ -283,7 +297,7 @@ export abstract class LookupTable {
    * @param resourceType - The FHIR resource type.
    * @param before - The date before which resources should be purged.
    */
-  async purgeValuesBefore(client: Pool | PoolClient, resourceType: ResourceType, before: string): Promise<void> {
+  async purgeValuesBefore(client: PgQueryable, resourceType: ResourceType, before: string): Promise<void> {
     const lookupTableName = this.getTableName(resourceType);
     await LookupTable.purge(client, lookupTableName, {
       tableName: resourceType,
@@ -294,11 +308,7 @@ export abstract class LookupTable {
     });
   }
 
-  protected static async purge(
-    client: Pool | PoolClient,
-    lookupTableName: string,
-    ...joins: TableJoin[]
-  ): Promise<void> {
+  protected static async purge(client: PgQueryable, lookupTableName: string, ...joins: TableJoin[]): Promise<void> {
     const deleteLookupRows = new DeleteQuery(lookupTableName);
     for (const join of joins) {
       deleteLookupRows.using(join.tableName).whereExpr(join.joinCondition);
@@ -306,3 +316,5 @@ export abstract class LookupTable {
     await deleteLookupRows.execute(client);
   }
 }
+
+export { LookupTable };

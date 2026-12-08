@@ -6,6 +6,7 @@ import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type { CodeSystem, Coding } from '@medplum/fhirtypes';
 import { getAuthenticatedContext } from '../../context';
 import { DatabaseMode, getDatabasePool } from '../../database';
+import type { Repository } from '../repo';
 import { getOperationDefinition } from './definitions';
 import { buildOutputParameters, parseInputParameters } from './utils/parameters';
 import { findTerminologyResource, selectCoding } from './utils/terminology';
@@ -17,6 +18,7 @@ type CodeSystemValidateCodeParameters = {
   version?: string;
   code?: string;
   coding?: Coding;
+  displayLanguage?: string;
 };
 
 /**
@@ -30,17 +32,18 @@ type CodeSystemValidateCodeParameters = {
  */
 export async function codeSystemValidateCodeHandler(req: FhirRequest): Promise<FhirResponse> {
   const params = parseInputParameters<CodeSystemValidateCodeParameters>(operation, req);
+  const repo = getAuthenticatedContext().repo;
 
-  let codeSystem: WithId<CodeSystem>;
+  let codeSystem: WithId<CodeSystem> | undefined;
+  const url = params.url ?? params.coding?.system;
   if (req.params.id) {
-    codeSystem = await getAuthenticatedContext().repo.readResource<CodeSystem>('CodeSystem', req.params.id);
-  } else if (params.url) {
-    codeSystem = await findTerminologyResource<CodeSystem>('CodeSystem', params.url, { version: params.version });
-  } else if (params.coding?.system) {
-    codeSystem = await findTerminologyResource<CodeSystem>('CodeSystem', params.coding.system, {
-      version: params.version,
-    });
-  } else {
+    codeSystem = await repo.readResource<CodeSystem>('CodeSystem', req.params.id);
+  } else if (url) {
+    codeSystem = await findTerminologyResource<CodeSystem>(repo, 'CodeSystem', url, { version: params.version }).catch(
+      () => undefined
+    );
+  }
+  if (!codeSystem && !url) {
     return [badRequest('No code system specified')];
   }
 
@@ -48,12 +51,12 @@ export async function codeSystemValidateCodeHandler(req: FhirRequest): Promise<F
   if (params.coding) {
     coding = params.coding;
   } else if (params.code) {
-    coding = { system: params.url ?? codeSystem.url, code: params.code };
+    coding = { system: url ?? codeSystem?.url, code: params.code };
   } else {
     return [badRequest('No coding specified')];
   }
 
-  const result = await validateCoding(codeSystem, coding);
+  const result = await validateCoding(repo, (codeSystem ?? url) as WithId<CodeSystem> | string, coding, params);
 
   const output: Record<string, any> = Object.create(null);
   if (result) {
@@ -65,13 +68,24 @@ export async function codeSystemValidateCodeHandler(req: FhirRequest): Promise<F
   return [allOk, buildOutputParameters(operation, output)];
 }
 
-export async function validateCoding(codeSystem: WithId<CodeSystem>, coding: Coding): Promise<Coding | undefined> {
-  return validateCodings(codeSystem, [coding]).then((results) => results[0]);
+export async function validateCoding(
+  repo: Repository,
+  codeSystem: WithId<CodeSystem> | string,
+  coding: Coding,
+  options?: { displayLanguage?: string }
+): Promise<Coding | undefined> {
+  if (typeof codeSystem === 'string') {
+    // Fallback to validating system URL if full CodeSystem not available
+    return coding.system === codeSystem ? coding : undefined;
+  }
+  return (await validateCodings(repo, codeSystem, [coding], options))[0];
 }
 
 export async function validateCodings(
+  repo: Repository,
   codeSystem: WithId<CodeSystem>,
-  codings: Coding[]
+  codings: Coding[],
+  options?: { displayLanguage?: string }
 ): Promise<(Coding | undefined)[]> {
   const eligible: boolean[] = new Array(codings.length);
   const codesToQuery = new Set<string>();
@@ -89,7 +103,12 @@ export async function validateCodings(
   let result: any[] | undefined;
   if (codesToQuery.size > 0) {
     const query = selectCoding(codeSystem.id, ...codesToQuery);
-    const db = getDatabasePool(DatabaseMode.READER);
+    if (options?.displayLanguage) {
+      query.where('language', '=', options.displayLanguage);
+    } else {
+      query.where('synonymOf', '=', null);
+    }
+    const db = getDatabasePool(DatabaseMode.READER, repo.shardId);
     result = await query.execute(db);
   }
 

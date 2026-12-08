@@ -1,6 +1,8 @@
 {
   "$schema": "https://turborepo.org/schema.json",
+  "globalDependencies": ["api-extractor.json", "tsdoc.json"],
   "globalEnv": ["NODE_VERSION", "MEDPLUM_GIT_SHORTHASH"],
+  "globalPassThroughEnv": ["TEST_MAX_WORKERS"],
   "tasks": {
     "clean": {
       "outputs": ["build/**", "dist/**", "coverage/**"]
@@ -11,6 +13,7 @@
       "env": [
         "MEDPLUM_BASE_URL",
         "MEDPLUM_CLIENT_ID",
+        "MEDPLUM_INTROSPECTION_URL",
         "MEDPLUM_REGISTER_ENABLED",
         "GOOGLE_CLIENT_ID",
         "RECAPTCHA_SITE_KEY"
@@ -18,7 +21,7 @@
     },
     "test": {
       "dependsOn": ["build"],
-      "outputs": ["coverage/**"],
+      "outputs": ["coverage/**", ".vitest-reports/**"],
       "inputs": ["src/**/*.tsx", "src/**/*.ts"]
     },
     "lint": {

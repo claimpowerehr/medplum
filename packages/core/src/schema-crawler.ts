@@ -110,7 +110,7 @@ export class SchemaCrawler {
     if (schema.type === undefined) {
       throw new Error('schema must include a type');
     }
-    this.rootSchema = schema as InternalTypeSchema & { type: string };
+    this.rootSchema = schema;
 
     const rootContext = buildElementsContext({
       parentContext: undefined,
@@ -127,7 +127,7 @@ export class SchemaCrawler {
   }
 
   private get elementsContext(): ElementsContextType {
-    return this.elementsContextStack[this.elementsContextStack.length - 1];
+    return this.elementsContextStack.at(-1) as ElementsContextType;
   }
 
   crawlElement(element: InternalSchemaElement, key: string, path: string): void {

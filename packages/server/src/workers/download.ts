@@ -1,20 +1,30 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { BackgroundJobContext, TypedValue, WithId } from '@medplum/core';
-import { arrayify, crawlTypedValue, isGone, normalizeOperationOutcome, toTypedValue } from '@medplum/core';
-import type { Attachment, Binary, Meta, Project, Resource, ResourceType } from '@medplum/fhirtypes';
-import type { Job, QueueBaseOptions } from 'bullmq';
+import type { BackgroundJobContext, TypedValueWithPath, WithId } from '@medplum/core';
+import {
+  arrayify,
+  crawlTypedValue,
+  getReferenceString,
+  isGone,
+  normalizeOperationOutcome,
+  pathToJSONPointer,
+  Pointer,
+  toTypedValue,
+} from '@medplum/core';
+import type { Binary, Project, Resource, ResourceType } from '@medplum/fhirtypes';
+import type { Job } from 'bullmq';
 import { Queue, Worker } from 'bullmq';
-import fetch from 'node-fetch';
-import type { Readable } from 'stream';
+import { Readable } from 'node:stream';
 import { getConfig } from '../config/loader';
 import { tryGetRequestContext, tryRunInRequestContext } from '../context';
-import { getSystemRepo } from '../fhir/repo';
 import { getLogger, globalLogger } from '../logger';
 import { getBinaryStorage } from '../storage/loader';
-import { parseTraceparent } from '../traceparent';
-import type { WorkerInitializer } from './utils';
-import { queueRegistry } from './utils';
+import { buildTraceparent } from '../util/tracing';
+import { isAllowedOutboundUrlForQueue, safeFetch } from '../util/url';
+import type { ProjectJobTarget } from './base';
+import { getJobSystemRepo, getProjectJobTarget } from './base';
+import type { WorkerInitializer, WorkerInitializerOptions } from './utils';
+import { defaultQueueOptions, getWorkerBullmqConfig, queueRegistry, trackJobMetrics } from './utils';
 
 /*
  * The download worker inspects resources,
@@ -28,6 +38,7 @@ import { queueRegistry } from './utils';
  */
 
 export interface DownloadJobData {
+  readonly target: ProjectJobTarget;
   readonly resourceType: ResourceType;
   readonly id: string;
   readonly url: string;
@@ -38,32 +49,22 @@ export interface DownloadJobData {
 const queueName = 'DownloadQueue';
 const jobName = 'DownloadJobData';
 
-export const initDownloadWorker: WorkerInitializer = (config) => {
-  const defaultOptions: QueueBaseOptions = {
-    connection: config.redis,
-  };
+export const initDownloadWorker: WorkerInitializer = (config, options?: WorkerInitializerOptions) => {
+  const queueOptions = defaultQueueOptions(config);
+  const queue = new Queue<DownloadJobData>(queueName, queueOptions);
 
-  const queue = new Queue<DownloadJobData>(queueName, {
-    ...defaultOptions,
-    defaultJobOptions: {
-      attempts: 3,
-      backoff: {
-        type: 'exponential',
-        delay: 1000,
-      },
-    },
-  });
-
-  const worker = new Worker<DownloadJobData>(
-    queueName,
-    (job) => tryRunInRequestContext(job.data.requestId, job.data.traceId, () => execDownloadJob(job)),
-    {
-      ...defaultOptions,
-      ...config.bullmq,
-    }
-  );
-  worker.on('completed', (job) => globalLogger.info(`Completed job ${job.id} successfully`));
-  worker.on('failed', (job, err) => globalLogger.info(`Failed job ${job?.id} with ${err}`));
+  let worker: Worker<DownloadJobData> | undefined;
+  if (options?.workerEnabled !== false) {
+    worker = new Worker<DownloadJobData>(
+      queueName,
+      trackJobMetrics('download', (job) =>
+        tryRunInRequestContext(job.data.requestId, job.data.traceId, () => execDownloadJob(job))
+      ),
+      getWorkerBullmqConfig(config, 'download', queueOptions)
+    );
+    worker.on('completed', (job) => globalLogger.info(`Completed job ${job.id} successfully`));
+    worker.on('failed', (job, err) => globalLogger.info(`Failed job ${job?.id} with ${err}`));
+  }
 
   return { queue, worker, name: queueName };
 };
@@ -90,9 +91,14 @@ export function getDownloadQueue(): Queue<DownloadJobData> | undefined {
  * The only purpose of the job is to make the outbound HTTP request,
  * not to re-evaluate the download.
  * @param resource - The resource that was created or updated.
+ * @param previousVersion - The previous version of the resource, if available
  * @param context - The background job context.
  */
-export async function addDownloadJobs(resource: WithId<Resource>, context: BackgroundJobContext): Promise<void> {
+export async function addDownloadJobs(
+  resource: WithId<Resource>,
+  previousVersion: Resource | undefined,
+  context: BackgroundJobContext
+): Promise<void> {
   if (!getConfig().autoDownloadEnabled) {
     return;
   }
@@ -104,13 +110,31 @@ export async function addDownloadJobs(resource: WithId<Resource>, context: Backg
 
   const ctx = tryGetRequestContext();
   for (const attachment of getAttachments(resource)) {
-    if (!isExternalUrl(attachment.url) || !isUrlAllowedByProject(project, attachment.url)) {
+    // Only process allowed external URLs
+    const url = attachment.value.url;
+    if (!isExternalUrl(url) || !isUrlAllowedByProject(project, url)) {
       continue;
     }
+
+    // Skip if this mutation didn't adjust the URL in question
+    // Note that there are some cases where we detect a change when an element
+    // _moved_ in the path tree without actually changing. For example, if you
+    // delete an element at array index 0, the remaining items in the array
+    // will shift their index down by 1.
+    //
+    // Given that this is a low frequency type of mutation, we prefer to pay
+    // the (low) cost of a double-enqueued download job instead of trying to
+    // detect path moves on every mutation.
+    const pointer = Pointer.fromJSON(`${pathToJSONPointer(attachment.path)}/url`);
+    if (pointer.get(resource) === pointer.get(previousVersion)) {
+      continue;
+    }
+
     await addDownloadJobData({
+      target: getProjectJobTarget(resource),
       resourceType: resource.resourceType,
       id: resource.id,
-      url: attachment.url,
+      url,
       requestId: ctx?.requestId,
       traceId: ctx?.traceId,
     });
@@ -128,13 +152,18 @@ export async function addDownloadJobs(resource: WithId<Resource>, context: Backg
  * @returns True if the URL is an external URL.
  */
 function isExternalUrl(url: string | undefined): url is string {
-  return !!(
-    url &&
-    url.startsWith('https://') &&
-    !url.startsWith(getConfig().baseUrl + 'fhir/R4/Binary/') &&
-    !url.startsWith(getConfig().storageBaseUrl) &&
-    !url.startsWith('Binary/')
-  );
+  if (
+    !url ||
+    url.startsWith('Binary/') ||
+    url.startsWith(getConfig().baseUrl + 'fhir/R4/Binary/') ||
+    url.startsWith(getConfig().storageBaseUrl)
+  ) {
+    return false;
+  }
+  if (!isAllowedOutboundUrlForQueue(url, getConfig())) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -182,7 +211,7 @@ async function addDownloadJobData(job: DownloadJobData): Promise<void> {
  * @param job - The download job details.
  */
 export async function execDownloadJob<T extends Resource = Resource>(job: Job<DownloadJobData>): Promise<void> {
-  const systemRepo = getSystemRepo();
+  const systemRepo = await getJobSystemRepo(job.data.target);
   const log = getLogger();
   const { resourceType, id, url } = job.data;
 
@@ -217,14 +246,17 @@ export async function execDownloadJob<T extends Resource = Resource>(job: Job<Do
   const traceId = job.data.traceId;
   if (traceId) {
     headers['x-trace-id'] = traceId;
-    if (parseTraceparent(traceId)) {
-      headers['traceparent'] = traceId;
+    const traceparent = buildTraceparent(traceId);
+    if (traceparent) {
+      headers['traceparent'] = traceparent;
     }
   }
 
+  const reference = getReferenceString(resource);
+
   try {
     log.info('Requesting content at: ' + url);
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
       headers,
     });
 
@@ -242,37 +274,68 @@ export async function execDownloadJob<T extends Resource = Resource>(job: Job<Do
         project: resource.meta?.project,
       },
       securityContext: {
-        reference: `${resource.resourceType}/${resource.id}`,
+        reference,
       },
     });
     if (response.body === null) {
       throw new Error('Received null response body');
     }
 
-    // From node-fetch docs:
-    // Note that while the Fetch Standard requires the property to always be a WHATWG ReadableStream, in node-fetch it is a Node.js Readable stream.
-    await getBinaryStorage().writeBinary(binary, contentDisposition, contentType, response.body as Readable);
+    await getBinaryStorage().writeBinary(
+      binary,
+      contentDisposition,
+      contentType,
+      Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0])
+    );
+    log.info('Downloaded content successfully', { binaryId: binary.id });
 
-    const updated = JSON.parse(JSON.stringify(resource).replace(url, `Binary/${binary.id}`)) as Resource;
-    (updated.meta as Meta).author = { reference: 'system' };
-    await systemRepo.updateResource(updated);
-    log.info('Downloaded content successfully');
-  } catch (ex: any) {
-    log.info('Download exception: ' + ex, ex);
-    throw ex;
+    // re-fetch resource so we are mutating as recent a copy as possible
+    // (there may have been other mutations applied while we were writing the
+    // object into storage)
+    resource = await systemRepo.readResource<T>(resourceType, id);
+
+    const attachments = getAttachments(resource);
+    const patches = attachments
+      .filter((attachment) => attachment.value.url === url)
+      .map((value) => ({
+        op: 'replace' as const,
+        path: `${pathToJSONPointer(value.path)}/url`,
+        value: `Binary/${binary.id}`,
+      }));
+
+    if (patches.length === 0) {
+      // This can happen if we double enqueued autodownload jobs for the same
+      // URL, or if a user has amended a resource they wrote faster than this
+      // job ran.
+      log.info('Download succeeded but original URL no longer found in resource', {
+        resourceType,
+        id,
+        url,
+        binaryId: binary.id,
+      });
+      return;
+    }
+
+    await systemRepo.patchResource(
+      resourceType,
+      id,
+      [...patches, { op: 'replace', path: '/meta/author', value: { reference: 'system' } }],
+      { ifMatch: resource.meta?.versionId }
+    );
+  } catch (err) {
+    log.info('Download error', { projectId, reference, url, err });
+    throw err;
   }
 }
 
-function getAttachments(resource: Resource): Attachment[] {
-  const attachments: Attachment[] = [];
+export function getAttachments(resource: Resource): TypedValueWithPath[] {
+  const attachments: TypedValueWithPath[] = [];
   crawlTypedValue(toTypedValue(resource), {
     visitProperty: (_parent, _key, _path, propertyValues) => {
       for (const propertyValue of propertyValues) {
-        if (propertyValue) {
-          for (const value of arrayify(propertyValue) as TypedValue[]) {
-            if (value.type === 'Attachment') {
-              attachments.push(value.value as Attachment);
-            }
+        for (const value of arrayify(propertyValue)) {
+          if (value.type === 'Attachment') {
+            attachments.push(value);
           }
         }
       }

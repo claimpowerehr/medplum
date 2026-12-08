@@ -9,6 +9,7 @@ import {
   isResource,
   isResourceType,
   isTypedValue,
+  tryGetDataType,
   validateResource,
 } from '@medplum/core';
 import type { FhirRequest } from '@medplum/fhir-router';
@@ -20,11 +21,12 @@ import type {
   ResourceType,
 } from '@medplum/fhirtypes';
 import type { Request } from 'express';
+import { GLOBAL_SHARD_ID, isConfiguredShardId, isShardingEnabled } from '../../sharding';
 
 export function parseParameters<T>(input: T | Parameters): T {
   if (input && typeof input === 'object' && 'resourceType' in input && input.resourceType === 'Parameters') {
     // Convert the parameters to input
-    const parameters = (input as Parameters).parameter ?? [];
+    const parameters = input.parameter ?? [];
     return Object.fromEntries(parameters.map((p) => [p.name, p.valueString])) as T;
   } else {
     return input as T;
@@ -45,20 +47,34 @@ export function parseInputParameters<T>(operation: OperationDefinition, req: Req
   const inputParameters = operation.parameter.filter((p) => p.use === 'in');
 
   // If the request is a GET request, use the query parameters
-  // Otherwise, use the body
-  const input = req.method === 'GET' ? parseQueryString(req.query, inputParameters) : req.body;
+  // Otherwise, use the body, which a batch entry without a resource leaves undefined
+  const input = req.method === 'GET' ? parseQueryString(req.query, inputParameters) : (req.body ?? {});
+
+  if (isResourceInputParam(inputParameters, input)) {
+    const param = inputParameters[0];
+    return { [param.name]: validateInputParam(param, input) } as T;
+  }
 
   if (input.resourceType === 'Parameters') {
     if (!input.parameter) {
       return {} as T;
     }
     validateResource(input as Parameters);
-    return parseParams(inputParameters, input.parameter) as T;
+    return parseParametersFromDefinitions(inputParameters, input.parameter) as T;
   } else {
     return Object.fromEntries(
-      inputParameters.map((param) => [param.name, validateInputParam(param, input[param.name as string])])
+      inputParameters.map((param) => [param.name, validateInputParam(param, input[param.name])])
     ) as T;
   }
+}
+
+function isResourceInputParam(inputParameters: OperationDefinitionParameter[], input: unknown): boolean {
+  if (!isResource(input) || input.resourceType === 'Parameters' || inputParameters.length !== 1) {
+    return false;
+  }
+
+  const paramType = inputParameters[0].type;
+  return paramType === 'Resource' || (!!paramType && isResource(input, paramType as ResourceType));
 }
 
 function parseQueryString(
@@ -102,16 +118,16 @@ function parseStringifiedParameter(
     case 'positiveInt':
     case 'unsignedInt':
       {
-        const n = parseInt(value, 10);
-        if (!isNaN(n)) {
+        const n = Number.parseInt(value, 10);
+        if (!Number.isNaN(n)) {
           return n;
         }
       }
       break;
     case 'decimal':
       {
-        const n = parseFloat(value);
-        if (!isNaN(n)) {
+        const n = Number.parseFloat(value);
+        if (!Number.isNaN(n)) {
           return n;
         }
       }
@@ -135,12 +151,13 @@ function parseStringifiedParameter(
 function validateInputParam(param: OperationDefinitionParameter, value: unknown): unknown {
   // Check parameter cardinality (min and max)
   const min = param.min ?? 0;
-  const max = parseInt(param.max ?? '1', 10);
+  const maxStr = param.max ?? '1';
+  const max = maxStr === '*' ? Number.POSITIVE_INFINITY : Number.parseInt(maxStr, 10);
   if (Array.isArray(value)) {
     if (value.length < min || value.length > max) {
       throw new OperationOutcomeError(
         badRequest(
-          `Expected ${min === max ? max : min + '..' + max} value(s) for input parameter ${param.name}, but ${
+          `Expected ${min === max ? maxStr : min + '..' + maxStr} value(s) for input parameter ${param.name}, but ${
             value.length
           } provided`
         )
@@ -155,7 +172,7 @@ function validateInputParam(param: OperationDefinitionParameter, value: unknown)
   return Array.isArray(value) && max === 1 ? value[0] : value;
 }
 
-function parseParams(
+export function parseParametersFromDefinitions(
   params: OperationDefinitionParameter[],
   inputParameters: ParametersParameter[]
 ): Record<string, unknown> {
@@ -167,7 +184,7 @@ function parseParams(
     const inParams = inputParameters.filter((p) => p.name === param.name);
     let value: unknown;
     if (param.part?.length) {
-      value = inParams.map((input) => parseParams(param.part as [], input.part ?? []));
+      value = inParams.map((input) => parseParametersFromDefinitions(param.part as [], input.part ?? []));
     } else {
       value = inParams?.map((v) => {
         const paramType = param.type ?? 'string';
@@ -177,7 +194,9 @@ function parseParams(
           // Parse as TypedValue
           for (const key of Object.keys(v)) {
             if (key.startsWith('value')) {
-              return { type: key.substring(5), value: v[key as keyof ParametersParameter] };
+              const str = key.substring(5);
+              const dataType = tryGetDataType(str) ?? tryGetDataType(key[5].toLowerCase() + key.substring(6));
+              return { type: dataType?.name ?? str, value: v[key as keyof ParametersParameter] };
             }
           }
           return undefined;
@@ -198,10 +217,9 @@ export function buildOutputParameters(operation: OperationDefinition, output: ob
   if (outputParameters?.length === 1 && param1?.name === 'return') {
     if (!isResource(output, param1.type as ResourceType | undefined)) {
       throw new Error(`Expected ${param1.type ?? 'Resource'} output, but got unexpected ${typeof output}`);
-    } else {
-      // Send Resource as output directly, instead of using Parameters format
-      return output as Parameters;
     }
+    // Send Resource as output directly, instead of using Parameters format
+    return output as any;
   }
   const response: Parameters = {
     resourceType: 'Parameters',
@@ -242,7 +260,7 @@ function checkMinMax(param: OperationDefinitionParameter, value: unknown): void 
   const count = Array.isArray(value) ? value.length : +(value !== undefined);
   if (param.min && param.min > 0 && count < param.min) {
     throw new Error(`Expected ${param.min} or more values for output parameter '${param.name}', got ${count}`);
-  } else if (param.max && param.max !== '*' && count > parseInt(param.max, 10)) {
+  } else if (param.max && param.max !== '*' && count > Number.parseInt(param.max, 10)) {
     throw new Error(`Expected at most ${param.max} values for output parameter '${param.name}', got ${count}`);
   }
 }
@@ -254,7 +272,7 @@ function makeParameter(param: OperationDefinitionParameter, value: unknown): Par
     for (const part of param.part) {
       const nestedValue = (value as Record<string, unknown>)[part.name ?? ''];
       checkMinMax(part, nestedValue);
-      if (nestedValue === undefined) {
+      if (isEmpty(nestedValue)) {
         continue;
       }
       if (Array.isArray(nestedValue)) {
@@ -277,13 +295,13 @@ function makeParameter(param: OperationDefinitionParameter, value: unknown): Par
   const type = getParameterType(param);
   if (type?.length === 1) {
     return { name: param.name, ['value' + capitalize(type[0])]: value };
-  } else if (isTypedValue(value) && value.value !== undefined && type?.length) {
-    // Handle TypedValue
-    for (const t of type) {
-      if (value.type === t) {
-        return { name: param.name, ['value' + capitalize(t)]: value.value };
-      }
+  } else if (isTypedValue(value) && value.value !== undefined) {
+    if (type?.length && !type.includes(value.type)) {
+      throw new Error(
+        `Expected value of type ${type.join(' | ')} for output parameter ${param.name}, got ${value.type}`
+      );
     }
+    return { name: param.name, ['value' + capitalize(value.type)]: value.value };
   }
   return undefined;
 }
@@ -308,4 +326,35 @@ function getParameterType(param: OperationDefinitionParameter): string[] | undef
  */
 export function clamp(min: number, n: number, max: number): number {
   return Math.max(min, Math.min(max, n));
+}
+
+export function makeOperationDefinitionParameter(
+  use: 'in' | 'out',
+  name: string,
+  type: string | undefined,
+  min: number,
+  max: string,
+  part?: OperationDefinitionParameter[]
+): OperationDefinitionParameter {
+  return {
+    use,
+    name,
+    type,
+    min,
+    max,
+    part,
+  };
+}
+
+export function getShardIdParam(params: { shardId?: string }): string {
+  if (!params.shardId) {
+    if (isShardingEnabled()) {
+      throw new OperationOutcomeError(badRequest('shardId is required'));
+    }
+    return GLOBAL_SHARD_ID;
+  }
+  if (!isConfiguredShardId(params.shardId)) {
+    throw new OperationOutcomeError(badRequest(`Unknown shardId: ${params.shardId}`));
+  }
+  return params.shardId;
 }

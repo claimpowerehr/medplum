@@ -1,11 +1,26 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { ProfileResource, WithId } from '@medplum/core';
-import { createReference, isResource, projectAdminResourceTypes, resolveId } from '@medplum/core';
+import {
+  badRequest,
+  createReference,
+  EMPTY,
+  getReferenceString,
+  isNotFound,
+  isResource,
+  isString,
+  OperationOutcomeError,
+  projectAdminResourceTypes,
+  readInteractions,
+  resolveId,
+} from '@medplum/core';
 import type {
   AccessPolicy,
   AccessPolicyIpAccessRule,
   AccessPolicyResource,
+  Bot,
+  ClientApplication,
+  Expression,
   Project,
   ProjectMembership,
   ProjectMembershipAccess,
@@ -13,7 +28,10 @@ import type {
 } from '@medplum/fhirtypes';
 import { getLogger } from '../logger';
 import type { AuthState } from '../oauth/middleware';
-import { Repository, getSystemRepo } from './repo';
+import { membershipProfileTypes, readMembershipReference } from './projectmembership';
+import type { SystemRepository } from './repo';
+import { getGlobalSystemRepo, getProjectSystemRepo, Repository } from './repo';
+import { PLACEHOLDER_SHARD_ID } from './sharding';
 import { applySmartScopes } from './smart';
 
 export type PopulatedAccessPolicy = AccessPolicy & { resource: AccessPolicyResource[] };
@@ -25,17 +43,95 @@ export type PopulatedAccessPolicy = AccessPolicy & { resource: AccessPolicyResou
  * This method ensures that the repository is setup correctly.
  * @param authState - The authentication state.
  * @param extendedMode - Optional flag to enable extended mode for custom Medplum properties.
+ * @param remoteAddress - Optional current request IP, used for AuditEvents instead of `login.remoteAddress`
+ *   (which is only as fresh as the last token issuance/refresh).
  * @returns A repository configured for the login details.
  */
-export async function getRepoForLogin(authState: AuthState, extendedMode?: boolean): Promise<Repository> {
-  const { login, membership: realMembership, onBehalfOfMembership } = authState;
+export async function getRepoForLogin(
+  authState: AuthState,
+  extendedMode?: boolean,
+  remoteAddress?: string
+): Promise<Repository> {
+  const { login, membership: realMembership, onBehalfOfMembership, project: realProject } = authState;
   const membership = onBehalfOfMembership ?? realMembership;
-  const systemRepo = getSystemRepo();
   const accessPolicy = await getAccessPolicyForLogin(authState);
 
-  const project = await systemRepo.readReference(membership.project);
-  const allowedProjects: WithId<Project>[] = [project];
+  let profile: WithId<ProfileResource | Bot | ClientApplication> | undefined = authState.profile;
+  if (!profile) {
+    try {
+      // project system repo since not all ProfileResource types are global
+      const realProjectSystemRepo = await getProjectSystemRepo(realProject);
+      profile = await readMembershipReference<ProfileResource | Bot | ClientApplication>(
+        realProjectSystemRepo,
+        realMembership,
+        realMembership.profile,
+        membershipProfileTypes,
+        { allowLinkedProjects: true }
+      );
+    } catch (err: unknown) {
+      if (!(err instanceof OperationOutcomeError && isNotFound(err.outcome))) {
+        throw err;
+      }
+    }
+  }
 
+  let project = realProject;
+  let globalSystemRepo: SystemRepository | undefined;
+  if (membership.project.reference !== realMembership.project.reference) {
+    globalSystemRepo = getGlobalSystemRepo();
+    project = await globalSystemRepo.readReference<Project>(membership.project);
+  }
+
+  const allowedProjects = await getAllowedProjects(project, globalSystemRepo);
+
+  return new Repository({
+    routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
+    projects: allowedProjects,
+    author: profile ? createReference(profile) : realMembership.profile,
+    remoteAddress: remoteAddress ?? login.remoteAddress,
+    superAdmin: project.superAdmin,
+    projectAdmin: membership.admin,
+    accessPolicy,
+    strictMode: project.strictMode,
+    extendedMode,
+    checkReferencesOnWrite: project.checkReferencesOnWrite,
+    validateTerminology: project.features?.includes('validate-terminology'),
+    onBehalfOf: authState.onBehalfOf ? createReference(authState.onBehalfOf) : undefined,
+    client: login.client,
+  });
+}
+
+/**
+ * Creates a repository that is limited to what a project may read: the project itself and the projects it links to.
+ *
+ * Use this instead of a `SystemRepository` to resolve references found in project content when there is
+ * no user to act as, such as in unauthenticated endpoints and background jobs.
+ * A `SystemRepository` can read every resource in every project, so it authorizes nothing.
+ * @param projectId - The ID of the project.
+ * @returns A repository scoped to the project.
+ */
+export async function getRepoForProject(projectId: string): Promise<Repository> {
+  const globalSystemRepo = getGlobalSystemRepo();
+  const project = await globalSystemRepo.readResource<Project>('Project', projectId);
+  return new Repository({
+    routing: { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
+    projects: await getAllowedProjects(project, globalSystemRepo),
+    author: { reference: 'system' },
+    extendedMode: true,
+  });
+}
+
+/**
+ * Resolves a project and the projects it links to, which its members may read from.
+ * @param project - The project whose links to resolve.
+ * @param systemRepo - Optional system repository used to read projects
+ * @returns The project followed by each linked project that could be read.
+ */
+export async function getAllowedProjects(
+  project: WithId<Project>,
+  systemRepo?: SystemRepository
+): Promise<WithId<Project>[]> {
+  const allowedProjects: WithId<Project>[] = [project];
   if (project.link) {
     const linkedProjectRefs: Reference<Project>[] = [];
     for (const link of project.link) {
@@ -44,7 +140,9 @@ export async function getRepoForLogin(authState: AuthState, extendedMode?: boole
       }
     }
 
-    const linkedProjectsOrError = await systemRepo.readReferences<Project>(linkedProjectRefs);
+    const linkedProjectsOrError = await (systemRepo ?? getGlobalSystemRepo()).readReferences<Project>(
+      linkedProjectRefs
+    );
     for (let i = 0; i < linkedProjectsOrError.length; i++) {
       const linkedProjectOrError = linkedProjectsOrError[i];
       if (isResource(linkedProjectOrError)) {
@@ -56,20 +154,7 @@ export async function getRepoForLogin(authState: AuthState, extendedMode?: boole
       }
     }
   }
-
-  return new Repository({
-    projects: allowedProjects,
-    currentProject: project,
-    author: realMembership.profile as Reference,
-    remoteAddress: login.remoteAddress,
-    superAdmin: project.superAdmin,
-    projectAdmin: membership.admin,
-    accessPolicy,
-    strictMode: project.strictMode,
-    extendedMode,
-    checkReferencesOnWrite: project.checkReferencesOnWrite,
-    onBehalfOf: authState.onBehalfOf ? createReference(authState.onBehalfOf) : undefined,
-  });
+  return allowedProjects;
 }
 
 /**
@@ -79,14 +164,17 @@ export async function getRepoForLogin(authState: AuthState, extendedMode?: boole
  */
 export async function getAccessPolicyForLogin(authState: AuthState): Promise<AccessPolicy | undefined> {
   const { project, login } = authState;
-  const membership = authState.onBehalfOfMembership ?? authState.membership;
+  // Heal any drift between the admin flag and the default access policy before building.
+  // If a member's admin flag was toggled without updating their (still-default) access policy,
+  // this substitutes the correct role default so an upgraded admin isn't left half-restricted.
+  const membership = reconcileDefaultAccessPolicy(project, authState.onBehalfOfMembership ?? authState.membership);
 
   let accessPolicy = await buildAccessPolicy(membership);
 
   if (login.scope) {
     // If the login specifies SMART scopes,
     // then set the access policy to use those scopes
-    accessPolicy = applySmartScopes(accessPolicy, login.scope);
+    accessPolicy = applySmartScopes(accessPolicy, authState);
   }
 
   // Apply project admin access policies
@@ -95,6 +183,38 @@ export async function getAccessPolicyForLogin(authState: AuthState): Promise<Acc
   accessPolicy = applyProjectAdminAccessPolicy(project, membership, accessPolicy);
 
   return accessPolicy;
+}
+
+/**
+ * Reconciles a project membership's default access policy with its admin flag.
+ *
+ * The `admin` flag does not bypass the access policy, so toggling it without also swapping the
+ * access policy leaves a member "half-upgraded" (e.g. an admin still blocked from editing knowledge
+ * resources by the Practitioner default). This keeps the two in sync: when the membership's current
+ * access policy is exactly the *other* role's recognized project default, it is swapped to the
+ * default that matches the current admin flag. Custom (non-default) access policies are left
+ * untouched, and the operation is idempotent.
+ * @param project - The project, which holds the recognized role defaults in `defaultAccessPolicies`.
+ * @param membership - The project membership to reconcile.
+ * @returns The membership, with its `accessPolicy` swapped to the matching role default if needed.
+ */
+export function reconcileDefaultAccessPolicy<T extends ProjectMembership>(project: Project, membership: T): T {
+  const defaults = project.defaultAccessPolicies;
+  const currentPolicy = membership.accessPolicy?.reference;
+  if (!defaults || !currentPolicy) {
+    return membership;
+  }
+
+  const practitionerDefault = defaults.find((p) => p.profileType === 'Practitioner')?.accessPolicy;
+  const adminDefault = defaults.find((p) => p.profileType === 'Admin')?.accessPolicy;
+
+  if (membership.admin && adminDefault && currentPolicy === practitionerDefault?.reference) {
+    return { ...membership, accessPolicy: adminDefault };
+  }
+  if (!membership.admin && practitionerDefault && currentPolicy === adminDefault?.reference) {
+    return { ...membership, accessPolicy: practitionerDefault };
+  }
+  return membership;
 }
 
 /**
@@ -111,21 +231,27 @@ export async function buildAccessPolicy(membership: ProjectMembership): Promise<
     access.push(...membership.access);
   }
 
+  const systemRepo = await getProjectSystemRepo(membership.project);
   let compartment: Reference | undefined = undefined;
   const resourcePolicies: AccessPolicyResource[] = [];
   const ipAccessRules: AccessPolicyIpAccessRule[] = [];
+  const accessPolicyMap = new Map<string, AccessPolicy>();
   for (const entry of access) {
-    const replaced = await buildAccessPolicyResources(entry, membership.profile as Reference<ProfileResource>);
+    const replaced = await buildAccessPolicyResources(
+      systemRepo,
+      membership,
+      entry,
+      membership.profile as Reference<ProfileResource>,
+      accessPolicyMap
+    );
     if (replaced.compartment) {
       compartment = replaced.compartment;
     }
-    if (replaced.resource) {
-      for (const resourcePolicy of replaced.resource) {
-        if (!resourcePolicy.interaction && resourcePolicy.readonly) {
-          resourcePolicy.interaction = ['search', 'read', 'history', 'vread'];
-        }
-        resourcePolicies.push(resourcePolicy);
+    for (const resourcePolicy of replaced.resource ?? EMPTY) {
+      if (!resourcePolicy.interaction && resourcePolicy.readonly) {
+        resourcePolicy.interaction = ['search', 'read', 'history', 'vread'];
       }
+      resourcePolicies.push(resourcePolicy);
     }
     if (replaced.ipAccessRule) {
       ipAccessRules.push(...replaced.ipAccessRule);
@@ -151,19 +277,45 @@ export async function buildAccessPolicy(membership: ProjectMembership): Promise<
 
 /**
  * Reads an access policy and replaces all variables.
+ * @param systemRepo - The system repository.
+ * @param membership - The project membership that references the access policy.
  * @param access - The access policy and parameters.
  * @param profile - The user profile.
+ * @param accessPolicyMap - Map of already-fetched access policies to avoid redundant lookups.
  * @returns The AccessPolicy with variables resolved.
  */
 async function buildAccessPolicyResources(
+  systemRepo: SystemRepository,
+  membership: ProjectMembership,
   access: ProjectMembershipAccess,
-  profile: Reference<ProfileResource>
+  profile: Reference<ProfileResource>,
+  accessPolicyMap: Map<string, AccessPolicy>
 ): Promise<AccessPolicy> {
-  const systemRepo = getSystemRepo();
-  const original = await systemRepo.readReference(access.policy as Reference<AccessPolicy>);
+  const accessPolicyReference = access.policy;
+  const policyReferenceString = getReferenceString(accessPolicyReference);
+  if (!isString(policyReferenceString)) {
+    throw new Error('Access policy reference is required');
+  }
+
+  let original = accessPolicyMap.get(policyReferenceString);
+  if (!original) {
+    try {
+      original = await readMembershipReference(systemRepo, membership, accessPolicyReference, ['AccessPolicy']);
+      accessPolicyMap.set(policyReferenceString, original);
+    } catch {
+      // Intentionally catch and rethrow with a generic error message for security
+      // (don't expose access policy details during login)
+      throw new OperationOutcomeError(
+        badRequest(
+          'Cannot authenticate: Invalid access policy configuration. Please contact your administrator to update your project membership.'
+        )
+      );
+    }
+  }
+
   const params = access.parameter || [];
   params.push({ name: 'profile', valueReference: profile });
-  if (!params.find((p) => p.name === 'patient')) {
+  if (!params.some((p) => p.name === 'patient')) {
     params.push({ name: 'patient', valueReference: profile });
   }
   let json = JSON.stringify(original);
@@ -189,13 +341,26 @@ async function buildAccessPolicyResources(
 function addDefaultResourceTypes(resourcePolicies: AccessPolicyResource[]): void {
   const defaultResourceTypes = ['SearchParameter', 'StructureDefinition'];
   for (const resourceType of defaultResourceTypes) {
-    if (!resourcePolicies.find((r) => r.resourceType === resourceType)) {
+    if (!resourcePolicies.some((r) => r.resourceType === resourceType)) {
       resourcePolicies.push({
         resourceType,
         readonly: true,
       });
     }
   }
+}
+
+/**
+ * Returns a write constraint that requires a new resource's `project` element, if present, to be the admin's own Project.
+ * Updates are covered by `readonlyFields`, which restores `project` from the previous version.
+ * @param membership - The project admin's membership.
+ * @returns The write constraint expression.
+ */
+function ownProjectWriteConstraint(membership: ProjectMembership): Expression {
+  return {
+    language: 'text/fhirpath',
+    expression: `%before.exists() or project.empty() or project.reference = 'Project/${resolveId(membership.project)}'`,
+  };
 }
 
 /**
@@ -220,50 +385,76 @@ function applyProjectAdminAccessPolicy(
   } else if (membership.admin) {
     // If the user is a project admin,
     // then grant limited access to the project admin resource types
-    accessPolicy.resource = accessPolicy.resource?.filter(
-      (r) => !projectAdminResourceTypes.includes(r.resourceType as string)
-    );
-    accessPolicy.resource.push({
-      resourceType: 'Project',
-      criteria: `Project?_id=${resolveId(membership.project)}`,
-      readonlyFields: ['features', 'link', 'systemSetting'],
-      hiddenFields: ['superAdmin', 'systemSecret', 'strictMode'],
-    });
+    accessPolicy.resource = accessPolicy.resource?.filter((r) => !projectAdminResourceTypes.includes(r.resourceType));
 
-    if (project.link) {
-      accessPolicy.resource.push({
+    // Project admins can edit their own project
+    accessPolicy.resource.push(
+      {
+        resourceType: 'AccessPolicy',
+        criteria: `AccessPolicy?_project=${resolveId(membership.project)}`,
+      },
+      {
+        // Project admins have full access to their own project, except for a few sensitive fields
         resourceType: 'Project',
-        criteria: `Project?_id=${project.link.map((link) => resolveId(link.project)).join(',')}`,
-        readonly: true,
+        criteria: `Project?_id=${resolveId(membership.project)}`,
+        readonlyFields: ['active', 'features', 'link', 'systemSetting'],
+        hiddenFields: ['superAdmin', 'systemSecret', 'strictMode'],
+        interaction: ['read', 'vread', 'update', 'history', 'create', 'search'], // Everything except delete
+      },
+      {
+        // Project admins have read-only access to linked projects, and cannot see sensitive fields
+        resourceType: 'Project',
         hiddenFields: ['superAdmin', 'setting', 'systemSetting', 'secret', 'systemSecret', 'strictMode'],
-      });
-    }
-
-    accessPolicy.resource.push({
-      resourceType: 'ProjectMembership',
-      readonlyFields: ['project', 'user'],
-    });
-
-    accessPolicy.resource.push({
-      resourceType: 'PasswordChangeRequest',
-      readonly: true,
-    });
-
-    accessPolicy.resource.push({
-      resourceType: 'UserSecurityRequest',
-      readonly: true,
-    });
-
-    accessPolicy.resource.push({
-      resourceType: 'User',
-      hiddenFields: ['passwordHash', 'mfaSecret'],
-      readonlyFields: ['email', 'emailVerified', 'mfaEnrolled', 'project'],
-    });
-  } else {
-    // Remove any references to project admin resource types
-    accessPolicy.resource = accessPolicy.resource?.filter(
-      (r) => !projectAdminResourceTypes.includes(r.resourceType as string)
+        interaction: ['read', 'vread', 'history', 'search'], // Read-only access to linked projects
+      },
+      {
+        resourceType: 'ProjectMembership',
+        criteria: `ProjectMembership?_project=${resolveId(membership.project)}`,
+        readonlyFields: ['project', 'user'],
+        writeConstraint: [ownProjectWriteConstraint(membership)],
+      },
+      {
+        resourceType: 'UserSecurityRequest',
+        criteria: `UserSecurityRequest?_project=${resolveId(membership.project)}`,
+        readonly: true,
+      },
+      {
+        resourceType: 'User',
+        criteria: `User?_project=${resolveId(membership.project)}`,
+        hiddenFields: ['passwordHash', 'mfaSecret'],
+        readonlyFields: ['email', 'emailVerified', 'mfaEnrolled', 'project'],
+        writeConstraint: [ownProjectWriteConstraint(membership)],
+      },
+      {
+        resourceType: 'Cron',
+        criteria: `Cron?_project=${resolveId(membership.project)}`,
+      },
+      {
+        resourceType: 'Package',
+        readonly: true,
+      },
+      {
+        resourceType: 'PackageRelease',
+        readonly: true,
+      },
+      {
+        resourceType: 'PackageInstallation',
+        readonly: true,
+      }
     );
+  } else {
+    // Preserve policy reads, including wildcard grants, but never grant non-admins policy writes.
+    const policyReadRules = accessPolicy.resource
+      .filter((r) => r.resourceType === 'AccessPolicy' || r.resourceType === '*')
+      .map((r) => ({
+        ...r,
+        resourceType: 'AccessPolicy',
+        criteria: r.criteria?.replace(/^\*\?/, 'AccessPolicy?'),
+        interaction: r.interaction?.filter((i) => readInteractions.includes(i)) ?? [...readInteractions],
+      }));
+
+    accessPolicy.resource = accessPolicy.resource.filter((r) => !projectAdminResourceTypes.includes(r.resourceType));
+    accessPolicy.resource.push(...policyReadRules);
   }
 
   return accessPolicy;

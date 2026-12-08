@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { Space } from '@mantine/core';
 import { MEDPLUM_VERSION } from '@medplum/core';
 import type { UserConfiguration } from '@medplum/fhirtypes';
 import type { NavbarMenu } from '@medplum/react';
-import { AppShell, Loading, Logo, useMedplum } from '@medplum/react';
+import { AppShell, Loading, Logo, ScrollToTop, useMedplum } from '@medplum/react';
 import {
+  IconAlertTriangle,
   IconBrandAsana,
   IconBuilding,
   IconDatabase,
+  IconFolder,
   IconForms,
   IconId,
   IconLock,
@@ -22,7 +23,7 @@ import {
 } from '@tabler/icons-react';
 import type { FunctionComponent, JSX } from 'react';
 import { Suspense } from 'react';
-import { useLocation, useSearchParams } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { AppRoutes } from './AppRoutes';
 
 import './App.css';
@@ -30,6 +31,7 @@ import './App.css';
 export function App(): JSX.Element {
   const medplum = useMedplum();
   const config = medplum.getUserConfiguration();
+  const project = medplum.getProject();
   const location = useLocation();
   const [searchParams] = useSearchParams();
 
@@ -45,7 +47,32 @@ export function App(): JSX.Element {
       version={MEDPLUM_VERSION}
       menus={userConfigToMenu(config)}
       displayAddBookmark={!!config?.id}
+      announcements={
+        project?.superAdmin
+          ? [
+              {
+                message: (
+                  <>
+                    Warning: logged in as{' '}
+                    <Link
+                      to="https://www.medplum.com/docs/self-hosting/super-admin-guide"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Medplum Super Admin
+                    </Link>
+                    .
+                  </>
+                ),
+                color: 'red',
+                icon: <IconAlertTriangle size={16} />,
+                role: 'alert',
+              },
+            ]
+          : undefined
+      }
     >
+      <ScrollToTop />
       <Suspense fallback={<Loading />}>
         <AppRoutes />
       </Suspense>
@@ -60,8 +87,8 @@ function userConfigToMenu(config: UserConfiguration | undefined): NavbarMenu[] {
       links:
         menu.link?.map((link) => ({
           label: link.name,
-          href: link.target as string,
-          icon: getIcon(link.target as string),
+          href: link.target,
+          icon: getIcon(link.target),
         })) || [],
     })) || [];
 
@@ -86,6 +113,7 @@ const resourceTypeToIcon: Record<string, FunctionComponent> = {
   ServiceRequest: IconReceipt,
   DiagnosticReport: IconReportMedical,
   Questionnaire: IconForms,
+  Project: IconFolder,
   admin: IconBrandAsana,
   AccessPolicy: IconLockAccess,
   Subscription: IconWebhook,
@@ -106,5 +134,5 @@ function getIcon(to: string): JSX.Element | undefined {
   } catch (_err) {
     // Ignore
   }
-  return <Space w={30} />;
+  return undefined;
 }

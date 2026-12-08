@@ -6,7 +6,7 @@ sidebar_position: 2
 
 This guide will perform a complete production-ready installation in your AWS environment using [AWS CDK](https://aws.amazon.com/cdk/).
 
-:::caution
+:::caution[]
 
 This is a complex multi step process, and requires high proficiency with AWS, Node.js, and command line tools.
 
@@ -16,7 +16,7 @@ If you have any questions, please [contact us](mailto:hello@medplum.com) or [joi
 
 :::
 
-:::tip
+:::tip[]
 
 If you are new to AWS CDK, we strongly recommend reading [Getting started with the AWS CDK](https://docs.aws.amazon.com/cdk/v2/guide/getting_started.html).
 
@@ -43,7 +43,7 @@ At a high level, the process of installing Medplum on AWS includes:
 The resulting AWS configuration will look like the following:
 
 ![Medplum AWS Architecture](./medplum-aws-architecture.png)
-*Diagram current as of 7/21/2025*
+_Diagram current as of 7/21/2025_
 
 <p>Use this video guide as you follow the instructions:</p>
 <div className="responsive-iframe-wrapper">
@@ -95,7 +95,7 @@ You will need permission to access the following AWS services:
 
 ### Configure your name servers
 
-Medplum strongly recommends configuring your domain to use [Amazon's Route 53](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/MigratingDNS.html) as your custom DNS name server. This will make it much easier to set up SSL certificates for the [Medplum App](https://www.medplum.com/docs/app) and [Medplum Binary Storage](/docs/fhir-datastore/binary-data).
+Medplum strongly recommends configuring your domain to use [Amazon's Route 53](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/MigratingDNS.html) as your custom DNS name server. This will make it much easier to set up SSL certificates for the [Medplum App](/docs/app) and [Medplum Binary Storage](/docs/fhir-datastore/binary-data).
 
 If you choose not to go this route, you will be responsible for setting up your own SSL certificates.
 
@@ -186,7 +186,13 @@ Upon completion, the tool will:
 
 Make note of the CDK config file name.
 
-See [Config Settings](/docs/self-hosting/config-settings) for more details on each of the individual configuration settings.
+See [Config Settings](/docs/self-hosting/aws-cdk-settings) for more details on each of the individual configuration settings.
+
+:::caution[]
+After the init tool completes, check all parameters in **AWS Systems Manager > Parameter Store**.
+
+Ensure that all signing keys and configuration values are present (there should be approximately 13 parameters). If any are missing, you may run into deployment issues.
+:::
 
 ### (Optional) Validate Certificates
 
@@ -194,9 +200,14 @@ If you are using Route 53 as your DNS service, we recommend you select `dns` met
 
 Then, follow [these instructions](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html#setting-up-dns-validation) from AWS to finish the validation process.
 
-:::tip
+:::tip[]
 After creating records in Route 53, you may have to wait for your certificate in AWS Certificate Manager to change from `Pending validation` to `Issued` state before deploying. If the state doesn't change to `Issued` in 30 minutes, check on the status of your domain. AWS will reject your deploy without a fully-qualified domain for the certificate.
 :::
+
+If you encounter issues with certificate validation, check the following:
+
+*   **Regional Certificates**: If your cluster is not in `us-east-1`, ensure you validate the certificate for the API (in your region) **AND** the 2 CloudFront certificates (in `us-east-1`).
+*   **Name Servers**: If the certificate remains in `Pending validation` until timeout, the domain may not be pointing to AWS. You may need to configure the Name Servers on your registrar to point to the 4 NS values in your Route 53 Hosted Zone.
 
 ### CDK Bootstrap
 
@@ -246,7 +257,7 @@ Note that you may receive warnings about changing security details. This is norm
 
 When deploying to any region other than `us-east-1`, there is one additional step. AWS CloudFront needs access to S3 buckets. At present, this is not possible entirely within CDK.
 
-:::info
+:::info[]
 
 This is due to cross-region circular dependencies:
 
@@ -276,9 +287,13 @@ You can use the `--dryrun` option to preview the changes:
 npx medplum aws update-bucket-policies [env name] --dryrun
 ```
 
+With `guardDutyMalwareProtectionEnabled`, also pass `--guardduty-malware-protection` so CloudFront only serves Binaries
+GuardDuty found clean. With `guardDutyMalwareProtectionOnDemandOnly`, add `--guardduty-on-demand-only` to only block
+Binaries GuardDuty found threats in. Running the command again with this flag replaces an existing clean-only gate.
+
 ### Deploy the app
 
-:::tip
+:::tip[]
 
 Historically this step required building from source. You can now deploy the app from prebuilt images.
 
@@ -362,7 +377,7 @@ npx medplum aws update-server demo
 
 ### Update the Server Config
 
-Use the Medplum CLI to update the [server configuration settings](/docs/self-hosting/config-settings#server-config).
+Use the Medplum CLI to update the [server configuration settings](/docs/self-hosting/server-config).
 
 First, create a new configuration file called `medplum.[env name].server.json` to store the server config settings.
 
@@ -378,9 +393,22 @@ For example:
 npx medplum aws update-config medplum.demo.server.json
 ```
 
-Check out our documentation [server configuration settings](/docs/self-hosting/config-settings#server-config) to see a full reference of of settings.
+Check out our documentation [server configuration settings](/docs/self-hosting/server-config) to see a full reference of of settings.
+
+### Step 5 - Deploy the server
+
+Now you are ready to deploy the server.
 
 ## Troubleshooting
+
+### Inaccessible App or API
+
+If `app.[basedomain]` or `api.[basedomain]` are inaccessible from the browser:
+
+1.  **Check Bucket Policies**: Ensure that the CloudFront distribution has access to the S3 Bucket. Double check that you ran the `update-bucket-policies` command to ensure bucket policies are set correctly.
+2.  **Check Method**: Go to the hosted zone in Route 53 and verify records for `app.[basedomain]` and `api.[basedomain]` exist. If not, create them manually:
+    *   `app` points to the CloudFront distribution.
+    *   `api` points to the Load Balancer.
 
 ### Cannot assume role
 
@@ -404,7 +432,7 @@ Next, make sure that your AWS account has permission to assume the role via `sts
 }
 ```
 
-:::tip
+:::tip[]
 
 "IAM Full Access" is not enough! The IAM Full Access policy does not include `sts:AssumeRole`.
 

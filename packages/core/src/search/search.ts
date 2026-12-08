@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { Resource, ResourceType, SearchParameter } from '@medplum/fhirtypes';
+import type { OperationOutcome, Resource, ResourceType, SearchParameter } from '@medplum/fhirtypes';
 import { evalFhirPathTyped } from '../fhirpath/parse';
-import { isDateTimeString } from '../fhirpath/utils';
-import { OperationOutcomeError, badRequest } from '../outcomes';
+import { badRequest, OperationOutcomeError } from '../outcomes';
 import type { TypedValue } from '../types';
 import { globalSchema, stringifyTypedValue } from '../types';
-import { append, sortStringArray } from '../utils';
+import { isValidCalendarDate } from '../typeschema/validation';
+import { append, EMPTY, sortStringArray } from '../utils';
 
 export const DEFAULT_SEARCH_COUNT = 20;
 export const DEFAULT_MAX_SEARCH_COUNT = 1000;
@@ -139,7 +139,7 @@ const PREFIX_OPERATORS: Record<string, Operator> = {
  * @returns A parsed SearchRequest.
  */
 export function parseSearchRequest<T extends Resource = Resource>(
-  url: T['resourceType'] | URL | string,
+  url: URL | string,
   query?: Record<string, string[] | string | undefined>
 ): SearchRequest<T> {
   if (!url) {
@@ -175,7 +175,11 @@ export function parseSearchRequest<T extends Resource = Resource>(
   // First, we convert the URLSearchParams to an array of key-value pairs
   const queryArray: [string, string][] = [];
   if (searchParams) {
-    queryArray.push(...searchParams.entries());
+    // Not `push(...entries)`: spreading applies each entry as a separate argument,
+    // which overflows the stack on very large queries.
+    for (const entry of searchParams) {
+      queryArray.push(entry);
+    }
   }
 
   // Next, we merge in the query object
@@ -205,14 +209,36 @@ function parseSearchImpl<T extends Resource = Resource>(
     resourceType,
   };
 
+  const seenFilters = new Set<string>();
   for (const [key, value] of query) {
-    parseKeyValue(searchRequest, key, value);
+    parseKeyValue(searchRequest, seenFilters, key, value);
   }
 
   return searchRequest;
 }
 
-function parseKeyValue(searchRequest: SearchRequest, key: string, value: string): void {
+/**
+ * Appends a filter to the search request, skipping exact duplicates.
+ *
+ * Repeated occurrences of a search parameter are ANDed together, so a filter identical to one
+ * already present cannot change the result set. Deduping here limits the blast radius of degenerate
+ * queries, e.g. same parameter repeated thousands of times, from reaching the SQL builder as well as
+ * the serialized query string in search response links and the AuditEvent query, each of which scales
+ * with the filter count.
+ * @param searchRequest - The search request being built.
+ * @param seen - Keys of the filters already added. Mutated as filters are appended.
+ * @param filter - The filter to add.
+ */
+function appendFilter(searchRequest: SearchRequest, seen: Set<string>, filter: Filter): void {
+  // NUL separated so that values containing the separator cannot forge another filter's key.
+  const key = `${filter.code}\0${filter.operator}\0${filter.value}`;
+  if (!seen.has(key)) {
+    seen.add(key);
+    searchRequest.filters = append(searchRequest.filters, filter);
+  }
+}
+
+function parseKeyValue(searchRequest: SearchRequest, seenFilters: Set<string>, key: string, value: string): void {
   let code: string;
   let modifier: string;
 
@@ -232,7 +258,7 @@ function parseKeyValue(searchRequest: SearchRequest, key: string, value: string)
   }
 
   if (code === '_has' || key.includes('.')) {
-    searchRequest.filters = append(searchRequest.filters, { code: key, operator: Operator.EQUALS, value });
+    appendFilter(searchRequest, seenFilters, { code: key, operator: Operator.EQUALS, value });
     return;
   }
 
@@ -246,11 +272,11 @@ function parseKeyValue(searchRequest: SearchRequest, key: string, value: string)
       break;
 
     case '_count':
-      searchRequest.count = parseInt(value, 10);
+      searchRequest.count = Number.parseInt(value, 10);
       break;
 
     case '_offset':
-      searchRequest.offset = parseInt(value, 10);
+      searchRequest.offset = Number.parseInt(value, 10);
       break;
 
     case '_total':
@@ -304,9 +330,9 @@ function parseKeyValue(searchRequest: SearchRequest, key: string, value: string)
     default: {
       const param = globalSchema.types[searchRequest.resourceType]?.searchParams?.[code];
       if (param) {
-        searchRequest.filters = append(searchRequest.filters, parseParameter(param, modifier, value));
+        appendFilter(searchRequest, seenFilters, parseParameter(param, Operator.EQUALS, modifier, value));
       } else {
-        searchRequest.filters = append(searchRequest.filters, parseUnknownParameter(code, modifier, value));
+        appendFilter(searchRequest, seenFilters, parseUnknownParameter(code, modifier, value));
       }
     }
   }
@@ -330,11 +356,16 @@ function parseSortRule(searchRequest: SearchRequest, value: string): void {
 }
 
 const presenceOperators: Operator[] = [Operator.MISSING, Operator.PRESENT];
-export function parseParameter(searchParam: SearchParameter, modifier: string, value: string): Filter {
-  if (presenceOperators.includes(modifier as Operator)) {
+export function parseParameter(
+  searchParam: SearchParameter,
+  operator: Operator,
+  modifier: string,
+  value: string
+): Filter {
+  if (presenceOperators.includes((modifier as Operator) || operator)) {
     return {
       code: searchParam.code,
-      operator: modifier as Operator,
+      operator: (modifier as Operator) || operator,
       value,
     };
   }
@@ -344,7 +375,7 @@ export function parseParameter(searchParam: SearchParameter, modifier: string, v
     case 'number':
     case 'date':
     case 'quantity': {
-      const { operator, value: searchValue } = parsePrefix(value);
+      const { operator, value: searchValue } = parsePrefix(value, (modifier as Operator) || Operator.EQUALS);
       if (!isValidSearchValue(searchParam, searchValue)) {
         throw new OperationOutcomeError(
           badRequest(`Invalid format for ${searchParam.type} search parameter: ${searchValue}`)
@@ -357,14 +388,14 @@ export function parseParameter(searchParam: SearchParameter, modifier: string, v
     case 'reference':
     case 'string':
     case 'token':
-    case 'uri':
+    case 'uri': {
       if (!isValidSearchValue(searchParam, value)) {
         throw new OperationOutcomeError(
           badRequest(`Invalid format for ${searchParam.type} search parameter: ${value}`)
         );
       }
-      return { code: searchParam.code, operator: parseModifier(modifier), value };
-
+      return { code: searchParam.code, operator: parseModifier(modifier) ?? operator, value };
+    }
     default:
       throw new Error('Unrecognized search parameter type: ' + searchParam.type);
   }
@@ -386,17 +417,17 @@ function parseUnknownParameter(code: string, modifier: string, value: string): F
   return { code, operator, value };
 }
 
-function parsePrefix(input: string): { operator: Operator; value: string } {
+function parsePrefix(input: string, defaultOperator: Operator): { operator: Operator; value: string } {
   const prefix = input.substring(0, 2);
   const prefixOperator = PREFIX_OPERATORS[prefix];
   if (prefixOperator) {
     return { operator: prefixOperator, value: input.substring(2) };
   }
-  return { operator: Operator.EQUALS, value: input };
+  return { operator: defaultOperator, value: input };
 }
 
-function parseModifier(modifier: string): Operator {
-  return MODIFIER_OPERATORS[modifier] ?? Operator.EQUALS;
+function parseModifier(modifier: string): Operator | undefined {
+  return MODIFIER_OPERATORS[modifier];
 }
 
 function parseIncludeTarget(input: string): IncludeTarget {
@@ -427,10 +458,27 @@ function parseIncludeTarget(input: string): IncludeTarget {
   }
 }
 
+/**
+ * Date search values follow the FHIR search spec, not the dateTime datatype.
+ *
+ * A stored dateTime is a recorded moment, so the datatype requires seconds whenever a time is present.
+ * A search value describes a window of time, so the search spec allows hours and minutes without seconds,
+ * e.g. `2028-05-15T14:30` means any time during that minute, just as `2028` means any time in that year.
+ * The search spec also requires minutes whenever an hour is present, so `2028-05-15T14` is rejected.
+ * A time zone offset is only allowed with a time, and leap seconds (`:60`) are rejected because JavaScript cannot parse them.
+ *
+ * Shares its structure with `validationRegexes.dateTime` in typeschema/validation.ts; fixes to the shared
+ * parts (year, month, day) usually apply to both.
+ *
+ * See: https://hl7.org/fhir/R4/search.html#date
+ */
+const searchDateRegex =
+  /^(\d(\d(\d[1-9]|[1-9]0)|[1-9]00)|[1-9]000)(-(0[1-9]|1[0-2])(-(0[1-9]|[1-2]\d|3[0-1])(T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,9})?)?(Z|[+-]((0\d|1[0-3]):[0-5]\d|14:00))?)?)?)?$/; // NOSONAR
+
 function isValidSearchValue(searchParam: SearchParameter, searchValue: string): boolean {
   switch (searchParam.type) {
     case 'date':
-      return isDateTimeString(searchValue);
+      return searchDateRegex.test(searchValue) && isValidCalendarDate(searchValue);
     default:
       return true;
   }
@@ -453,11 +501,16 @@ const subexpressionPattern = /{{([^{}]+)}}/g;
  * @see https://hl7.org/fhir/fhir-xquery.html
  * @param query - The X-Fhir-Query string to parse
  * @param variables - Values to pass into embedded FHIRPath expressions
+ * @param context - The context collection to evaluate over
  * @returns The parsed search request
  */
-export function parseXFhirQuery(query: string, variables: Record<string, TypedValue>): SearchRequest {
+export function parseXFhirQuery(
+  query: string,
+  variables: Record<string, TypedValue>,
+  context: TypedValue[] = []
+): SearchRequest {
   query = query.replaceAll(subexpressionPattern, (_, expr) => {
-    const replacement = evalFhirPathTyped(expr, [], variables);
+    const replacement = evalFhirPathTyped(expr, context, variables);
     if (replacement.length !== 1) {
       return '';
     }
@@ -479,8 +532,8 @@ export function formatSearchQuery(definition: SearchRequest): string {
     params.push('_fields=' + definition.fields.join(','));
   }
 
-  if (definition.filters) {
-    definition.filters.forEach((filter) => params.push(formatFilter(filter)));
+  for (const filter of definition.filters ?? EMPTY) {
+    params.push(formatFilter(filter));
   }
 
   if (definition.sortRules && definition.sortRules.length > 0) {
@@ -507,12 +560,11 @@ export function formatSearchQuery(definition: SearchRequest): string {
     params.push('_type=' + definition.types.join(','));
   }
 
-  if (definition.include) {
-    definition.include.forEach((target) => params.push(formatIncludeTarget('_include', target)));
+  for (const target of definition.include ?? EMPTY) {
+    params.push(formatIncludeTarget('_include', target));
   }
-
-  if (definition.revInclude) {
-    definition.revInclude.forEach((target) => params.push(formatIncludeTarget('_revinclude', target)));
+  for (const target of definition.revInclude ?? EMPTY) {
+    params.push(formatIncludeTarget('_revinclude', target));
   }
 
   if (params.length === 0) {
@@ -576,4 +628,42 @@ export function splitSearchOnComma(input: string): string[] {
   // Push the last segment
   result.push(current);
   return result;
+}
+
+/**
+ * Escapes a literal string for use as a single FHIR search value.
+ * Backslash-escapes commas and backslashes, so that the value is not split into multiple "or" values.
+ * This is the inverse of `splitSearchOnComma`.
+ *
+ * See: https://hl7.org/fhir/r4/search.html#escaping
+ *
+ * @param input - The literal string to search for.
+ * @returns The escaped FHIR search value.
+ */
+export function escapeSearchValue(input: string): string {
+  return input.replaceAll(/[\\,]/g, '\\$&');
+}
+
+function invalidSearchModifier(modifier: string, searchParameterCodeOrId: string): OperationOutcome {
+  return badRequest(`Invalid modifier :${modifier} for ${searchParameterCodeOrId}`);
+}
+
+export function invalidSearchOperator(operator: Operator, searchParameterCodeOrId: string): OperationOutcome {
+  if (operator in MODIFIER_OPERATORS) {
+    return invalidSearchModifier(operator, searchParameterCodeOrId);
+  }
+  return badRequest(`Invalid operator ${operator} for ${searchParameterCodeOrId}`);
+}
+
+/**
+ * Returns true if the search filter is a chained search (forward chain or reverse chain via `_has`).
+ * @param filter - The search filter.
+ * @returns True if the filter is a chained search filter.
+ */
+export function isChainedSearchFilter(filter: Filter): boolean {
+  return filter.code.startsWith('_has:') || filter.code.includes('.');
+}
+
+export function getSearchResourceTypes(searchRequest: SearchRequest): ResourceType[] {
+  return searchRequest.types ?? [searchRequest.resourceType];
 }

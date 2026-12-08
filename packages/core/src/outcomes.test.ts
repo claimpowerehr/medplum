@@ -8,8 +8,11 @@ import {
   badRequest,
   businessRule,
   conflict,
+  contentTooLarge,
   created,
   forbidden,
+  getOutcomeRedirectUrl,
+  getRateLimitReset,
   getStatus,
   gone,
   isAccepted,
@@ -19,6 +22,7 @@ import {
   isNotFound,
   isOk,
   isOperationOutcome,
+  isRedirect,
   multipleMatches,
   normalizeErrorString,
   notFound,
@@ -26,10 +30,13 @@ import {
   operationOutcomeToString,
   preconditionFailed,
   redirect,
+  redirectOk,
   serverError,
   serverTimeout,
+  setRateLimitReset,
   tooManyRequests,
   unauthorized,
+  unsupportedMediaType,
 } from './outcomes';
 
 describe('Outcomes', () => {
@@ -85,9 +92,22 @@ describe('Outcomes', () => {
     });
   });
 
+  test('Rate limit reset', () => {
+    const outcome = structuredClone(tooManyRequests);
+    setRateLimitReset(outcome, 1500);
+    expect(getRateLimitReset(outcome)).toBe(2000);
+  });
+
+  test('Legacy rate limit reset from diagnostics', () => {
+    const outcome = structuredClone(tooManyRequests);
+    outcome.issue[0].diagnostics = JSON.stringify({ remainingPoints: 0, msBeforeNext: 1500 });
+    expect(getRateLimitReset(outcome)).toBe(1500);
+  });
+
   test('Bad Request', () => {
     expect(isOk(badRequest('bad'))).toBe(false);
     expect(badRequest('bad', 'bad').issue?.[0]?.expression?.[0]).toBe('bad');
+    expect(badRequest('bad', ['bad[0]', 'bad[1]']).issue?.[0]?.expression).toEqual(['bad[0]', 'bad[1]']);
   });
 
   test.each([
@@ -95,6 +115,7 @@ describe('Outcomes', () => {
     [created, 201],
     [accepted('https://example.com'), 202],
     [redirect(new URL('http://example.com')), 302],
+    [redirectOk(new URL('http://example.com')), 200],
     [notModified, 304],
     [badRequest('bad'), 400],
     [unauthorized, 401],
@@ -103,7 +124,9 @@ describe('Outcomes', () => {
     [conflict('bad'), 409],
     [gone, 410],
     [preconditionFailed, 412],
+    [contentTooLarge('Big file'), 413],
     [multipleMatches, 412],
+    [unsupportedMediaType, 415],
     [businessRule('rule-id', 'Message'), 422],
     [tooManyRequests, 429],
     [serverError(new Error('bad')), 500],
@@ -183,5 +206,17 @@ describe('Outcomes', () => {
         ],
       })
     ).toStrictEqual('Supplied Patient is unknown.');
+  });
+
+  test('Redirect', () => {
+    const r1 = redirect(new URL('http://example.com/'));
+    expect(isOk(r1)).toBe(false);
+    expect(isRedirect(r1)).toBe(true);
+    expect(getOutcomeRedirectUrl(r1)).toBe('http://example.com/');
+
+    const r2 = redirectOk(new URL('http://example.com/'));
+    expect(isOk(r2)).toBe(true);
+    expect(isRedirect(r2)).toBe(false);
+    expect(getOutcomeRedirectUrl(r2)).toBe('http://example.com/');
   });
 });

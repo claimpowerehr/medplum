@@ -96,9 +96,11 @@ Once you have created your [`Questionnaire`](/docs/api/fhir/resources/questionna
 
 Each [`QuestionnaireResponse`](/docs/api/fhir/resources/questionnaireresponse) represents an _individual response_ to a [`Questionnaire`](/docs/api/fhir/resources/questionnaire). An individual response could be one response per person or the same person responding multiple times to the same [`Questionnaire`](/docs/api/fhir/resources/questionnaire) over the course of their care.
 
+Use [Bots](/docs/bots/bot-for-questionnaire-response) to automatically process `QuestionnaireResponse` resources when they are created, such as extracting data, scoring results, or triggering other workflows.
+
 A [`QuestionnaireResponse`](/docs/api/fhir/resources/questionnaireresponse) should link to a specific [`Questionnaire`](/docs/api/fhir/resources/questionnaire). It does not necessarily need to provide answers to each question, but all required questions must be answered.
 
-:::caution Structuring Answers
+:::caution[Structuring Answers]
 The answer items in a [`QuestionnaireResponse`](/docs/api/fhir/resources/questionnaireresponse) should follow the same structure in terms of grouping and nesting and adhere to all data types for answers defined in the linked [`Questionnaire`](/docs/api/fhir/resources/questionnaire).
 :::
 
@@ -165,3 +167,5 @@ To require a signature for a Questionnaire, add the following extension to the Q
 The `QuestionnaireForm` component will automatically render a signature input field when the signature extension is present in the Questionnaire. The signature input field will be required and will validate that a signature is provided before submission.
 
 See the [Storybook](https://storybook.medplum.com/?path=/story/medplum-questionnaireform--signature-required) for an example.
+
+For where the captured signature is stored on the [`QuestionnaireResponse`](/docs/api/fhir/resources/questionnaireresponse) and how to attach it to a consent record, see [Consent and Signatures](/docs/consent).

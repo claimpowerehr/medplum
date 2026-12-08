@@ -94,7 +94,7 @@ export function ResourcePropertyInput(props: ResourcePropertyInputProps): JSX.El
         defaultValue={defaultValue}
         onChange={(newValue: any) => {
           if (props.onChange) {
-            const newPropName = props.name.replace('[x]', capitalize(propertyTypes[0].code as string));
+            const newPropName = props.name.replace('[x]', capitalize(propertyTypes[0].code));
             props.onChange(newValue, newPropName);
           }
         }}
@@ -119,7 +119,7 @@ export function ElementDefinitionInputSelector(props: ElementDefinitionSelectorP
   const propertyTypes = props.elementDefinitionTypes;
   let initialPropertyType: ElementDefinitionType | undefined = undefined;
   if (props.defaultPropertyType) {
-    initialPropertyType = propertyTypes.find((t) => t.code === props.defaultPropertyType) as ElementDefinitionType;
+    initialPropertyType = propertyTypes.find((t) => t.code === props.defaultPropertyType);
   }
   if (!initialPropertyType) {
     initialPropertyType = propertyTypes[0];
@@ -140,8 +140,8 @@ export function ElementDefinitionInputSelector(props: ElementDefinitionSelectorP
           );
         }}
         data={propertyTypes.map((type: ElementDefinitionType) => ({
-          value: type.code as string,
-          label: type.code as string,
+          value: type.code,
+          label: type.code,
         }))}
       />
       <ElementDefinitionTypeInput
@@ -151,7 +151,7 @@ export function ElementDefinitionInputSelector(props: ElementDefinitionSelectorP
         elementDefinitionType={selectedType}
         onChange={(newValue: any) => {
           if (props.onChange) {
-            props.onChange(newValue, props.name.replace('[x]', capitalize(selectedType.code as string)));
+            props.onChange(newValue, props.name.replace('[x]', capitalize(selectedType.code)));
           }
         }}
         min={props.property.min}
@@ -166,8 +166,10 @@ export function ElementDefinitionInputSelector(props: ElementDefinitionSelectorP
 }
 
 // Avoiding optional props on lower-level components like to make it more difficult to misuse
-export interface ElementDefinitionTypeInputProps
-  extends Pick<ResourcePropertyInputProps, 'name' | 'path' | 'valuePath' | 'defaultValue' | 'onChange' | 'outcome'> {
+export interface ElementDefinitionTypeInputProps extends Pick<
+  ResourcePropertyInputProps,
+  'name' | 'path' | 'valuePath' | 'defaultValue' | 'onChange' | 'outcome'
+> {
   readonly elementDefinitionType: ElementDefinitionType;
   readonly min: number;
   readonly max: number;
@@ -236,11 +238,11 @@ export function ElementDefinitionTypeInput(props: ElementDefinitionTypeInputProp
 
     case PropertyType.SystemString:
     case PropertyType.canonical:
+    case PropertyType.id:
     case PropertyType.string:
-    case PropertyType.time:
     case PropertyType.uri:
     case PropertyType.url:
-      if (props.path === 'Project.secret.value[x]') {
+      if (props.path === 'Project.secret.value[x]' || props.path === 'ClientApplication.certificateTrustStore') {
         return (
           <SensitiveTextarea
             {...getPrimitiveInputProps()}
@@ -268,6 +270,19 @@ export function ElementDefinitionTypeInput(props: ElementDefinitionTypeInputProp
         <TextInput
           {...getPrimitiveInputProps()}
           type="date"
+          onChange={(e) => {
+            if (onChange) {
+              onChange(e.currentTarget.value);
+            }
+          }}
+        />
+      );
+    case PropertyType.time:
+      return (
+        <TextInput
+          {...getPrimitiveInputProps()}
+          type="time"
+          step={1}
           onChange={(e) => {
             if (onChange) {
               onChange(e.currentTarget.value);
@@ -321,6 +336,7 @@ export function ElementDefinitionTypeInput(props: ElementDefinitionTypeInputProp
       );
     case PropertyType.base64Binary:
     case PropertyType.markdown:
+    case PropertyType.xhtml:
       return (
         <Textarea
           {...getPrimitiveInputProps()}

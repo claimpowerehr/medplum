@@ -2,8 +2,8 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "composite": true,
-    "module": "es2020",
-    "types": ["jest"],
+    "module": "esnext",
+    "types": ["node", "vitest/globals"],
     "lib": ["esnext", "dom"],
     "rootDir": "src",
     "outDir": "dist/types",

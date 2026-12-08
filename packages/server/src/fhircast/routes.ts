@@ -9,7 +9,10 @@ import type {
   FhircastMessagePayload,
 } from '@medplum/core';
 import {
+  append,
   badRequest,
+  conflict,
+  EMPTY,
   generateId,
   getWebSocketUrl,
   isResource,
@@ -17,26 +20,72 @@ import {
   OperationOutcomeError,
   resolveId,
   serverError,
+  singularize,
 } from '@medplum/core';
 import type { Bundle, BundleEntry, Resource } from '@medplum/fhirtypes';
 import type { Request, Response } from 'express';
 import { Router } from 'express';
-import { body, oneOf, validationResult } from 'express-validator';
-import assert from 'node:assert';
+import { body, oneOf } from 'express-validator';
 import { getConfig } from '../config/loader';
 import { getAuthenticatedContext } from '../context';
-import { invalidRequest, sendOutcome } from '../fhir/outcomes';
+import { sendOutcome } from '../fhir/outcomes';
 import { getLogger } from '../logger';
 import { authenticateRequest } from '../oauth/middleware';
-import { getRedis } from '../redis';
+import { publish } from '../pubsub';
+import { getCacheRedis } from '../redis';
+import { sendValidationErrors } from '../util/validator';
 import {
   cleanupContextForResource,
+  compareAndSetTopicCurrentContext,
+  deleteEndpointSubscription,
   extractAnchorResourceType,
+  extractEndpoint,
+  FhircastVersion,
   getCurrentContext,
+  getEndpointSubscription,
   getTopicContextStorageKey,
   getTopicCurrentContextKey,
+  parseFhircastEvents,
+  serializeFhircastChannelMessage,
+  setEndpointSubscription,
   setTopicCurrentContext,
 } from './utils';
+
+export type EventCategory = 'open' | 'close' | 'update' | 'select' | 'other';
+
+export function getEventCategory(eventName: string): EventCategory {
+  const lower = eventName.toLowerCase();
+  // `Home-open` represents the *lack* of a FHIR resource context, so it only borrows the
+  // `-open` suffix and has no anchor resource to establish a current context from.
+  // Source: https://build.fhir.org/ig/HL7/fhircast-docs/3-2-5-Home-open.html
+  if (lower === 'home-open') {
+    return 'other';
+  }
+  if (lower.endsWith('-open')) {
+    return 'open';
+  }
+  if (lower.endsWith('-close')) {
+    return 'close';
+  }
+  // `DiagnosticReport-update` is the only update event in the event catalog, so it's the only
+  // one we handle today.
+  // Source: https://build.fhir.org/ig/HL7/fhircast-docs/3-Events.html
+  if (lower === 'diagnosticreport-update') {
+    return 'update';
+  }
+  if (lower.endsWith('-select')) {
+    return 'select';
+  }
+  return 'other';
+}
+
+const EVENT_HANDLERS: Record<EventCategory, (req: Request, res: Response) => Promise<void>> = {
+  open: handleOpenContextChangeRequest,
+  close: handleCloseContextChangeRequest,
+  update: handleUpdateContextChangeRequest,
+  select: handleOtherContextChangeRequest,
+  other: handleOtherContextChangeRequest, // No-op for userlogout, heartbeat, etc.
+};
 
 export const fhircastSTU2Router = Router();
 export const fhircastSTU3Router = Router();
@@ -112,15 +161,13 @@ protectedCommonRoutes.post(
         body('hub.channel.type').notEmpty().withMessage('Missing hub.channel.type'),
         body('hub.mode').notEmpty().withMessage('Missing hub.mode'),
         body('hub.topic').notEmpty().withMessage('Missing hub.topic'),
-        body('hub.events').notEmpty().withMessage('Missing hub.events'),
+        // `hub.events` is checked in the handler, since only a subscribe request carries it
       ],
     ],
     { errorType: 'least_errored' }
   ),
   async (req: Request, res: Response) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      sendOutcome(res, invalidRequest(errors));
+    if (sendValidationErrors(req, res)) {
       return;
     }
 
@@ -146,14 +193,24 @@ protectedCommonRoutes.post(
     body('event.context').notEmpty().withMessage('Missing event.context'),
   ],
   async (req: Request, res: Response) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      sendOutcome(res, invalidRequest(errors));
+    if (sendValidationErrors(req, res)) {
       return;
     }
     await handleContextChangeRequest(req, res);
   }
 );
+
+/**
+ * Returns which version of the spec a request came in on.
+ *
+ * The STU2 and STU3 routers share these handlers, so the mount path is what tells them apart. The
+ * `/api/hub` alias serves STU3.
+ * @param req - The request.
+ * @returns The FHIRcast version this request was made against.
+ */
+function getFhircastVersion(req: Request): FhircastVersion {
+  return req.baseUrl.includes(FhircastVersion.STU2) ? FhircastVersion.STU2 : FhircastVersion.STU3;
+}
 
 async function handleSubscriptionRequest(req: Request, res: Response): Promise<void> {
   const ctx = getAuthenticatedContext();
@@ -171,86 +228,112 @@ async function handleSubscriptionRequest(req: Request, res: Response): Promise<v
   }
 
   const topic = req.body['hub.topic'];
-  let subscriptionEndpoint: string;
+  if (mode === 'unsubscribe') {
+    await handleUnsubscribeRequest(req, res, topic);
+    return;
+  }
+
+  // Only a subscribe request names events, so this is checked past the unsubscribe branch above.
+  if (!req.body['hub.events']) {
+    sendOutcome(res, badRequest('Missing hub.events'));
+    return;
+  }
+
+  // A value that names no events -- whitespace, or bare commas -- would otherwise hand back a
+  // socket that only ever receives heartbeats.
+  const events = parseFhircastEvents(req.body['hub.events']);
+  if (events.length === 0) {
+    sendOutcome(res, badRequest('Invalid hub.events'));
+    return;
+  }
+
+  // Every subscribe request gets its own endpoint, so that the Hub can tell apart subscribers
+  // sharing a topic and remember the events each one asked for.
+  const endpoint = generateId();
   try {
-    const topicEndpointKey = `medplum:fhircast:project:${ctx.project.id}:topic:${topic}:endpoint`;
-    const results = await getRedis()
-      // Multi allows for multiple commands to be executed in a transaction
-      .multi()
-      // Sets the endpoint key for this topic if it doesn't exist
-      .setnx(topicEndpointKey, generateId())
-      // Gets the endpoint, either previously generated endpoint secret or the newly generated key if a previous one did not exist
-      .get(topicEndpointKey)
-      // Executes the transaction
-      .exec();
-
-    if (!results) {
-      throw new Error('Redis returned no results while retrieving endpoint for this topic');
-    }
-
-    assert(results.length === 2, 'Redis did not return 2 command results for FHIRcast endpoint retrieval');
-
-    const [err, result] = results[1];
-    if (err) {
-      throw err;
-    }
-    subscriptionEndpoint = result as string;
-    const endpointTopicKey = `medplum:fhircast:endpoint:${subscriptionEndpoint}:topic`;
-    await getRedis().setnx(endpointTopicKey, `${ctx.project.id}:${topic}`);
+    await setEndpointSubscription(endpoint, {
+      projectId: ctx.project.id,
+      topic,
+      events,
+      version: getFhircastVersion(req),
+    });
   } catch (err) {
-    sendOutcome(res, serverError(new Error('Failed to get endpoint for topic')));
-    getLogger().error(`[FHIRcast]: Received error while retrieving endpoint for topic`, {
+    sendOutcome(res, serverError(new Error('Failed to create subscription for topic')));
+    getLogger().error(`[FHIRcast]: Received error while creating subscription for topic`, {
       topic,
       error: normalizeErrorString(err),
     });
     return;
   }
 
-  const config = getConfig();
-  switch (mode) {
-    case 'subscribe':
-      res.status(202).json({
-        'hub.channel.endpoint': getWebSocketUrl(config.baseUrl, `/ws/fhircast/${subscriptionEndpoint}`),
-      });
-      break;
-    case 'unsubscribe':
-      res.status(202).json({
-        'hub.channel.endpoint': getWebSocketUrl(config.baseUrl, `/ws/fhircast/${subscriptionEndpoint}`),
-      });
-      getRedis()
-        .publish(
-          `${ctx.project.id}:${topic}`,
-          JSON.stringify({
-            'hub.mode': 'denied',
-            'hub.topic': topic,
-            'hub.events': req.body['hub.events'],
-            'hub.reason': 'Subscriber unsubscribed from topic',
-          })
-        )
-        .catch((err: Error) => {
-          getLogger().error(
-            `[FHIRcast]: Error when publishing to Redis channel for FHIRcast topic: ${normalizeErrorString(err)}`,
-            { topic }
-          );
-        });
-      break;
+  res.status(202).json({
+    'hub.channel.endpoint': getWebSocketUrl(getConfig().baseUrl, `/ws/fhircast/${endpoint}`),
+  });
+}
+
+async function handleUnsubscribeRequest(req: Request, res: Response, topic: string): Promise<void> {
+  const ctx = getAuthenticatedContext();
+
+  // Subscribers echo back the `hub.channel.endpoint` they were issued, which is what identifies the
+  // subscription to cancel. Several subscribers can share a topic, so an unsubscribe the Hub cannot
+  // address is not actionable: honoring it would mean denying every one of them.
+  //
+  // `@medplum/core` before 5.1.29 sent it under a bare `endpoint` instead, so that name is honored
+  // when the issued one is absent. Such a client holds a valid endpoint and only names it
+  // differently; without this it could never cancel, and its subscription would sit until the lease
+  // ran out. The endpoint is still resolved to a subscription the caller owns either way.
+  const issuedEndpoint = extractEndpoint(req.body['hub.channel.endpoint']);
+  const endpoint = issuedEndpoint ?? extractEndpoint(req.body.endpoint);
+  if (!endpoint) {
+    sendOutcome(res, badRequest('Missing endpoint'));
+    return;
   }
+  if (!issuedEndpoint) {
+    // Info rather than warn: the request is honored, and the line exists only to show whether any
+    // subscriber still depends on the legacy name before it is dropped.
+    getLogger().info('[FHIRcast]: Unsubscribe request named its endpoint under the deprecated `endpoint` field');
+  }
+
+  const subscription = await getEndpointSubscription(endpoint);
+  if (subscription?.projectId !== ctx.project.id || subscription.topic !== topic) {
+    // The endpoint names no subscription this caller holds on this topic, so there is nothing it
+    // can cancel and the request itself is malformed.
+    getLogger().warn('[FHIRcast]: Rejecting an unsubscribe request for an unknown endpoint', { topic });
+    sendOutcome(res, badRequest('Invalid endpoint'));
+    return;
+  }
+
+  await deleteEndpointSubscription(endpoint);
+
+  // The spec defines no body for an unsubscribe response, so echo back the endpoint that was cancelled
+  res.status(202).json({ 'hub.channel.endpoint': getWebSocketUrl(getConfig().baseUrl, `/ws/fhircast/${endpoint}`) });
+
+  publish(
+    `${ctx.project.id}:${topic}`,
+    serializeFhircastChannelMessage(
+      {
+        'hub.mode': 'denied',
+        'hub.topic': topic,
+        // The events the cancelled subscription held, which the Hub remembers and the request no
+        // longer has to name
+        'hub.events': subscription.events.join(','),
+        'hub.reason': 'Subscriber unsubscribed from topic',
+      },
+      // Deny only the unsubscribing socket, leaving the topic's other subscribers connected
+      endpoint
+    )
+  ).catch((err: Error) => {
+    getLogger().error(
+      `[FHIRcast]: Error when publishing to Redis channel for FHIRcast topic: ${normalizeErrorString(err)}`,
+      { topic }
+    );
+  });
 }
 
 async function handleContextChangeRequest(req: Request, res: Response): Promise<void> {
   const { event } = req.body as FhircastMessagePayload;
-  // Check if this an open event
-  if (event['hub.event'].endsWith('-open')) {
-    await handleOpenContextChangeRequest(req, res);
-  } else if (event['hub.event'].endsWith('-close')) {
-    await handleCloseContextChangeRequest(req, res);
-  } else if (event['hub.event'].toLowerCase() === 'diagnosticreport-update') {
-    await handleUpdateContextChangeRequest(req, res);
-  } else {
-    // Default handler just to publishes the message to all subscribers
-    const ctx = getAuthenticatedContext();
-    await finalizeContextChangeRequest(res, ctx.project.id as string, req.body);
-  }
+  const eventCategory = getEventCategory(event['hub.event']);
+  await EVENT_HANDLERS[eventCategory](req, res);
 }
 
 async function handleOpenContextChangeRequest(req: Request, res: Response): Promise<void> {
@@ -258,7 +341,7 @@ async function handleOpenContextChangeRequest(req: Request, res: Response): Prom
   const { event } = req.body as FhircastMessagePayload<
     'DiagnosticReport-open' | 'Patient-open' | 'Encounter-open' | 'ImagingStudy-open'
   >;
-  const projectId = ctx.project.id as string;
+  const projectId = ctx.project.id;
 
   const currentContext = await getCurrentContext(projectId, event['hub.topic']);
   // If the current context is a DiagnosticReport anchor context, then store it for later
@@ -277,11 +360,7 @@ async function handleOpenContextChangeRequest(req: Request, res: Response): Prom
     (ctx) => ctx.key === 'report'
   )?.resource;
   if (anchorReport) {
-    const storedContext = await fetchStoredContext(
-      ctx.project.id as string,
-      event['hub.topic'],
-      anchorReport.id as string
-    );
+    const storedContext = await fetchStoredContext(ctx.project.id, event['hub.topic'], anchorReport.id as string);
     if (storedContext) {
       await setTopicCurrentContext(projectId, event['hub.topic'], storedContext);
       event['context.versionId'] = storedContext['context.versionId'];
@@ -322,7 +401,7 @@ async function handleOpenContextChangeRequest(req: Request, res: Response): Prom
 async function handleCloseContextChangeRequest(req: Request, res: Response): Promise<void> {
   const ctx = getAuthenticatedContext();
   const { event } = req.body as FhircastMessagePayload;
-  const projectId = ctx.project.id as string;
+  const projectId = ctx.project.id;
 
   const report = (event.context as FhircastDiagnosticReportCloseContext[]).find(
     (ctx) => ctx.key === 'report'
@@ -340,10 +419,10 @@ async function handleCloseContextChangeRequest(req: Request, res: Response): Pro
 async function handleUpdateContextChangeRequest(req: Request, res: Response): Promise<void> {
   const ctx = getAuthenticatedContext();
   const { event } = req.body as FhircastMessagePayload;
-  const projectId = ctx.project.id as string;
+  const projectId = ctx.project.id;
 
-  const currentContext = await getCurrentContext<'DiagnosticReport'>(projectId, event['hub.topic']);
-  if (!currentContext) {
+  const currentContext = await getCurrentContext(projectId, event['hub.topic']);
+  if (currentContext?.['context.type'] !== 'DiagnosticReport') {
     sendOutcome(res, badRequest('No DiagnosticReport currently open for this topic'));
     return;
   }
@@ -375,13 +454,30 @@ async function handleUpdateContextChangeRequest(req: Request, res: Response): Pr
   event['context.priorVersionId'] = priorVersionId;
   currentContext['context.versionId'] = event['context.versionId'] = generateId();
   // See: https://build.fhir.org/ig/HL7/fhircast-docs/2-10-ContentSharing.html
-  await setTopicCurrentContext(projectId, event['hub.topic'], currentContext);
+  // The version was checked above, but only a conditional write keeps it true: another update to
+  // this topic may have landed while this one was being applied, and it would be the version this
+  // event names as its prior.
+  const applied = await compareAndSetTopicCurrentContext(projectId, event['hub.topic'], priorVersionId, currentContext);
+  if (!applied) {
+    sendOutcome(
+      res,
+      conflict(
+        `Context for this topic changed while the update was being applied, it is no longer at version '${priorVersionId}'`
+      )
+    );
+    return;
+  }
   await finalizeContextChangeRequest(res, projectId, req.body);
 }
 
+async function handleOtherContextChangeRequest(req: Request, res: Response): Promise<void> {
+  const ctx = getAuthenticatedContext();
+  await finalizeContextChangeRequest(res, ctx.project.id, req.body);
+}
+
 function processUpdateBundle(updatesBundle: Bundle, currentContext: CurrentContext<'DiagnosticReport'>): void {
-  for (const entry of updatesBundle?.entry ?? []) {
-    const contentBundle = currentContext.context.find((ctx) => ctx.key === 'content')?.resource as Bundle;
+  const contentBundle = currentContext.context.find((ctx) => ctx.key === 'content')?.resource as Bundle;
+  for (const entry of updatesBundle?.entry ?? EMPTY) {
     // Only PUT and DELETE are supported
     // See: https://build.fhir.org/ig/HL7/fhircast-docs/StructureDefinition-fhircast-content-update-bundle.html
     switch (entry.request?.method) {
@@ -417,10 +513,7 @@ function processUpdateBundlePutEntry(entry: BundleEntry, contentBundle: Bundle):
 
   // Push it into bundle entry if it doesn't match anything existing in the content bundle
   if (matchingIndex === undefined || matchingIndex === -1) {
-    if (!contentBundle.entry) {
-      contentBundle.entry = [];
-    }
-    contentBundle.entry.push({ resource: upsertedResource });
+    contentBundle.entry = append(contentBundle.entry, { resource: upsertedResource });
   } else {
     // Replace the existing entry
     (contentBundle.entry as BundleEntry[])[matchingIndex].resource = upsertedResource;
@@ -458,7 +551,7 @@ function processUpdateBundleDeleteEntry(
   if (entryIndex !== undefined && entryIndex !== -1) {
     // We found a matching entry, we need to remove it
     contentBundle.entry = (contentBundle.entry as BundleEntry[]).filter((entry) => entry.resource?.id !== resourceId);
-  } else if (currentContext.context.findIndex((ctx) => ctx.resource.id === resourceId) !== -1) {
+  } else if (currentContext.context.some((ctx) => ctx.resource.id === resourceId)) {
     throw new OperationOutcomeError(badRequest('Cannot delete a resource that is part of the original open context'));
   } else {
     throw new OperationOutcomeError(badRequest('Cannot delete resource not currently in the content bundle'));
@@ -471,7 +564,7 @@ async function fetchStoredContext(
   resourceId: string
 ): Promise<CurrentContext<FhircastAnchorResourceType> | undefined> {
   const topicContextsStorageKey = getTopicContextStorageKey(projectId, topic);
-  const storedContextStr = await getRedis().hget(topicContextsStorageKey, resourceId);
+  const storedContextStr = await getCacheRedis().hget(topicContextsStorageKey, resourceId);
   if (!storedContextStr) {
     return undefined;
   }
@@ -485,7 +578,7 @@ async function storeContext(
   currentContext: CurrentContext<FhircastAnchorResourceType>
 ): Promise<void> {
   const topicContextsStorageKey = getTopicContextStorageKey(projectId, topic);
-  await getRedis().hset(topicContextsStorageKey, anchorResource.id as string, JSON.stringify(currentContext));
+  await getCacheRedis().hset(topicContextsStorageKey, anchorResource.id as string, JSON.stringify(currentContext));
 }
 
 async function finalizeContextChangeRequest(
@@ -493,7 +586,7 @@ async function finalizeContextChangeRequest(
   projectId: string,
   payload: FhircastMessagePayload
 ): Promise<void> {
-  await getRedis().publish(`${projectId}:${payload.event['hub.topic']}`, JSON.stringify(payload));
+  await publish(`${projectId}:${payload.event['hub.topic']}`, serializeFhircastChannelMessage(payload));
   // See: https://build.fhir.org/ig/HL7/fhircast-docs/2-6-RequestContextChange.html#response
   // Only HTTP status code is defined for response for RequestContextChange
   res.status(202).json({ success: true, event: payload });
@@ -501,13 +594,14 @@ async function finalizeContextChangeRequest(
 
 async function closeCurrentContext(projectId: string, topic: string): Promise<void> {
   const topicCurrentContextKey = getTopicCurrentContextKey(projectId, topic);
-  await getRedis().del(topicCurrentContextKey);
+  await getCacheRedis().del(topicCurrentContextKey);
 }
 
 // Get the current subscription status
 protectedSTU2Routes.get('/:topic', async (req: Request, res: Response) => {
-  const ctx = getAuthenticatedContext();
-  const currentContext = await getCurrentContext(ctx.project.id, req.params.topic);
+  const { project } = getAuthenticatedContext();
+  const topic = singularize(req.params.topic) ?? '';
+  const currentContext = await getCurrentContext(project.id, topic);
   // Non-standard FHIRcast extension to support Nuance PowerCast Hub
   if (!currentContext) {
     res.status(200).json([]);
@@ -517,8 +611,9 @@ protectedSTU2Routes.get('/:topic', async (req: Request, res: Response) => {
 });
 
 protectedSTU3Routes.get('/:topic', async (req: Request, res: Response) => {
-  const ctx = getAuthenticatedContext();
-  const currentContext = await getCurrentContext(ctx.project.id, req.params.topic);
+  const { project } = getAuthenticatedContext();
+  const topic = singularize(req.params.topic) ?? '';
+  const currentContext = await getCurrentContext(project.id, topic);
   if (!currentContext) {
     // Source: https://build.fhir.org/ig/HL7/fhircast-docs/2-9-GetCurrentContext.html#:~:text=The%20following%20example%20shows%20the%20returned%20structure%20when%20no%20context%20is%20established%3A
     res.status(200).json({

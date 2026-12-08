@@ -1,18 +1,70 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+import { Alert } from '@mantine/core';
 import { showNotification } from '@mantine/notifications';
 import { normalizeErrorString } from '@medplum/core';
-import type { Questionnaire, QuestionnaireResponse } from '@medplum/fhirtypes';
-import { Document, Loading, QuestionnaireForm, useMedplum, useMedplumProfile } from '@medplum/react';
-import { useCallback } from 'react';
+import type { Questionnaire, QuestionnaireItem, QuestionnaireResponse } from '@medplum/fhirtypes';
+import {
+  AIRealTimeQuestionnaireForm,
+  Document,
+  Loading,
+  useMedplum,
+  useMedplumProfile,
+  useValueSetAvailabilities,
+} from '@medplum/react';
 import type { JSX } from 'react';
+import { useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router';
 import { onboardPatient } from '../../utils/intake-form';
 
-export function IntakeFormPage(): JSX.Element {
+const voiceInstructions = (
+  <ul>
+    <li>
+      To fill out the form, just speak naturally and the dictation tool will automatically map your spoken answers to
+      the appropriate form fields.
+    </li>
+    <li>
+      Pause briefly between thoughts to allow the tool to process and fill in the fields. You can continue speaking to
+      add or update answers.
+    </li>
+    <li>
+      Try saying something like: “My name is Sarah Johnson and I'm 28 years old” or “I live at 123 Main Street in Boston
+      Massachusetts”
+    </li>
+  </ul>
+);
+
+export interface IntakeFormPageProps {
+  skipValueSetCheck?: boolean;
+  questionnaire?: Questionnaire;
+}
+
+export function IntakeFormPage({
+  skipValueSetCheck = false,
+  questionnaire: propQuestionnaire,
+}: IntakeFormPageProps = {}): JSX.Element {
   const navigate = useNavigate();
   const medplum = useMedplum();
   const profile = useMedplumProfile();
+  const questionnaire = propQuestionnaire ?? defaultQuestionnaire;
+
+  // Every value set referenced by the questionnaire, deduplicated by URL (keeping the first
+  // question that referenced it, for the "unavailable" list below).
+  const valueSets = useMemo<ValueSetInfo[]>(() => {
+    if (skipValueSetCheck) {
+      return [];
+    }
+    const unique = new Map<string, ValueSetInfo>();
+    for (const vs of extractValueSets(questionnaire?.item)) {
+      if (!unique.has(vs.url)) {
+        unique.set(vs.url, vs);
+      }
+    }
+    return Array.from(unique.values());
+  }, [skipValueSetCheck, questionnaire]);
+
+  const { loading: checkingValueSets, unavailable } = useValueSetAvailabilities(valueSets.map((vs) => vs.url));
+  const unavailableValueSets = valueSets.filter((vs) => unavailable.includes(vs.url));
 
   const handleOnSubmit = useCallback(
     async (response: QuestionnaireResponse) => {
@@ -30,21 +82,68 @@ export function IntakeFormPage(): JSX.Element {
         });
       }
     },
-    [medplum, navigate, profile]
+    [medplum, navigate, profile, questionnaire]
   );
-
-  if (!questionnaire) {
-    return <Loading />;
-  }
 
   return (
     <Document width={800}>
-      <QuestionnaireForm questionnaire={questionnaire} onSubmit={handleOnSubmit} />
+      {checkingValueSets && <Loading />}
+      {!checkingValueSets && unavailableValueSets.length > 0 && (
+        <Alert color="red" title="Some valuesets are unavailable" mb="md">
+          <p>
+            The following questions may not display correctly because their valuesets are not available. Please contact
+            sales to enable these valuesets.
+          </p>
+          <ul>
+            {unavailableValueSets.map((vs) => (
+              <li key={vs.linkId}>{vs.url}</li>
+            ))}
+          </ul>
+        </Alert>
+      )}
+      <AIRealTimeQuestionnaireForm
+        questionnaire={questionnaire}
+        onSubmit={handleOnSubmit}
+        voiceInstructions={voiceInstructions}
+      />
     </Document>
   );
 }
 
-const questionnaire: Questionnaire = {
+interface ValueSetInfo {
+  url: string;
+  questionText: string;
+  linkId: string;
+}
+
+/**
+ * Recursively extracts all valueset URLs from questionnaire items
+ * @param items - The questionnaire items to extract valuesets from
+ * @param result - Accumulator array for valueset information
+ * @returns Array of valueset information including URL, question text, and linkId
+ */
+function extractValueSets(items: QuestionnaireItem[] | undefined, result: ValueSetInfo[] = []): ValueSetInfo[] {
+  if (!items) {
+    return result;
+  }
+
+  for (const item of items) {
+    if (item.answerValueSet) {
+      result.push({
+        url: item.answerValueSet,
+        questionText: item.text || item.linkId || 'Unknown question',
+        linkId: item.linkId || 'unknown',
+      });
+    }
+    if (item.item) {
+      extractValueSets(item.item, result);
+    }
+  }
+
+  return result;
+}
+
+const defaultQuestionnaire: Questionnaire = {
   resourceType: 'Questionnaire',
   status: 'active',
   title: 'Patient Intake Questionnaire',
@@ -448,7 +547,51 @@ const questionnaire: Questionnaire = {
               system: 'http://loinc.org',
             },
           ],
-          answerValueSet: 'http://example.com/pregnancy-status',
+          answerOption: [
+            {
+              valueCoding: {
+                system: 'http://snomed.info/sct',
+                code: '77386006',
+                display: 'Pregnant',
+              },
+            },
+            {
+              valueCoding: {
+                system: 'http://snomed.info/sct',
+                code: '60001007',
+                display: 'Not pregnant',
+              },
+            },
+            {
+              valueCoding: {
+                system: 'http://snomed.info/sct',
+                code: '102874004',
+                display: 'Possible pregnancy',
+              },
+            },
+            {
+              valueCoding: {
+                system: 'http://terminology.hl7.org/CodeSystem/v3-NullFlavor',
+                code: 'UNK',
+                display: 'Unknown',
+              },
+            },
+          ],
+          extension: [
+            {
+              url: 'http://hl7.org/fhir/StructureDefinition/questionnaire-itemControl',
+              valueCodeableConcept: {
+                coding: [
+                  {
+                    system: 'http://hl7.org/fhir/questionnaire-item-control',
+                    code: 'drop-down',
+                    display: 'Drop down',
+                  },
+                ],
+                text: 'Drop down',
+              },
+            },
+          ],
         },
         {
           linkId: 'estimated-delivery-date',

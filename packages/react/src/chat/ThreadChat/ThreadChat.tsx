@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { ProfileResource } from '@medplum/core';
 import { createReference, formatCodeableConcept, getReferenceString } from '@medplum/core';
-import type { Communication } from '@medplum/fhirtypes';
+import type { Communication, CommunicationPayload, DocumentReference, Reference } from '@medplum/fhirtypes';
 import { useMedplum, useMedplumProfile, usePrevious } from '@medplum/react-hooks';
 import type { JSX } from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -14,17 +13,20 @@ export interface ThreadChatProps {
   readonly onMessageSent?: (message: Communication) => void;
   readonly inputDisabled?: boolean;
   readonly excludeHeader?: boolean;
+  readonly uploadEnabled?: boolean;
   readonly onError?: (err: Error) => void;
+  readonly onViewInDocuments?: (reference: Reference<DocumentReference>) => void;
 }
 
 export function ThreadChat(props: ThreadChatProps): JSX.Element | null {
-  const { thread, title, onMessageSent, inputDisabled, excludeHeader, onError } = props;
+  const { thread, title, onMessageSent, inputDisabled, excludeHeader, uploadEnabled, onError, onViewInDocuments } =
+    props;
   const medplum = useMedplum();
   const profile = useMedplumProfile();
-  const prevThreadId = usePrevious<string | undefined>(thread?.id);
+  const prevThreadId = usePrevious(thread?.id);
   const [communications, setCommunications] = useState<Communication[]>([]);
 
-  const profileRef = useMemo(() => (profile ? createReference(profile as ProfileResource) : undefined), [profile]);
+  const profileRef = useMemo(() => (profile ? createReference(profile) : undefined), [profile]);
   const threadRef = useMemo(() => createReference(thread), [thread]);
 
   useEffect(() => {
@@ -34,28 +36,58 @@ export function ThreadChat(props: ThreadChatProps): JSX.Element | null {
   }, [thread?.id, prevThreadId]);
 
   const sendMessage = useCallback(
-    (message: string) => {
+    (message: string, file?: File, existingDocRef?: DocumentReference) => {
       const profileRefStr = profileRef ? getReferenceString(profileRef) : undefined;
       if (!profileRefStr) {
         return;
       }
-      medplum
-        .createResource<Communication>({
+
+      const buildAndSend = async (): Promise<void> => {
+        const payload: CommunicationPayload[] = [];
+        if (message) {
+          payload.push({ contentString: message });
+        }
+        if (existingDocRef) {
+          payload.push({ contentReference: createReference(existingDocRef) });
+        } else if (file) {
+          const docRef = await medplum.createDocumentReference({
+            data: file,
+            contentType: file.type || 'application/octet-stream',
+            filename: file.name,
+            additionalFields: {
+              ...(thread.subject ? { subject: thread.subject } : {}),
+              description: file.name,
+            },
+          });
+          payload.push({ contentReference: createReference(docRef) });
+        }
+        const communication = await medplum.createResource<Communication>({
           resourceType: 'Communication',
           status: 'in-progress',
           sender: profileRef,
           recipient: thread.recipient?.filter((ref) => getReferenceString(ref) !== profileRefStr) ?? [],
           sent: new Date().toISOString(),
-          payload: [{ contentString: message }],
+          payload,
           partOf: [threadRef],
-        })
-        .then((communication) => {
-          setCommunications([...communications, communication]);
-          onMessageSent?.(communication);
-        })
-        .catch(console.error);
+          subject: thread.subject,
+        });
+        setCommunications([...communications, communication]);
+        // Touch the thread header so its meta.lastUpdated tracks message activity
+        if (thread.id) {
+          try {
+            await medplum.patchResource('Communication', thread.id, [
+              { op: 'add', path: '/sent', value: communication.sent },
+            ]);
+          } catch (err) {
+            onError?.(err as Error);
+          }
+        }
+        onMessageSent?.(communication);
+      };
+
+      buildAndSend().catch(console.error);
     },
-    [medplum, profileRef, thread, threadRef, communications, onMessageSent]
+    [medplum, profileRef, thread, threadRef, communications, onMessageSent, onError]
   );
 
   // Currently we only support `delivered` on chats with 2 participants
@@ -72,7 +104,7 @@ export function ThreadChat(props: ThreadChatProps): JSX.Element | null {
                   ...message,
                   received: message.received ?? new Date().toISOString(), // Mark as received if needed
                   status: 'completed', // Mark as 'read'
-                  // See: https://www.medplum.com/docs/communications/organizing-communications#:~:text=THE%20Communication%20LIFECYCLE
+                  // See: https://www.medplum.com/docs/communications/messaging-data-model#communication-lifecycle
                   // for more info about recommended `Communication` lifecycle
                 })
                 .catch(console.error);
@@ -96,7 +128,10 @@ export function ThreadChat(props: ThreadChatProps): JSX.Element | null {
       onMessageReceived={onMessageReceived}
       inputDisabled={inputDisabled}
       excludeHeader={excludeHeader}
+      uploadEnabled={uploadEnabled}
       onError={onError}
+      attachmentSubjectRef={thread.subject}
+      onViewInDocuments={onViewInDocuments}
     />
   );
 }

@@ -1,108 +1,159 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import {
-  Flex,
-  Paper,
-  Group,
-  Button,
-  Divider,
-  ActionIcon,
-  ScrollArea,
-  Stack,
-  Skeleton,
-  Text,
-  Box,
-  SegmentedControl,
-} from '@mantine/core';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActionIcon, Flex, Text, Tooltip } from '@mantine/core';
+import type { SearchRequest, WithId } from '@medplum/core';
+import { Operator, parseSearchRequest } from '@medplum/core';
+import type { CodeableConcept, Task } from '@medplum/fhirtypes';
+import { ListWithDetailPane, useMedplum } from '@medplum/react';
+import { IconPlus } from '@tabler/icons-react';
 import type { JSX } from 'react';
-import cx from 'clsx';
-import classes from './TaskBoard.module.css';
-import type { CodeableConcept, ResourceType, Task } from '@medplum/fhirtypes';
-import { createReference, getReferenceString } from '@medplum/core';
-import type { MedplumClient, ProfileResource } from '@medplum/core';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
-import { PatientSummary, ResourceTimeline, useMedplum, useMedplumProfile, useResource } from '@medplum/react';
+import { useControllableDisclosure } from '../../hooks/useControllableDisclosure';
 import { showErrorNotification } from '../../utils/notifications';
-import { TaskFilterType } from './TaskFilterMenu.utils';
-import type { TaskFilterValue } from './TaskFilterMenu.utils';
+import { NewTaskModal } from './NewTaskModal';
+import { TaskDetailPanel } from './TaskDetailPanel';
 import { TaskFilterMenu } from './TaskFilterMenu';
-import { IconClipboardList, IconPlus } from '@tabler/icons-react';
+import type { TaskFilterValue } from './TaskFilterMenu.utils';
+import { TaskFilterType } from './TaskFilterMenu.utils';
 import { TaskListItem } from './TaskListItem';
 import { TaskSelectEmpty } from './TaskSelectEmpty';
-import { TasksInputNote } from './TaskInputNote';
-import { TaskProperties } from './TaskProperties';
-import { NewTaskModal } from './NewTaskModal';
-import { useDebouncedUpdateResource } from '../../hooks/useDebouncedUpdateResource';
 
 interface FilterState {
-  showMyTasks: boolean;
-  status: Task['status'] | undefined;
   performerType: CodeableConcept | undefined;
 }
 
+/**
+ * TaskBoardProps is the props for the TaskBoard component.
+ * @property query - The query string for the search request.
+ * @property selectedTaskId - The ID of the selected task.
+ * @property onDelete - The function to call when a task is deleted.
+ * @property onNew - The function to call when a new task is created.
+ * @property onChange - The function to call when the search request changes.
+ * @property getTaskUri - The function to call to get the URI of a task.
+ * @property myTasksUri - The URI for the my tasks search request.
+ * @property allTasksUri - The URI for the all tasks search request.
+ * @property newTaskOpened - Controlled open state for the new task modal. When provided, use `onNewTaskOpen` and `onNewTaskClose` to update it.
+ * @property onNewTaskOpen - Called when the user clicks the new task button. Required when `newTaskOpened` is provided.
+ * @property onNewTaskClose - Called when the new task modal is closed. Required when `newTaskOpened` is provided.
+ * @returns The TaskBoard component.
+ */
 interface TaskBoardProps {
   query: string;
   selectedTaskId: string | undefined;
-  onTaskChange: (task: Task) => void;
-  onDeleteTask: (task: Task) => void;
+  onDelete: (task: Task) => void;
+  onNew: (task: Task) => void;
+  onChange: (search: SearchRequest) => void;
+  getTaskUri: (task: Task) => string;
+  myTasksUri: string;
+  allTasksUri: string;
+  newTaskOpened?: boolean;
+  onNewTaskOpen?: () => void;
+  onNewTaskClose?: () => void;
 }
 
-export function TaskBoard(props: TaskBoardProps): JSX.Element {
-  const { query, selectedTaskId, onTaskChange, onDeleteTask } = props;
+export function TaskBoard({
+  query,
+  selectedTaskId,
+  onDelete,
+  onNew,
+  onChange,
+  getTaskUri,
+  myTasksUri,
+  allTasksUri,
+  newTaskOpened,
+  onNewTaskOpen,
+  onNewTaskClose,
+}: TaskBoardProps): JSX.Element {
   const medplum = useMedplum();
-  const profile = useMedplumProfile();
   const navigate = useNavigate();
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [selectedTask, setSelectedTask] = useState<Task | undefined>(undefined);
-  const [loading, setLoading] = useState<boolean>(false);
-  const profileRef = useMemo(() => (profile ? createReference(profile as ProfileResource) : undefined), [profile]);
+  const [tasks, setTasks] = useState<WithId<Task>[]>([]);
+  const [selectedTask, setSelectedTask] = useState<WithId<Task> | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+  const [memoizedQuery, setMemoizedQuery] = useState(query);
   const [performerTypes, setPerformerTypes] = useState<CodeableConcept[]>([]);
-  const selectedPatient = useResource(selectedTask?.for);
-  const [activeTab, setActiveTab] = useState<string>('properties');
-  const [newTaskModalOpened, setNewTaskModalOpened] = useState<boolean>(false);
-  const debouncedUpdateResource = useDebouncedUpdateResource(medplum);
+  const [newTaskModalOpened, { open: openNewTaskModal, close: closeNewTaskModal }] = useControllableDisclosure({
+    opened: newTaskOpened,
+    onOpen: onNewTaskOpen,
+    onClose: onNewTaskClose,
+  });
+  const [total, setTotal] = useState<number | undefined>(undefined);
+  const requestIdRef = useRef(0);
 
   const [filters, setFilters] = useState<FilterState>({
-    showMyTasks: true,
-    status: undefined,
     performerType: undefined,
   });
 
+  // Adjust state during render (useResourceBoard pattern) so a new query shows the
+  // skeleton on that same render — the auto-select effect never acts on the previous
+  // query's tasks (e.g. selecting the old tab's first task).
+  if (query !== memoizedQuery) {
+    setMemoizedQuery(query);
+    setLoading(true);
+  }
+
+  // Parse pagination and status filters from query
+  const searchParams = useMemo(() => new URLSearchParams(query), [query]);
+  const itemsPerPage = Number.parseInt(searchParams.get('_count') || '20', 10);
+  const currentOffset = Number.parseInt(searchParams.get('_offset') || '0', 10);
+  const currentPage = Math.floor(currentOffset / itemsPerPage) + 1;
+  const isMyTasks = searchParams.has('owner');
+
+  // Parse current search from query string
+  const currentSearch = useMemo(() => parseSearchRequest(`Task?${query}`), [query]);
+
+  const selectedStatuses = useMemo(() => parseFilterValues<Task['status']>(currentSearch, 'status'), [currentSearch]);
+
+  const selectedPriorities = useMemo(
+    () => parseFilterValues<NonNullable<Task['priority']>>(currentSearch, 'priority'),
+    [currentSearch]
+  );
+
   const fetchTasks = useCallback(async (): Promise<void> => {
-    const searchParams = new URLSearchParams(query);
+    const currentRequestId = ++requestIdRef.current;
 
-    if (profileRef && filters.showMyTasks) {
-      searchParams.append('owner', getReferenceString(profileRef));
+    try {
+      const tasks = await medplum.searchResources('Task', memoizedQuery, { cache: 'no-cache' });
+
+      if (currentRequestId !== requestIdRef.current) {
+        return;
+      }
+
+      let results = [...tasks];
+
+      if (tasks.bundle.total !== undefined) {
+        setTotal(tasks.bundle.total);
+      }
+
+      const allPerformerTypes = results.flatMap((task) => task.performerType || []);
+
+      if (filters.performerType) {
+        results = results.filter(
+          (task) => task.performerType?.[0]?.coding?.[0]?.code === filters.performerType?.coding?.[0]?.code
+        );
+      }
+
+      setPerformerTypes(allPerformerTypes);
+      setTasks(results);
+    } catch (error) {
+      if (currentRequestId === requestIdRef.current) {
+        throw error;
+      }
+    } finally {
+      if (currentRequestId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
-    if (filters.status) {
-      searchParams.append('status', filters.status);
-    }
-
-    let results: Task[] = await medplum.searchResources('Task', searchParams, { cache: 'no-cache' });
-    const performerTypes = results.flatMap((task) => task.performerType || []);
-
-    if (filters.performerType) {
-      results = results.filter(
-        (task) => task.performerType?.[0]?.coding?.[0]?.code === filters.performerType?.coding?.[0]?.code
-      );
-    }
-
-    setPerformerTypes(performerTypes);
-    setTasks(results);
-  }, [medplum, profileRef, filters, query]);
+  }, [medplum, filters.performerType, memoizedQuery]);
 
   useEffect(() => {
-    setLoading(true);
-    fetchTasks()
-      .catch(showErrorNotification)
-      .finally(() => setLoading(false));
-  }, [medplum, profileRef, filters, query, fetchTasks]);
+    fetchTasks().catch(showErrorNotification);
+  }, [fetchTasks]);
 
   useEffect(() => {
     const handleTaskSelection = async (): Promise<void> => {
       if (selectedTaskId) {
-        const task = tasks.find((task: Task) => task.id === selectedTaskId);
+        const task = tasks.find((task) => task.id === selectedTaskId);
         if (task) {
           setSelectedTask(task);
         } else {
@@ -121,33 +172,27 @@ export function TaskBoard(props: TaskBoardProps): JSX.Element {
 
   const handleNewTaskCreated = (task: Task): void => {
     fetchTasks().catch(showErrorNotification);
-    handleTaskChange(task).catch(showErrorNotification);
+    onNew(task);
   };
 
-  const handleTaskChange = async (task: Task): Promise<void> => {
-    setTasks(tasks.map((t) => (t.id === task.id ? task : t)));
-    onTaskChange(task);
-    setSelectedTask(task);
-    await debouncedUpdateResource(task);
+  const handleTaskChange = async (_task: Task): Promise<void> => {
+    await fetchTasks().catch(showErrorNotification);
   };
 
   const handleDeleteTask = async (task: Task): Promise<void> => {
-    try {
-      await medplum.deleteResource('Task', task.id as string);
-      setTasks(tasks.filter((t) => t.id !== task.id));
-      onDeleteTask(task);
-    } catch (error) {
-      showErrorNotification(error);
-    }
+    await fetchTasks().catch(showErrorNotification);
+    onDelete(task);
   };
 
   const handleFilterChange = (filterType: TaskFilterType, value: TaskFilterValue): void => {
     switch (filterType) {
       case TaskFilterType.STATUS:
-        setFilters((prev) => ({
-          ...prev,
-          status: prev.status !== value ? (value as Task['status']) : undefined,
-        }));
+        onChange(toggleFilterValue(currentSearch, 'status', selectedStatuses, value as Task['status']));
+        break;
+      case TaskFilterType.PRIORITY:
+        onChange(
+          toggleFilterValue(currentSearch, 'priority', selectedPriorities, value as NonNullable<Task['priority']>)
+        );
         break;
       case TaskFilterType.PERFORMER_TYPE: {
         const performerTypeCode = filters.performerType?.coding?.[0]?.code;
@@ -163,206 +208,111 @@ export function TaskBoard(props: TaskBoardProps): JSX.Element {
     }
   };
 
-  const handleTabChange = (value: string): void => {
-    setActiveTab(value);
-  };
-
-  const handleShowMyTasksChange = (flag: boolean): void => {
-    setFilters({
-      showMyTasks: flag,
-      status: undefined,
-      performerType: undefined,
+  const handleClearAllFilters = (): void => {
+    const otherFilters = currentSearch.filters?.filter((f) => f.code !== 'status' && f.code !== 'priority') || [];
+    onChange({
+      ...currentSearch,
+      filters: otherFilters,
+      offset: 0,
     });
+    setFilters((prev) => ({ ...prev, performerType: undefined }));
   };
 
-  const getTabData = (): { label: string; value: string }[] => {
-    const baseTabs = [
-      { label: 'Properties', value: 'properties' },
-      { label: 'Activity Log', value: 'activity-log' },
-    ];
+  const tabs = [
+    { value: 'my', label: 'My Tasks', uri: myTasksUri },
+    { value: 'all', label: 'All Tasks', uri: allTasksUri },
+  ];
 
-    if (selectedPatient?.resourceType === 'Patient') {
-      baseTabs.push({ label: 'Patient Summary', value: 'patient-summary' });
-    }
+  const headerActions = (
+    <>
+      <TaskFilterMenu
+        statuses={selectedStatuses}
+        priorities={selectedPriorities}
+        performerType={filters.performerType}
+        performerTypes={performerTypes}
+        onFilterChange={handleFilterChange}
+        onClearAllFilters={handleClearAllFilters}
+      />
+      <Tooltip label="New Task" position="bottom" openDelay={500}>
+        <ActionIcon radius="xl" variant="filled" color="blue" size={32} onClick={openNewTaskModal}>
+          <IconPlus size={16} />
+        </ActionIcon>
+      </Tooltip>
+    </>
+  );
 
-    return baseTabs;
-  };
-
-  useEffect(() => {
-    if (activeTab === 'patient-summary' && selectedPatient?.resourceType !== 'Patient') {
-      setActiveTab('properties');
-    }
-  }, [selectedPatient, activeTab]);
+  const selectedKey = selectedTask?.id ?? selectedTaskId;
 
   return (
-    <Box w="100%" h="100%">
-      <Flex h="100%">
-        <Box w={350} h="100%">
-          <Flex direction="column" h="100%" className={classes.borderRight}>
-            <Paper>
-              <Flex h={64} align="center" justify="space-between" p="md">
-                <Group gap="xs">
-                  <Button
-                    className={cx(classes.button, { [classes.selected]: filters.showMyTasks })}
-                    h={32}
-                    radius="xl"
-                    onClick={() => handleShowMyTasksChange(true)}
-                  >
-                    My Tasks
-                  </Button>
-
-                  <Button
-                    className={cx(classes.button, { [classes.selected]: !filters.showMyTasks })}
-                    h={32}
-                    radius="xl"
-                    onClick={() => handleShowMyTasksChange(false)}
-                  >
-                    All Tasks
-                  </Button>
-
-                  <TaskFilterMenu
-                    status={filters.status}
-                    performerType={filters.performerType}
-                    performerTypes={performerTypes}
-                    onFilterChange={handleFilterChange}
-                  />
-                </Group>
-
-                <ActionIcon radius="50%" variant="filled" color="blue" onClick={() => setNewTaskModalOpened(true)}>
-                  <IconPlus size={16} />
-                </ActionIcon>
-              </Flex>
-            </Paper>
-
-            <Divider />
-            <Paper style={{ flex: 1, overflow: 'hidden' }}>
-              <ScrollArea h="100%" id="task-list-scrollarea">
-                {loading && <TaskListSkeleton />}
-                {!loading && tasks.length === 0 && <EmptyTasksState />}
-                {!loading &&
-                  tasks.length > 0 &&
-                  tasks.map((task, index) => (
-                    <React.Fragment key={task.id}>
-                      <TaskListItem task={task} selectedTask={selectedTask} />
-                      {index < tasks.length - 1 && <Divider />}
-                    </React.Fragment>
-                  ))}
-              </ScrollArea>
-            </Paper>
-          </Flex>
-        </Box>
-
-        {selectedTask ? (
-          <>
-            <Box
-              h="100%"
-              style={{
-                flex: 1,
-              }}
-              className={classes.borderRight}
-            >
-              {selectedTask && (
-                <TasksInputNote task={selectedTask} onTaskChange={handleTaskChange} onDeleteTask={handleDeleteTask} />
-              )}
-            </Box>
-
-            {selectedTask && (
-              <Box h="100%" w="400px">
-                <Paper h="100%" style={{ overflow: 'hidden' }}>
-                  <Box px="md" pb="md" pt="md">
-                    <SegmentedControl
-                      value={activeTab}
-                      onChange={(value: string) => handleTabChange(value)}
-                      data={getTabData()}
-                      fullWidth
-                      radius="md"
-                      color="gray"
-                      size="sm"
-                      className={classes.segmentedControl}
-                    />
-                  </Box>
-
-                  <Box>
-                    {selectedTask && (
-                      <>
-                        {activeTab === 'properties' && (
-                          <ScrollArea h="calc(100vh - 120px)">
-                            <TaskProperties
-                              key={selectedTask.id}
-                              p="md"
-                              task={selectedTask}
-                              onTaskChange={handleTaskChange}
-                            />
-                          </ScrollArea>
-                        )}
-                        {activeTab === 'activity-log' && (
-                          <ScrollArea h="calc(100vh - 120px)">
-                            <ResourceTimeline
-                              value={selectedTask}
-                              loadTimelineResources={async (
-                                medplum: MedplumClient,
-                                _resourceType: ResourceType,
-                                id: string
-                              ) => {
-                                return Promise.allSettled([medplum.readHistory('Task', id)]);
-                              }}
-                            />
-                          </ScrollArea>
-                        )}
-                        {activeTab === 'patient-summary' && selectedPatient?.resourceType === 'Patient' && (
-                          <ScrollArea h="calc(100vh - 120px)">
-                            <PatientSummary patient={selectedPatient} />
-                          </ScrollArea>
-                        )}
-                      </>
-                    )}
-                  </Box>
-                </Paper>
-              </Box>
-            )}
-          </>
-        ) : (
-          <Flex direction="column" h="100%" style={{ flex: 1 }}>
-            <TaskSelectEmpty />
-          </Flex>
+    <>
+      <ListWithDetailPane<WithId<Task>>
+        items={tasks}
+        loading={loading}
+        selectedKey={selectedKey}
+        onSelectFirst={(task) => navigate(getTaskUri(task), { replace: true })?.catch(console.error)}
+        renderItem={(task) => <TaskListItem task={task} getTaskUri={getTaskUri} />}
+        emptyList={<EmptyTasksState />}
+        tabs={tabs}
+        activeTab={isMyTasks ? 'my' : 'all'}
+        headerActions={headerActions}
+        selected={selectedTask}
+        renderDetail={(task) => (
+          <TaskDetailPanel task={task} onTaskChange={handleTaskChange} onDeleteTask={handleDeleteTask} />
         )}
-      </Flex>
-
-      <NewTaskModal
-        opened={newTaskModalOpened}
-        onClose={() => setNewTaskModalOpened(false)}
-        onTaskCreated={handleNewTaskCreated}
+        emptyDetail={<TaskSelectEmpty />}
+        refresh={fetchTasks}
+        page={currentPage}
+        pageCount={total !== undefined ? Math.ceil(total / itemsPerPage) : 0}
+        onPageChange={(page) => {
+          onChange({
+            ...currentSearch,
+            offset: (page - 1) * itemsPerPage,
+          });
+        }}
       />
-    </Box>
+
+      <NewTaskModal opened={newTaskModalOpened} onClose={closeNewTaskModal} onTaskCreated={handleNewTaskCreated} />
+    </>
   );
 }
 
 function EmptyTasksState(): JSX.Element {
   return (
-    <Flex direction="column" h="100%" justify="center" align="center">
-      <Stack align="center" gap="md" pt="xl">
-        <IconClipboardList size={64} color="var(--mantine-color-gray-4)" />
-        <Text size="lg" c="dimmed" fw={500}>
-          No tasks found
-        </Text>
-      </Stack>
+    <Flex direction="column" h="100%" justify="center" align="center" pt="xl">
+      <Text c="dimmed" fw={500}>
+        No tasks available.
+      </Text>
     </Flex>
   );
 }
 
-function TaskListSkeleton(): JSX.Element {
-  return (
-    <Stack gap="md" p="md">
-      {Array.from({ length: 6 }).map((_, index) => (
-        <Stack key={index}>
-          <Flex direction="column" gap="xs" align="flex-start">
-            <Skeleton height={16} width={`${Math.random() * 40 + 60}%`} />
-            <Skeleton height={14} width={`${Math.random() * 50 + 40}%`} />
-            <Skeleton height={14} width={`${Math.random() * 50 + 40}%`} />
-          </Flex>
-          <Divider />
-        </Stack>
-      ))}
-    </Stack>
-  );
+function parseFilterValues<T extends string>(search: SearchRequest, code: string): T[] {
+  const values: T[] = [];
+  for (const filter of search.filters?.filter((f) => f.code === code) || []) {
+    for (const raw of filter.value.split(',')) {
+      const v = raw.trim() as T;
+      if (v && !values.includes(v)) {
+        values.push(v);
+      }
+    }
+  }
+  return values;
+}
+
+function toggleFilterValue<T extends string>(
+  search: SearchRequest,
+  code: string,
+  selected: T[],
+  value: T
+): SearchRequest {
+  const updated = selected.includes(value) ? selected.filter((s) => s !== value) : [...selected, value];
+  const otherFilters = search.filters?.filter((f) => f.code !== code) || [];
+  return {
+    ...search,
+    filters:
+      updated.length > 0
+        ? [...otherFilters, { code, operator: Operator.EQUALS, value: updated.join(',') }]
+        : otherFilters,
+    offset: 0,
+  };
 }

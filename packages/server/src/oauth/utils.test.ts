@@ -1,16 +1,19 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { OperationOutcomeError, WithId } from '@medplum/core';
-import type { ClientApplication, Login } from '@medplum/fhirtypes';
+import { createReference } from '@medplum/core';
+import type { ClientApplication, Login, Patient, Project, ProjectMembership, User } from '@medplum/fhirtypes';
 import { randomUUID } from 'crypto';
 import { initAppServices, shutdownApp } from '../app';
 import { loadTestConfig } from '../config/loader';
-import { createTestClient, withTestContext } from '../test.setup';
+import type { Repository, SystemRepository } from '../fhir/repo';
+import { globalLogger } from '../logger';
+import { createTestClient, createTestProject, withTestContext } from '../test.setup';
+import { verifyJwt } from './keys';
 import {
   getAuthTokens,
   getClientApplication,
   getMembershipsForLogin,
-  normalizeUserInfoUrl,
   tryLogin,
   validateLoginRequest,
   validatePkce,
@@ -40,7 +43,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -58,7 +61,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -76,7 +79,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -94,7 +97,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -112,7 +115,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -129,7 +132,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -146,7 +149,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -164,7 +167,7 @@ describe('OAuth utils', () => {
         scope: '',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -180,7 +183,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -197,7 +200,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.severity).toStrictEqual('error');
@@ -205,18 +208,51 @@ describe('OAuth utils', () => {
     }
   });
 
-  test('Login successfully', async () => {
-    const login = await withTestContext(() =>
+  test('Invalid projectId', async () => {
+    await expect(
       tryLogin({
+        authMethod: 'password',
+        projectId: 'not-a-project-id',
+        email: 'admin@example.com',
+        password: 'medplum_admin',
+        scope: 'openid',
+        nonce: 'nonce',
+      })
+    ).rejects.toThrow('Invalid projectId');
+  });
+
+  test('Login successfully', async () => {
+    const login = await tryLogin({
+      clientId: client.id,
+      authMethod: 'password',
+      email: 'admin@example.com',
+      password: 'medplum_admin',
+      scope: 'openid',
+      nonce: 'nonce',
+    });
+    expect(login).toBeDefined();
+  });
+
+  test.each([
+    ['https://example.com/', false],
+    ['https://example.com/other', true],
+  ])('Login with redirect URI %s', async (redirectUri, warned) => {
+    const warnSpy = vi.spyOn(globalLogger, 'warn');
+    try {
+      await tryLogin({
         clientId: client.id,
         authMethod: 'password',
         email: 'admin@example.com',
         password: 'medplum_admin',
         scope: 'openid',
         nonce: 'nonce',
-      })
-    );
-    expect(login).toBeDefined();
+        redirectUri,
+      });
+      const calls = warnSpy.mock.calls.filter(([msg]) => msg === 'Login redirect URI is not registered for client');
+      expect(calls.length > 0).toBe(warned);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   test('External auth without email or externalId', () => {
@@ -227,7 +263,7 @@ describe('OAuth utils', () => {
         nonce: 'nonce',
         projectId: randomUUID(),
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Missing email or externalId');
@@ -242,7 +278,7 @@ describe('OAuth utils', () => {
         scope: 'openid',
         nonce: 'nonce',
       });
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Project ID is required for external ID');
@@ -264,7 +300,7 @@ describe('OAuth utils', () => {
         },
         undefined
       );
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.expression?.[0]).toStrictEqual('code_challenge_method');
@@ -286,7 +322,7 @@ describe('OAuth utils', () => {
         },
         client
       );
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.expression?.[0]).toStrictEqual('code_challenge');
@@ -309,7 +345,7 @@ describe('OAuth utils', () => {
         },
         client
       );
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.expression?.[0]).toStrictEqual('code_challenge_method');
@@ -377,7 +413,7 @@ describe('OAuth utils', () => {
   test('verifyMfaToken login revoked', async () => {
     try {
       await verifyMfaToken({ resourceType: 'Login', revoked: true } as Login, 'token');
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Login revoked');
@@ -387,7 +423,7 @@ describe('OAuth utils', () => {
   test('verifyMfaToken login granted', async () => {
     try {
       await verifyMfaToken({ resourceType: 'Login', granted: true } as Login, 'token');
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Login granted');
@@ -397,7 +433,7 @@ describe('OAuth utils', () => {
   test('verifyMfaToken login already verified', async () => {
     try {
       await verifyMfaToken({ resourceType: 'Login', mfaVerified: true } as Login, 'token');
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Login already verified');
@@ -407,11 +443,107 @@ describe('OAuth utils', () => {
   test('getMembershipsForLogin missing user reference', async () => {
     try {
       await getMembershipsForLogin({ resourceType: 'Login', user: {} } as Login);
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('User reference is missing');
     }
+  });
+
+  test('getMembershipsForLogin excludes inactive memberships', async () => {
+    await withTestContext(async () => {
+      const { project, repo } = await createTestProject({ withRepo: true });
+      const systemRepo = repo.getSystemRepo();
+
+      const user = await systemRepo.createResource<User>({
+        resourceType: 'User',
+        firstName: 'Test',
+        lastName: 'User',
+        email: `test-${randomUUID()}@example.com`,
+      });
+
+      const activePatient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Active'], family: 'User' }],
+      });
+
+      const inactivePatient = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Inactive'], family: 'User' }],
+      });
+
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: createReference(user),
+        profile: createReference(activePatient),
+        project: createReference(project),
+        active: true,
+      });
+
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: createReference(user),
+        profile: createReference(inactivePatient),
+        project: createReference(project),
+        active: false,
+      });
+
+      const login: Login = {
+        resourceType: 'Login',
+        user: createReference(user),
+      } as Login;
+
+      const memberships = await getMembershipsForLogin(login);
+      expect(memberships).toHaveLength(1);
+      expect(memberships[0].profile?.reference).toBe(`Patient/${activePatient.id}`);
+    });
+  });
+
+  test('getMembershipsForLogin includes memberships without active field', async () => {
+    await withTestContext(async () => {
+      const { project, repo } = await createTestProject({ withRepo: true });
+      const systemRepo = repo.getSystemRepo();
+
+      const user = await systemRepo.createResource<User>({
+        resourceType: 'User',
+        firstName: 'Test',
+        lastName: 'User',
+        email: `test-${randomUUID()}@example.com`,
+      });
+
+      const patient1 = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['One'], family: 'User' }],
+      });
+
+      const patient2 = await repo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Two'], family: 'User' }],
+      });
+
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: createReference(user),
+        profile: createReference(patient1),
+        project: createReference(project),
+      });
+
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: createReference(user),
+        profile: createReference(patient2),
+        project: createReference(project),
+        active: true,
+      });
+
+      const login: Login = {
+        resourceType: 'Login',
+        user: createReference(user),
+      } as Login;
+
+      const memberships = await getMembershipsForLogin(login);
+      expect(memberships).toHaveLength(2);
+    });
   });
 
   test('getAuthTokens Login missing profile', async () => {
@@ -423,11 +555,224 @@ describe('OAuth utils', () => {
           reference: 'Patient/123',
         }
       );
-      fail('Expected error');
+      expect.fail('Expected error');
     } catch (err) {
       const outcome = (err as OperationOutcomeError).outcome;
       expect(outcome.issue?.[0]?.details?.text).toStrictEqual('Login missing profile');
     }
+  });
+
+  describe('getAuthTokens with email scope', () => {
+    let project: WithId<Project>;
+    let repo: Repository;
+    let systemRepo: SystemRepository;
+
+    beforeAll(async () => {
+      await withTestContext(async () => {
+        const result = await createTestProject({ withRepo: true });
+        project = result.project;
+        repo = result.repo;
+        systemRepo = repo.getSystemRepo();
+      });
+    });
+
+    test('Access token includes email when email scope is requested for User', async () => {
+      await withTestContext(async () => {
+        // Create a User with email
+        const userEmail = `test-${randomUUID()}@example.com`;
+        const user = await systemRepo.createResource<User>({
+          resourceType: 'User',
+          email: userEmail,
+          firstName: 'Test',
+          lastName: 'User',
+        });
+
+        // Create a Patient profile
+        const patient = await repo.createResource<Patient>({
+          resourceType: 'Patient',
+        });
+
+        // Create a ProjectMembership for the user
+        const membership = await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          user: createReference(user),
+          profile: createReference(patient),
+          project: createReference(project),
+        });
+
+        // Create a Login with email scope
+        const login = await systemRepo.createResource({
+          resourceType: 'Login',
+          authMethod: 'password',
+          user: createReference(user),
+          membership: createReference(membership),
+          scope: 'openid profile email',
+          granted: true,
+          authTime: new Date().toISOString(),
+          nonce: randomUUID(),
+        });
+
+        const tokens = await getAuthTokens(user, login, createReference(patient));
+
+        // Verify access token includes email
+        const accessTokenClaims = (await verifyJwt(tokens.accessToken)).payload;
+        expect(accessTokenClaims.email).toBe(userEmail);
+        expect(accessTokenClaims.login_id).toBe(login.id);
+        expect(accessTokenClaims.scope).toBe('openid profile email');
+
+        // Verify ID token also includes email
+        const idTokenClaims = (await verifyJwt(tokens.idToken)).payload;
+        expect(idTokenClaims.email).toBe(userEmail);
+      });
+    });
+
+    test('Access token does not include email when email scope is not requested', async () => {
+      await withTestContext(async () => {
+        // Create a User with email
+        const userEmail = `test-${randomUUID()}@example.com`;
+        const user = await systemRepo.createResource<User>({
+          resourceType: 'User',
+          email: userEmail,
+          firstName: 'Test',
+          lastName: 'User',
+        });
+
+        // Create a Patient profile
+        const patient = await repo.createResource<Patient>({
+          resourceType: 'Patient',
+        });
+
+        // Create a ProjectMembership for the user
+        const membership = await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          user: createReference(user),
+          profile: createReference(patient),
+          project: createReference(project),
+        });
+
+        // Create a Login without email scope
+        const login = await systemRepo.createResource({
+          resourceType: 'Login',
+          authMethod: 'password',
+          user: createReference(user),
+          membership: createReference(membership),
+          scope: 'openid profile',
+          granted: true,
+          authTime: new Date().toISOString(),
+          nonce: randomUUID(),
+        });
+
+        const tokens = await getAuthTokens(user, login, createReference(patient));
+
+        // Verify access token does not include email
+        const accessTokenClaims = (await verifyJwt(tokens.accessToken)).payload;
+        expect(accessTokenClaims.email).toBeUndefined();
+        expect(accessTokenClaims.login_id).toBe(login.id);
+        expect(accessTokenClaims.scope).toBe('openid profile');
+
+        // Verify ID token also does not include email
+        const idTokenClaims = (await verifyJwt(tokens.idToken)).payload;
+        expect(idTokenClaims.email).toBeUndefined();
+      });
+    });
+
+    test('Access token does not include email for ClientApplication even with email scope', async () => {
+      await withTestContext(async () => {
+        // Create a ClientApplication
+        const client = await repo.createResource<ClientApplication>({
+          resourceType: 'ClientApplication',
+          name: 'Test Client',
+          secret: randomUUID(),
+        });
+
+        // Create a Patient profile
+        const patient = await repo.createResource<Patient>({
+          resourceType: 'Patient',
+        });
+
+        // Create a ProjectMembership for the client
+        const membership = await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          user: createReference(client),
+          profile: createReference(patient),
+          project: createReference(project),
+        });
+
+        // Create a Login with email scope
+        const login = await systemRepo.createResource({
+          resourceType: 'Login',
+          authMethod: 'client',
+          user: createReference(client),
+          client: createReference(client),
+          membership: createReference(membership),
+          scope: 'openid profile email',
+          granted: true,
+          authTime: new Date().toISOString(),
+          nonce: randomUUID(),
+        });
+
+        const tokens = await getAuthTokens(client, login, createReference(patient));
+
+        // Verify access token does not include email (ClientApplication is not a User)
+        const accessTokenClaims = (await verifyJwt(tokens.accessToken)).payload;
+        expect(accessTokenClaims.email).toBeUndefined();
+        expect(accessTokenClaims.login_id).toBe(login.id);
+        expect(accessTokenClaims.scope).toBe('openid profile email');
+
+        // Verify ID token also does not include email
+        const idTokenClaims = (await verifyJwt(tokens.idToken)).payload;
+        expect(idTokenClaims.email).toBeUndefined();
+      });
+    });
+
+    test('Access token does not include email when user has no email address', async () => {
+      await withTestContext(async () => {
+        // Create a User without email
+        const user = await systemRepo.createResource<User>({
+          resourceType: 'User',
+          firstName: 'Test',
+          lastName: 'User',
+          // email is undefined
+        });
+
+        // Create a Patient profile
+        const patient = await repo.createResource<Patient>({
+          resourceType: 'Patient',
+        });
+
+        // Create a ProjectMembership for the user
+        const membership = await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          user: createReference(user),
+          profile: createReference(patient),
+          project: createReference(project),
+        });
+
+        // Create a Login with email scope
+        const login = await systemRepo.createResource({
+          resourceType: 'Login',
+          authMethod: 'password',
+          user: createReference(user),
+          membership: createReference(membership),
+          scope: 'openid profile email',
+          granted: true,
+          authTime: new Date().toISOString(),
+          nonce: randomUUID(),
+        });
+
+        const tokens = await getAuthTokens(user, login, createReference(patient));
+
+        // Verify access token does not include email (user has no email)
+        const accessTokenClaims = (await verifyJwt(tokens.accessToken)).payload;
+        expect(accessTokenClaims.email).toBeUndefined();
+        expect(accessTokenClaims.login_id).toBe(login.id);
+        expect(accessTokenClaims.scope).toBe('openid profile email');
+
+        // Verify ID token also does not include email
+        const idTokenClaims = (await verifyJwt(tokens.idToken)).payload;
+        expect(idTokenClaims.email).toBeUndefined();
+      });
+    });
   });
 
   test('CLI client', async () => {
@@ -435,30 +780,4 @@ describe('OAuth utils', () => {
     expect(client).toBeDefined();
     expect(client.id).toStrictEqual('medplum-cli');
   });
-
-  describe('normalizeUserInfoUrl', () => {
-    test.each([
-      ['http://example.com/oauth2/userinfo', false],
-      [' http://example.com/oauth2/userinfo ', false],
-      ['https://example.com/oauth2/userinfo', false],
-      [' https://example.com/oauth2/userinfo ', false],
-      ['file://example.com/oauth2/userinfo', true],
-      [' file://example.com/oauth2/userinfo ', true],
-    ])('with URL [%s]', (userInfoUrl, expectError) => {
-      try {
-        normalizeUserInfoUrl(userInfoUrl);
-        if (expectError) {
-          fail('Expected error');
-        }
-      } catch (err) {
-        if (!expectError) {
-          throw err;
-        }
-      }
-    });
-  });
 });
-
-function fail(message: string): never {
-  throw new Error(message);
-}

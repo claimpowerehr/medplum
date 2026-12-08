@@ -50,13 +50,12 @@ describe('fetchMedications', () => {
       },
     ];
 
-    mockFetch.mockImplementationOnce(
-      (): Promise<MockResponse> =>
-        Promise.resolve({
-          json: () => Promise.resolve({ data: { medications: mockMedications } }),
-          ok: true,
-          status: 200,
-        })
+    mockFetch.mockImplementationOnce((): Promise<MockResponse> =>
+      Promise.resolve({
+        json: () => Promise.resolve({ data: { medications: mockMedications } }),
+        ok: true,
+        status: 200,
+      })
     );
 
     const result = await fetchMedications(healthieClient, 'patient123');
@@ -69,6 +68,22 @@ describe('fetchMedications', () => {
         body: expect.stringContaining('patient123'),
       })
     );
+  });
+
+  // Note: Healthie's medications API doesn't support pagination,
+  // so all medications are fetched in a single request
+
+  test('returns empty array when no medications found', async () => {
+    mockFetch.mockImplementationOnce((): Promise<MockResponse> =>
+      Promise.resolve({
+        json: () => Promise.resolve({ data: { medications: [] } }),
+        ok: true,
+        status: 200,
+      })
+    );
+
+    const result = await fetchMedications(healthieClient, 'patient123');
+    expect(result).toEqual([]);
   });
 });
 

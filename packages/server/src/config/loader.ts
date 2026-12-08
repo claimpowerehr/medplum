@@ -1,15 +1,26 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { splitN } from '@medplum/core';
-import { mkdtempSync, readFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { join, resolve } from 'path';
+import { isObject, splitN } from '@medplum/core';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { loadAwsConfig } from '../cloud/aws/config';
 import { loadAzureConfig } from '../cloud/azure/config';
 import { loadGcpConfig } from '../cloud/gcp/config';
+import { isReservedShardId, isValidShardId } from '../fhir/sharding';
+import { globalLogger } from '../logger';
 import type { MedplumServerConfig } from './types';
 import type { ServerConfig } from './utils';
-import { addDefaults, isBooleanConfig, isFloatConfig, isIntegerConfig, isObjectConfig } from './utils';
+import {
+  addDefaults,
+  isArrayConfig,
+  isBooleanConfig,
+  isFloatConfig,
+  isIntegerConfig,
+  isObjectConfig,
+  unsafeConfigKeys,
+} from './utils';
 
 let cachedConfig: ServerConfig | undefined = undefined;
 
@@ -25,50 +36,171 @@ export function getConfig(): ServerConfig {
 }
 
 /**
- * Loads configuration settings from a config identifier.
- * The identifier must start with one of the following prefixes:
+ * Loads configuration settings from one or more config identifiers.
+ * Multiple sources can be combined by separating them with commas.
+ * Sources are loaded left-to-right and deep-merged, so later sources override earlier ones.
+ *
+ * Each identifier must start with one of the following prefixes:
  *   1) "file:" string followed by relative path.
  *   2) "aws:" followed by AWS SSM path prefix.
- * @param configName - The medplum config identifier.
+ *   3) "gcp:" followed by GCP project.
+ *   4) "azure:" followed by Azure vault.
+ *   5) "env" to load from environment variables.
+ *
+ * Examples:
+ *   - "file:medplum.config.json" — single file source
+ *   - "aws:/medplum/prod/,env" — AWS SSM config with env var overrides
+ *
+ * @param configName - The medplum config identifier (comma-separated for multiple sources).
  * @returns The loaded configuration.
  */
-export async function loadConfig(configName: string): Promise<MedplumServerConfig> {
-  const [configType, configPath] = splitN(configName, ':', 2);
-  let config: MedplumServerConfig;
-  switch (configType) {
-    case 'env':
-      config = loadEnvConfig();
-      break;
-    case 'file':
-      config = await loadFileConfig(configPath);
-      break;
-    case 'aws':
-      config = await loadAwsConfig(configPath);
-      break;
-    case 'gcp':
-      config = await loadGcpConfig(configPath);
-      break;
-    case 'azure':
-      config = await loadAzureConfig(configPath);
-      break;
-    default:
-      throw new Error('Unrecognized config type: ' + configType);
+export async function loadConfig(configName: string): Promise<ServerConfig> {
+  const segments = configName.split(',').filter((s) => s.length > 0);
+  if (segments.length === 0) {
+    throw new Error('Empty config name');
+  }
+
+  let config = await loadSingleConfig(segments[0]);
+  for (let i = 1; i < segments.length; i++) {
+    const overlay = await loadSingleConfig(segments[i]);
+    config = deepMerge(
+      config as unknown as Record<string, unknown>,
+      overlay as unknown as Record<string, unknown>
+    ) as unknown as MedplumServerConfig;
   }
 
   if (!config.baseUrl || typeof config.baseUrl !== 'string' || config.baseUrl.trim() === '') {
     throw new Error('Missing required config setting: baseUrl. Please set "baseUrl" in your configuration.');
   }
 
+  if ('botCustomFunctionsEnabled' in config) {
+    globalLogger.warn('The botCustomFunctionsEnabled config setting is no longer supported and is ignored');
+  }
+
+  validateShardingConfig(config);
   cachedConfig = addDefaults(config);
   return cachedConfig;
 }
 
 /**
+ * Validates `shards` as loaded, before defaults are applied. Values from SSM, secret managers, and
+ * env vars are not type-checked on the way in, so this checks the runtime shape.
+ * @param config - The merged config from all sources.
+ */
+function validateShardingConfig(config: MedplumServerConfig): void {
+  const shards: unknown = config.shards;
+  if (shards === undefined) {
+    return;
+  }
+  if (!isObject(shards)) {
+    throw new Error('Invalid shards config: expected an object keyed by shard ID');
+  }
+  const defaultShardIds: string[] = [];
+  for (const [shardId, shardConfig] of Object.entries(shards)) {
+    if (!isValidShardId(shardId)) {
+      throw new Error(
+        `Invalid shard ID "${shardId}": use lowercase letters, digits, and hyphens, starting with a letter; constructor and prototype are not allowed`
+      );
+    }
+    if (isReservedShardId(shardId)) {
+      throw new Error(`Cannot use reserved shard ID ${shardId}`);
+    }
+    if (!isObject(shardConfig)) {
+      throw new Error(`Invalid config for shard ${shardId}: expected an object`);
+    }
+    if (shardConfig.isDefaultShard !== undefined && typeof shardConfig.isDefaultShard !== 'boolean') {
+      throw new Error(`Invalid config for shard ${shardId}: isDefaultShard must be a boolean`);
+    }
+    validateShardDatabaseConfig(shardId, 'database', shardConfig.database);
+    if (shardConfig.readonlyDatabase !== undefined) {
+      validateShardDatabaseConfig(shardId, 'readonlyDatabase', shardConfig.readonlyDatabase);
+    }
+    if (shardConfig.isDefaultShard) {
+      defaultShardIds.push(shardId);
+    }
+  }
+  if (defaultShardIds.length > 1) {
+    throw new Error(`Only one shard can set isDefaultShard: ${defaultShardIds.join(', ')}`);
+  }
+}
+
+function validateShardDatabaseConfig(shardId: string, field: string, database: unknown): void {
+  if (!isObject(database)) {
+    throw new Error(`Invalid config for shard ${shardId}: ${field} must be an object`);
+  }
+  for (const key of ['host', 'dbname']) {
+    if (typeof database[key] !== 'string') {
+      throw new Error(`Invalid config for shard ${shardId}: ${field}.${key} must be a string`);
+    }
+  }
+  if (database.port !== undefined && typeof database.port !== 'number') {
+    throw new Error(`Invalid config for shard ${shardId}: ${field}.port must be a number`);
+  }
+}
+
+/**
+ * Loads configuration settings from a single config identifier.
+ * @param configName - The config identifier (e.g. "file:path", "aws:path", "env").
+ * @returns The loaded configuration.
+ */
+async function loadSingleConfig(configName: string): Promise<MedplumServerConfig> {
+  const [configType, configPath] = splitN(configName, ':', 2);
+  switch (configType) {
+    case 'env':
+      return loadEnvConfig();
+    case 'file':
+      return loadFileConfig(configPath);
+    case 'aws':
+      return loadAwsConfig(configPath);
+    case 'gcp':
+      return loadGcpConfig(configPath);
+    case 'azure':
+      return loadAzureConfig(configPath);
+    default:
+      throw new Error('Unrecognized config type: ' + configType);
+  }
+}
+
+/**
+ * Deep-merges two objects. Objects merge recursively, arrays replace wholesale, primitives overwrite.
+ * @param base - The base object.
+ * @param overlay - The overlay object whose values take precedence.
+ * @returns A new merged object.
+ */
+function deepMerge(base: Record<string, unknown>, overlay: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...base };
+  for (const key of Object.keys(overlay)) {
+    if (unsafeConfigKeys.has(key)) {
+      throw new Error(`Invalid config key: ${key}`);
+    }
+    const baseVal = base[key];
+    const overlayVal = overlay[key];
+    if (
+      overlayVal !== null &&
+      typeof overlayVal === 'object' &&
+      !Array.isArray(overlayVal) &&
+      baseVal !== null &&
+      typeof baseVal === 'object' &&
+      !Array.isArray(baseVal)
+    ) {
+      result[key] = deepMerge(baseVal as Record<string, unknown>, overlayVal as Record<string, unknown>);
+    } else {
+      result[key] = overlayVal;
+    }
+  }
+  return result;
+}
+
+/**
  * Loads the configuration setting for unit and integration tests.
+ * @param opts - Test config options
+ * @param opts.sharded - Whether to load the sharded test configuration.
  * @returns The configuration for tests.
  */
-export async function loadTestConfig(): Promise<MedplumServerConfig> {
-  const config = await loadConfig('file:medplum.config.json');
+export async function loadTestConfig(opts?: { sharded?: boolean }): Promise<ServerConfig> {
+  const config = await loadConfig(
+    opts?.sharded ? 'file:medplum.config.json,file:medplum-sharded.config.json' : 'file:medplum.config.json'
+  );
   config.binaryStorage = 'file:' + mkdtempSync(join(tmpdir(), 'medplum-temp-storage'));
   config.allowedOrigins = undefined;
   config.database.host = process.env['POSTGRES_HOST'] ?? 'localhost';
@@ -82,11 +214,53 @@ export async function loadTestConfig(): Promise<MedplumServerConfig> {
     password: 'medplum_test_readonly',
   };
   config.redis.db = 7; // Select logical DB `7` so we don't collide with existing dev Redis cache.
-  config.redis.password = process.env['REDIS_PASSWORD_DISABLED_IN_TESTS'] ? undefined : config.redis.password;
+  // leave cacheRedis on the default DB
+  config.rateLimitRedis = {
+    ...config.redis,
+    db: 8,
+  };
+  config.pubSubRedis = {
+    ...config.redis,
+    db: 9,
+  };
+  config.backgroundJobsRedis = {
+    ...config.redis,
+    db: 10,
+  };
   config.approvedSenderEmails = 'no-reply@example.com';
   config.emailProvider = 'none';
   config.logLevel = 'error';
+  config.rateLimitsEnabled = true;
   config.defaultRateLimit = -1; // Disable rate limiter by default in tests
+  config.defaultSuperAdminClientId = randomUUID();
+  config.defaultSuperAdminClientSecret = randomUUID();
+  config.mtlsCertHeader = 'x-mtls-cert';
+
+  if (opts?.sharded) {
+    if (!config.shards) {
+      throw new Error('Sharded configuration requires shards');
+    }
+
+    for (const shardConfig of Object.values(config.shards)) {
+      // Mirror the main database's dev → test rename, e.g. medplum_shard_1 → medplum_test_shard_1
+      const dbname = shardConfig.database.dbname;
+      if (!dbname?.startsWith('medplum_')) {
+        throw new Error(`Cannot derive test database name for shard ${shardConfig.id} from dbname: ${dbname}`);
+      }
+      shardConfig.database.dbname = 'medplum_test_' + dbname.slice('medplum_'.length);
+      shardConfig.database.host = process.env['POSTGRES_HOST'] ?? 'localhost';
+      shardConfig.database.port = process.env['POSTGRES_PORT']
+        ? Number.parseInt(process.env['POSTGRES_PORT'], 10)
+        : 5432;
+      shardConfig.database.runMigrations = false;
+      shardConfig.database.disableRunPostDeployMigrations = true;
+      shardConfig.readonlyDatabase = {
+        ...shardConfig.database,
+        username: 'medplum_test_readonly',
+        password: 'medplum_test_readonly',
+      };
+    }
+  }
   return config;
 }
 
@@ -106,32 +280,81 @@ function loadEnvConfig(): MedplumServerConfig {
 
     let key = name.substring('MEDPLUM_'.length);
     let currConfig = config;
+    let section = '';
 
     if (key.startsWith('DATABASE_')) {
       key = key.substring('DATABASE_'.length);
-      currConfig = config.database = config.database ?? {};
+      currConfig = config.database ??= {};
+      section = 'database';
+      if (key.startsWith('SSL_')) {
+        key = key.substring('SSL_'.length);
+        currConfig = config.database.ssl = config.database.ssl ?? {};
+        section = 'database.ssl';
+      }
+    } else if (key.startsWith('READONLY_DATABASE_')) {
+      key = key.substring('READONLY_DATABASE_'.length);
+      currConfig = config.readonlyDatabase ??= {};
+      section = 'readonlyDatabase';
+      if (key.startsWith('SSL_')) {
+        key = key.substring('SSL_'.length);
+        currConfig = config.readonlyDatabase.ssl = config.readonlyDatabase.ssl ?? {};
+        section = 'readonlyDatabase.ssl';
+      }
+    } else if (key.startsWith('CACHE_REDIS_')) {
+      key = key.substring('CACHE_REDIS_'.length);
+      currConfig = config.cacheRedis ??= {};
+      section = 'cacheRedis';
+    } else if (key.startsWith('RATE_LIMIT_REDIS_')) {
+      key = key.substring('RATE_LIMIT_REDIS_'.length);
+      currConfig = config.rateLimitRedis ??= {};
+      section = 'rateLimitRedis';
+    } else if (key.startsWith('PUBSUB_REDIS_')) {
+      key = key.substring('PUBSUB_REDIS_'.length);
+      currConfig = config.pubSubRedis ??= {};
+      section = 'pubSubRedis';
+    } else if (key.startsWith('BACKGROUND_JOBS_REDIS_')) {
+      key = key.substring('BACKGROUND_JOBS_REDIS_'.length);
+      currConfig = config.backgroundJobsRedis ??= {};
+      section = 'backgroundJobsRedis';
     } else if (key.startsWith('REDIS_')) {
       key = key.substring('REDIS_'.length);
-      currConfig = config.redis = config.redis ?? {};
+      currConfig = config.redis ??= {};
+      section = 'redis';
     } else if (key.startsWith('SMTP_')) {
       key = key.substring('SMTP_'.length);
-      currConfig = config.smtp = config.smtp ?? {};
+      currConfig = config.smtp ??= {};
+      section = 'smtp';
+    } else if (key.startsWith('BULLMQ_')) {
+      key = key.substring('BULLMQ_'.length);
+      currConfig = config.bullmq ??= {};
+      section = 'bullmq';
     } else if (key.startsWith('FISSION_')) {
       key = key.substring('FISSION_'.length);
-      currConfig = config.fission = config.fission ?? {};
+      currConfig = config.fission ??= {};
+      section = 'fission';
+    } else if (key.startsWith('WORKERS_')) {
+      key = key.substring('WORKERS_'.length);
+      currConfig = config.workers ??= {};
+      section = 'workers';
     }
 
     // Convert key from CAPITAL_CASE to camelCase
-    key = key.toLowerCase().replace(/_([a-z])/g, (g) => g[1].toUpperCase());
+    key = key.toLowerCase().replaceAll(/_([a-z])/g, (g) => g[1].toUpperCase());
 
-    if (isIntegerConfig(key)) {
-      currConfig[key] = parseInt(value ?? '', 10);
-    } else if (isFloatConfig(key)) {
-      currConfig[key] = parseFloat(value ?? '');
-    } else if (isBooleanConfig(key)) {
+    // Check both the dotted path (e.g. 'redis.db') and the leaf key (e.g. 'port')
+    // so that nested keys registered with dotted paths and leaf-only keys both work
+    const lookupKey = section ? `${section}.${key}` : key;
+
+    if (isIntegerConfig(lookupKey) || isIntegerConfig(key)) {
+      currConfig[key] = Number.parseInt(value ?? '', 10);
+    } else if (isFloatConfig(lookupKey) || isFloatConfig(key)) {
+      currConfig[key] = Number.parseFloat(value ?? '');
+    } else if (isBooleanConfig(lookupKey) || isBooleanConfig(key)) {
       currConfig[key] = value === 'true';
-    } else if (isObjectConfig(key)) {
+    } else if (isObjectConfig(lookupKey) || isObjectConfig(key)) {
       currConfig[key] = JSON.parse(value ?? '');
+    } else if (isArrayConfig(lookupKey) || isArrayConfig(key)) {
+      currConfig[key] = value?.split(',').map((v) => v.trim());
     } else {
       currConfig[key] = value;
     }
@@ -147,5 +370,5 @@ function loadEnvConfig(): MedplumServerConfig {
  * @returns The configuration.
  */
 async function loadFileConfig(path: string): Promise<MedplumServerConfig> {
-  return JSON.parse(readFileSync(resolve(__dirname, '../../', path), { encoding: 'utf8' }));
+  return JSON.parse(readFileSync(path, { encoding: 'utf8' }));
 }

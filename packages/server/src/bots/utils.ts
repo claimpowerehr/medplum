@@ -1,21 +1,28 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import type { ProfileResource, WithId } from '@medplum/core';
+import type { WithId } from '@medplum/core';
 import {
   allOk,
   badRequest,
   ContentType,
   createReference,
+  getStatus,
   Hl7Message,
+  isGone,
+  isNotFound,
+  isOk,
   isOperationOutcome,
+  isResource,
+  LRUCache,
   normalizeErrorString,
+  normalizeOperationOutcome,
   OperationOutcomeError,
   resolveId,
   serverError,
 } from '@medplum/core';
 import type { FhirRequest } from '@medplum/fhir-router';
 import type {
-  AuditEvent,
+  Binary,
   Bot,
   Login,
   OperationOutcome,
@@ -25,21 +32,20 @@ import type {
   ProjectSetting,
   Reference,
 } from '@medplum/fhirtypes';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
-import { getConfig } from '../config/loader';
+import { extname } from 'node:path';
 import type { AuthenticatedRequestContext } from '../context';
-import { buildTracingExtension } from '../context';
-import type { Repository } from '../fhir/repo';
-import { getSystemRepo } from '../fhir/repo';
+import { getAllowedProjects } from '../fhir/accesspolicy';
+import { sendOutcome } from '../fhir/outcomes';
+import { findProjectMembership } from '../fhir/projectmembership';
+import type { SystemRepository } from '../fhir/repo';
+import { getGlobalSystemRepo, getPermittedProjectIds } from '../fhir/repo';
+import { sendFhirResponse } from '../fhir/response';
 import { getLogger } from '../logger';
 import { generateAccessToken } from '../oauth/keys';
 import { getBinaryStorage } from '../storage/loader';
-import { AuditEventOutcome, logAuditEvent } from '../util/auditevent';
-import { createAuditEventEntities, findProjectMembership } from '../workers/utils';
 import type { BotExecutionRequest, BotExecutionResult } from './types';
-
-const defaultOutputLength = 10 * 1024; // 10 KiB
 
 /**
  * Returns the bot's project membership.
@@ -79,9 +85,15 @@ export function getBotDefaultHeaders(req: Request | FhirRequest, bot: WithId<Bot
   }
   return defaultHeaders;
 }
-export function getResponseBodyFromResult(
-  result: BotExecutionResult
-): string | { [key: string]: any } | any[] | boolean {
+
+/**
+ * Returns the response body to send to the client based on the bot execution result.
+ * If the bot execution result does not include a return value, then an OperationOutcome is returned with the log result.
+ * If the bot execution result includes a return value, then that is returned directly.
+ * @param result - The bot execution result.
+ * @returns The response body to send to the client.
+ */
+function getResponseBodyFromResult(result: BotExecutionResult): string | { [key: string]: any } | any[] | boolean {
   let responseBody = result.returnValue;
   if (responseBody === undefined) {
     // If the bot did not return a value, then return an OperationOutcome
@@ -125,14 +137,54 @@ export function getOutParametersFromResult(result: OperationOutcome | BotExecuti
 }
 
 /**
- * Returns true if the bot is enabled and bots are enabled for the project.
- * @param bot - The bot resource.
- * @returns True if the bot is enabled.
+ * Normalizes the BotExecutionResult success flag based on structured FHIR outcomes.
+ * Runtime adapters should call this before returning so all bot execution surfaces
+ * agree on the meaning of a returned non-OK OperationOutcome.
+ * @param result - The bot execution result.
+ * @returns The normalized bot execution result.
  */
-export async function isBotEnabled(bot: Bot): Promise<boolean> {
-  const systemRepo = getSystemRepo();
-  const project = await systemRepo.readResource<Project>('Project', bot.meta?.project as string);
+export function normalizeBotExecutionResult(result: BotExecutionResult): BotExecutionResult {
+  if (isOperationOutcome(result.returnValue) && !isOk(result.returnValue)) {
+    return { ...result, success: false };
+  }
+  return result;
+}
+
+/**
+ * Returns whether bots are enabled for a project.
+ *
+ * Takes the project rather than the bot, because the two differ: a bot shared from a linked project
+ * runs in the caller's project, and it is the caller who has to be entitled to run bots. Deploying
+ * that same bot is a write to the project that owns it, so callers name the project they mean.
+ * @param project - The project to check.
+ * @returns True if the project has the `bots` feature.
+ */
+export function isBotEnabledForProject(project: Project): boolean {
   return !!project.features?.includes('bots');
+}
+
+/**
+ * Returns whether a project may run the given bot.
+ *
+ * A bot is code, not authority, so the bot may live in a linked project. The link is what makes
+ * that safe, and it must be checked wherever a bot is resolved on an unscoped system repo from a
+ * user-controlled id or reference string (Subscription endpoints, Cron targets, webhook
+ * memberships), which would otherwise reach a bot in any project at all.
+ * @param project - The project that names the bot.
+ * @param bot - The bot to run.
+ * @returns True if the bot's project is the given project or a link that exports Bot.
+ */
+export async function canProjectReadBot(project: WithId<Project>, bot: Bot): Promise<boolean> {
+  const botProjectId = bot.meta?.project;
+  if (!botProjectId) {
+    return false;
+  }
+  if (botProjectId === project.id) {
+    return true;
+  }
+
+  const permitted = getPermittedProjectIds(await getAllowedProjects(project), 'Bot');
+  return !permitted || permitted.includes(botProjectId);
 }
 
 /**
@@ -151,16 +203,24 @@ export async function isBotEnabled(bot: Bot): Promise<boolean> {
  * @param request - The bot request.
  */
 export async function writeBotInputToStorage(request: BotExecutionRequest): Promise<void> {
-  const { bot, contentType, input } = request;
+  const { bot, contentType, input, runAs } = request;
   const now = new Date();
   const today = now.toISOString().substring(0, 10).replaceAll('-', '/');
-  const key = `bot/${bot.meta?.project}/${today}/${now.getTime()}-${randomUUID()}.json`;
+  // Partition by the project the run executed in, not the one that owns the bot: the input is the
+  // caller's data, so a bot shared from a linked project must not deposit it in the publisher's
+  // partition. Its account compartments stay behind for the same reason -- they name another project.
+  const projectId = resolveId(runAs.project) as string;
+  const sameProject = bot.meta?.project === projectId;
+  // The `bot/` prefix is also the scope of the storageBotInputExpirationDays lifecycle rules in packages/cdk/src/storage.ts
+  // If the prefix changes, the corresponding lifecycle rules in packages/cdk/src/storage.ts must be updated accordingly.
+  const key = `bot/${projectId}/${today}/${now.getTime()}-${randomUUID()}.json`;
   const row: Record<string, unknown> = {
     contentType,
     input,
     botId: bot.id,
-    projectId: bot.meta?.project,
-    accountId: bot.meta?.account,
+    projectId,
+    botProjectId: sameProject ? undefined : bot.meta?.project,
+    accountId: sameProject ? bot.meta?.account : undefined,
     subscriptionId: request.subscription?.id,
     agentId: request.agent?.id,
     deviceId: request.device?.id,
@@ -204,8 +264,46 @@ export async function writeBotInputToStorage(request: BotExecutionRequest): Prom
   await getBinaryStorage().writeFile(key, ContentType.JSON, JSON.stringify(row));
 }
 
-export async function getBotAccessToken(runAs: ProjectMembership): Promise<string> {
-  const systemRepo = getSystemRepo();
+// Bot access tokens are valid for 1 hour; reusing each for only 30 minutes guarantees
+// every bot execution receives a token with at least 30 minutes of remaining lifetime
+const BOT_ACCESS_TOKEN_CACHE_MS = 30 * 60 * 1000;
+
+const botAccessTokenCache = new LRUCache<{ accessToken: string; loginId: string; expiresAt: number }>(1000);
+
+// Cache for concurrent requests for the same Bot and ProjectMembership
+const botAccessTokenInFlight = new Map<string, Promise<string>>();
+
+export function clearBotAccessTokenCache(): void {
+  botAccessTokenCache.clear();
+  botAccessTokenInFlight.clear();
+}
+
+export function getBotAccessToken(bot: WithId<Bot>, runAs: WithId<ProjectMembership>): Promise<string> {
+  const versionId = runAs.meta?.versionId;
+  if (!versionId) {
+    // Without a versionId, changes to the membership can't be detected, so the token is never cached
+    return ensureBotAccessToken(runAs, undefined);
+  }
+
+  const cacheKey = `${bot.id}:${runAs.id}:${versionId}`;
+  let pending = botAccessTokenInFlight.get(cacheKey);
+  if (!pending) {
+    pending = ensureBotAccessToken(runAs, cacheKey).finally(() => botAccessTokenInFlight.delete(cacheKey));
+    botAccessTokenInFlight.set(cacheKey, pending);
+  }
+  return pending;
+}
+
+async function ensureBotAccessToken(runAs: WithId<ProjectMembership>, cacheKey: string | undefined): Promise<string> {
+  const systemRepo = getGlobalSystemRepo();
+  if (cacheKey) {
+    const cached = botAccessTokenCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt && (await isLoginValid(systemRepo, cached.loginId))) {
+      return cached.accessToken;
+    } else {
+      botAccessTokenCache.delete(cacheKey);
+    }
+  }
 
   // Create the Login resource
   const login = await systemRepo.createResource<Login>({
@@ -221,13 +319,33 @@ export async function getBotAccessToken(runAs: ProjectMembership): Promise<strin
   // Create the access token
   const accessToken = await generateAccessToken({
     login_id: login.id,
-    sub: resolveId(runAs.user?.reference as Reference) as string,
+    sub: resolveId(runAs.user?.reference as Reference),
     username: resolveId(runAs.user?.reference as Reference) as string,
     profile: runAs.profile?.reference as string,
     scope: 'openid',
   });
 
+  if (cacheKey) {
+    botAccessTokenCache.set(cacheKey, {
+      accessToken,
+      loginId: login.id,
+      expiresAt: Date.now() + BOT_ACCESS_TOKEN_CACHE_MS,
+    });
+  }
   return accessToken;
+}
+
+async function isLoginValid(systemRepo: SystemRepository, loginId: string): Promise<boolean> {
+  try {
+    const login = await systemRepo.readResource<Login>('Login', loginId, { checkCacheOnly: true });
+    return !login.revoked;
+  } catch (err) {
+    const outcome = normalizeOperationOutcome(err);
+    if (!isNotFound(outcome) && !isGone(outcome)) {
+      getLogger().warn('Failed to read cached bot Login', { loginId, err: normalizeErrorString(err) });
+    }
+    return false;
+  }
 }
 
 /**
@@ -250,11 +368,11 @@ export async function getBotAccessToken(runAs: ProjectMembership): Promise<strin
  * @returns The collection of secrets.
  */
 export async function getBotSecrets(bot: Bot, runAs: ProjectMembership): Promise<Record<string, ProjectSetting>> {
-  const systemRepo = getSystemRepo();
   const botProjectId = bot.meta?.project as string;
   const runAsProjectId = resolveId(runAs.project) as string;
   const system = !!bot.system;
   const secrets: ProjectSetting[] = [];
+  const systemRepo = getGlobalSystemRepo();
   if (botProjectId !== runAsProjectId) {
     await addBotSecrets(systemRepo, botProjectId, system, secrets);
   }
@@ -263,7 +381,7 @@ export async function getBotSecrets(bot: Bot, runAs: ProjectMembership): Promise
 }
 
 async function addBotSecrets(
-  systemRepo: Repository,
+  systemRepo: SystemRepository,
   projectId: string,
   system: boolean,
   out: ProjectSetting[]
@@ -279,7 +397,7 @@ async function addBotSecrets(
 
 const MIRRORED_CONTENT_TYPES: string[] = [ContentType.TEXT, ContentType.HL7_V2];
 
-export function getResponseContentType(req: Request): string {
+function getResponseContentType(req: Request): string {
   const requestContentType = req.get('Content-Type');
   if (requestContentType && MIRRORED_CONTENT_TYPES.includes(requestContentType)) {
     return requestContentType;
@@ -290,76 +408,82 @@ export function getResponseContentType(req: Request): string {
 }
 
 /**
- * Creates an AuditEvent for a subscription attempt.
- * @param request - The bot request.
- * @param startTime - The time the execution attempt started.
- * @param outcome - The outcome code.
- * @param outcomeDesc - The outcome description text.
+ * Determines the recommended JavaScript file extension for the bot code.
+ * @param bot - The bot.
+ * @param code - The bot code.
+ * @returns The recommended file extension.
  */
-export async function createAuditEvent(
-  request: BotExecutionRequest,
-  startTime: string,
-  outcome: AuditEventOutcome,
-  outcomeDesc: string
+export function getJsFileExtension(bot: Bot, code: string): string {
+  // Need to determine if the bot code is CJS or ESM
+  // 1. If the code filename uses .cjs or .mjs, then that determines the module type
+  const allowedExtensions = ['.cjs', '.mjs'];
+  const fileExtension = bot.executableCode?.title ? extname(bot.executableCode?.title) : undefined;
+  if (fileExtension && allowedExtensions.includes(fileExtension)) {
+    return fileExtension;
+  }
+
+  // 2. If the code exclusively uses `export` or `module.exports`, then that determines the module type
+  const codeContainsExport = /\bexport\b/.test(code);
+  const codeContainsModuleExports = /\bmodule\.exports\b/.test(code);
+  if (codeContainsExport && !codeContainsModuleExports) {
+    return '.mjs';
+  }
+
+  // 3. Default to CJS
+  return '.cjs';
+}
+
+/**
+ * Returns true if the value is a Binary without inline data.
+ * Bots must return Binary content inline, because a Binary without data would be read from storage by its ID.
+ * @param value - The bot return value.
+ * @returns True if the value is a Binary without inline data.
+ */
+export function isBinaryWithoutData(value: unknown): boolean {
+  return isResource<Binary>(value, 'Binary') && !value.data;
+}
+
+/**
+ * Sends the bot execution result to the client.
+ * If the bot execution result is an OperationOutcome, then it is sent as an OperationOutcome response.
+ * Otherwise, the return value is sent as the response body. If the return value is undefined, then the log result is sent as an OperationOutcome.
+ *
+ * @param req - The HTTP request.
+ * @param res - The HTTP response.
+ * @param result - The bot execution result.
+ * @returns A promise that resolves when the response is sent.
+ */
+export async function sendBotResponse(
+  req: Request,
+  res: Response,
+  result: OperationOutcome | BotExecutionResult
 ): Promise<void> {
-  const { bot, runAs, requester, input, subscription, agent, device } = request;
-  const trigger = bot.auditEventTrigger ?? 'always';
-  if (
-    trigger === 'never' ||
-    (trigger === 'on-error' && outcome === AuditEventOutcome.Success) ||
-    (trigger === 'on-output' && outcomeDesc.length === 0)
-  ) {
+  if (isOperationOutcome(result)) {
+    sendOutcome(res, result);
     return;
   }
 
-  const auditEvent: AuditEvent = {
-    resourceType: 'AuditEvent',
-    meta: {
-      project: resolveId(runAs.project) as string,
-      account: bot.meta?.account,
-    },
-    period: {
-      start: startTime,
-      end: new Date().toISOString(),
-    },
-    recorded: new Date().toISOString(),
-    type: { system: 'https://medplum.com/CodeSystem/audit-event', code: 'execute' },
-    agent: [
-      {
-        who: requester as Reference<ProfileResource>,
-        requestor: true,
-      },
-      {
-        who: runAs.profile as Reference<ProfileResource>,
-        requestor: false,
-      },
-    ],
-    source: { observer: createReference(bot) },
-    entity: createAuditEventEntities(bot, input, subscription, agent, device),
-    outcome,
-    outcomeDesc,
-    extension: buildTracingExtension(),
-  };
+  const responseBody = getResponseBodyFromResult(result);
 
-  const config = getConfig();
-  for (const destination of bot.auditEventDestination ?? ['resource']) {
-    switch (destination) {
-      case 'resource':
-        await getSystemRepo().createResource<AuditEvent>({
-          ...auditEvent,
-          outcomeDesc: tail(outcomeDesc, config.maxBotLogLengthForResource ?? defaultOutputLength),
-        });
-        break;
-      case 'log':
-        logAuditEvent({
-          ...auditEvent,
-          outcomeDesc: tail(outcomeDesc, config.maxBotLogLengthForLogs ?? defaultOutputLength),
-        });
-        break;
-    }
+  // If the bot returned an error OperationOutcome, send it with proper HTTP status
+  if (isOperationOutcome(responseBody) && !isOk(responseBody)) {
+    sendOutcome(res, responseBody);
+    return;
   }
-}
 
-function tail(str: string, n: number): string {
-  return str.substring(str.length - n);
+  const outcome = result.success ? allOk : badRequest(result.logResult);
+
+  if (isBinaryWithoutData(responseBody)) {
+    sendOutcome(res, badRequest('Bot returned a Binary without data'));
+    return;
+  }
+
+  if (isResource(responseBody)) {
+    await sendFhirResponse(req, res, outcome, responseBody, { forceRawBinaryResponse: true });
+    return;
+  }
+
+  // Send the response
+  // The body parameter can be a Buffer object, a String, an object, Boolean, or an Array.
+  res.status(getStatus(outcome)).type(getResponseContentType(req)).send(responseBody);
 }

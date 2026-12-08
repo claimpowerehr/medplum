@@ -8,18 +8,19 @@ import { MockClient } from '@medplum/mock';
 import { MedplumProvider } from '@medplum/react';
 import { getDefaultNormalizer } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
+import type { MockInstance } from 'vitest';
 import { AppRoutes } from '../AppRoutes';
 import { act, fireEvent, render, screen } from '../test-utils/render';
 
 describe('SuperAdminPage', () => {
-  let postSpy: jest.SpyInstance;
+  let postSpy: MockInstance;
   let medplum: MockClient;
 
   function setup(): void {
     render(
       <MedplumProvider medplum={medplum}>
         <MemoryRouter initialEntries={['/admin/super']} initialIndex={0}>
-          <MantineProvider>
+          <MantineProvider env="test">
             <Notifications />
             <AppRoutes />
           </MantineProvider>
@@ -30,18 +31,18 @@ describe('SuperAdminPage', () => {
 
   beforeEach(() => {
     medplum = new MockClient();
-    jest.useFakeTimers();
-    jest.spyOn(medplum, 'isSuperAdmin').mockImplementation(() => true);
-    postSpy = jest.spyOn(medplum, 'post');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(medplum, 'isSuperAdmin').mockImplementation(() => true);
+    postSpy = vi.spyOn(medplum, 'post');
   });
 
   afterEach(async () => {
     await act(async () => notifications.clean());
-    jest.clearAllMocks();
+    vi.clearAllMocks();
     await act(async () => {
-      jest.runOnlyPendingTimers();
+      await vi.runOnlyPendingTimersAsync();
     });
-    jest.useRealTimers();
+    vi.useRealTimers();
   });
 
   test('Rebuild StructureDefinitions', async () => {
@@ -74,16 +75,6 @@ describe('SuperAdminPage', () => {
     expect(screen.getByText('Done')).toBeInTheDocument();
   });
 
-  test('Start data migration', async () => {
-    setup();
-
-    await act(async () => {
-      fireEvent.click(screen.getByText('Start Migration'));
-    });
-
-    expect(screen.getByText('Done')).toBeInTheDocument();
-  });
-
   test('Reindex resource type', async () => {
     setup();
 
@@ -96,6 +87,32 @@ describe('SuperAdminPage', () => {
     });
 
     expect(screen.getByText('Done')).toBeInTheDocument();
+  });
+
+  test('Reindex form show/hide advanced options', async () => {
+    setup();
+
+    expect(screen.queryByLabelText('Resources per batch')).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Show Advanced Options'));
+    });
+
+    expect(screen.getByLabelText('Resources per batch')).toBeInTheDocument();
+    expect(screen.getByLabelText('Search query timeout (ms)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Upsert query timeout (ms)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Delay between batches (ms)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Log progress every N resources')).toBeInTheDocument();
+    expect(screen.getByLabelText('End timestamp buffer (minutes)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Max iteration attempts')).toBeInTheDocument();
+
+    expect(screen.getByText('Hide Advanced Options')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Hide Advanced Options'));
+    });
+
+    expect(screen.queryByLabelText('Resources per batch')).not.toBeInTheDocument();
   });
 
   test('Purge resources', async () => {
@@ -242,7 +259,7 @@ describe('SuperAdminPage', () => {
 
   test('Reconcile Database Schema Drift - Success', async () => {
     setup();
-    const startAsyncRequestSpy = jest.spyOn(medplum, 'startAsyncRequest').mockResolvedValueOnce({
+    const startAsyncRequestSpy = vi.spyOn(medplum, 'startAsyncRequest').mockResolvedValueOnce({
       resourceType: 'AsyncJob',
       id: '123',
     });
@@ -258,7 +275,7 @@ describe('SuperAdminPage', () => {
 
   test('Reconcile Database Schema Drift - Forbidden', async () => {
     setup();
-    const startAsyncRequestSpy = jest.spyOn(medplum, 'startAsyncRequest').mockResolvedValueOnce(forbidden);
+    const startAsyncRequestSpy = vi.spyOn(medplum, 'startAsyncRequest').mockResolvedValueOnce(forbidden);
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Reconcile Schema Drift' }));
@@ -267,6 +284,48 @@ describe('SuperAdminPage', () => {
     expect(screen.getByText('Forbidden')).toBeInTheDocument();
     expect(startAsyncRequestSpy).toHaveBeenCalledTimes(1);
     startAsyncRequestSpy.mockRestore();
+  });
+
+  test('Rebuild Indexes', async () => {
+    setup();
+    const startAsyncRequestSpy = vi.spyOn(medplum, 'startAsyncRequest').mockResolvedValueOnce({
+      resourceType: 'AsyncJob',
+      id: '123',
+    });
+
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Target name 1 *'), { target: { value: 'Observation' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add Target' }));
+    });
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Target type 2'), { target: { value: 'index' } });
+      fireEvent.change(screen.getByLabelText('Target name 2 *'), { target: { value: 'Patient_name_idx' } });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Rebuild Indexes' }));
+    });
+
+    expect(screen.getByText('View AsyncJob')).toBeInTheDocument();
+    expect(startAsyncRequestSpy).toHaveBeenCalledWith('admin/super/rebuild-index', {
+      method: 'POST',
+      pollStatusOnAccepted: true,
+      body: JSON.stringify({ targets: [{ table: 'Observation' }, { index: 'Patient_name_idx' }] }),
+    });
+    startAsyncRequestSpy.mockRestore();
+  });
+
+  test('Rebuild index limits targets to 10', async () => {
+    setup();
+    const addTargetButton = screen.getByRole('button', { name: 'Add Target' });
+
+    await act(async () => {
+      for (let i = 1; i < 10; i++) {
+        fireEvent.click(addTargetButton);
+      }
+    });
+
+    expect(screen.getAllByLabelText(/Target type \d+/)).toHaveLength(10);
+    expect(addTargetButton).toBeDisabled();
   });
 
   test('Reload cron resources', async () => {
@@ -280,9 +339,110 @@ describe('SuperAdminPage', () => {
   });
 
   test('Access denied', async () => {
-    jest.spyOn(medplum, 'isSuperAdmin').mockImplementationOnce(() => false);
+    vi.spyOn(medplum, 'isSuperAdmin').mockImplementationOnce(() => false);
     setup();
     expect(screen.getByText('Forbidden')).toBeInTheDocument();
+  });
+
+  describe('Clear All WebSocket Subscriptions', () => {
+    test('Clears all projects when no project selected', async () => {
+      medplum.router.add('POST', '$clear-all-ws-subs', async () => {
+        return [
+          allOk,
+          {
+            resourceType: 'Parameters',
+            parameter: [
+              {
+                name: 'pubSubKeysDeleted',
+                valueInteger: 1,
+              },
+              {
+                name: 'cacheKeysDeleted',
+                valueInteger: 1,
+              },
+            ],
+          },
+        ];
+      });
+      setup();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Clear All WebSocket Subscriptions' }));
+      });
+
+      expect(screen.getByText(/Are you sure you want to completely clear/)).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      });
+
+      expect(postSpy).toHaveBeenCalledWith('fhir/R4/$clear-all-ws-subs', undefined);
+      expect(await screen.findByText('Done')).toBeInTheDocument();
+    });
+
+    test('Clears specific project when a project is selected', async () => {
+      const projectId = '11111111-1111-1111-1111-111111111111';
+      medplum.router.add('GET', 'Project', async () => {
+        return [
+          allOk,
+          {
+            resourceType: 'Bundle',
+            type: 'searchset',
+            entry: [{ resource: { resourceType: 'Project', id: projectId, name: 'Test Project' } }],
+          } as any,
+        ];
+      });
+      medplum.router.add('POST', '$clear-all-ws-subs', async () => {
+        return [
+          allOk,
+          {
+            resourceType: 'Parameters',
+            parameter: [
+              {
+                name: 'pubSubKeysDeleted',
+                valueInteger: 1,
+              },
+              {
+                name: 'cacheKeysDeleted',
+                valueInteger: 1,
+              },
+            ],
+          },
+        ];
+      });
+      setup();
+
+      // Select a project via the ReferenceInput
+      const input = screen.getByPlaceholderText('All projects');
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'Test' } });
+      });
+      // Advance the debounce timer so the dropdown populates
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: 'ArrowDown', code: 'ArrowDown' });
+      });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Clear All WebSocket Subscriptions' }));
+      });
+
+      expect(screen.getByText(/Are you sure you want to completely clear/)).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      });
+
+      expect(postSpy).toHaveBeenCalledWith('fhir/R4/$clear-all-ws-subs', {
+        resourceType: 'Parameters',
+        parameter: [{ name: 'projectId', valueString: projectId }],
+      });
+    });
   });
 
   describe('ExplainSearchForm', () => {
@@ -363,6 +523,55 @@ describe('SuperAdminPage', () => {
       );
     });
 
+    test('Explain search with total count checkbox', async () => {
+      setup();
+
+      medplum.router.add('POST', '$explain', async () => {
+        return [
+          allOk,
+          {
+            resourceType: 'Parameters',
+            parameter: [
+              { name: 'query', valueString: 'SELECT * FROM observation' },
+              { name: 'parameters', valueString: '[]' },
+              { name: 'explain', valueString: 'Seq Scan on observation' },
+              { name: 'countEstimate', valueInteger: 12345 },
+              { name: 'countAccurate', valueInteger: 12300 },
+            ],
+          },
+        ];
+      });
+
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText('Search *'), {
+          target: { value: 'Observation?code=85354-9' },
+        });
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByLabelText('Total count'));
+      });
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Explain Search' }));
+      });
+
+      expect(postSpy).toHaveBeenCalledWith(
+        'fhir/R4/$explain',
+        expect.objectContaining({
+          count: true,
+          query: 'Observation?code=85354-9',
+          format: 'text',
+        }),
+        undefined,
+        expect.any(Object)
+      );
+
+      expect(await screen.findByText('Counts')).toBeInTheDocument();
+      expect(await screen.findByText('Estimate: 12,345')).toBeInTheDocument();
+      expect(await screen.findByText('Accurate: 12,300')).toBeInTheDocument();
+    });
+
     test('Explain search validation - missing query', async () => {
       setup();
 
@@ -407,7 +616,7 @@ describe('SuperAdminPage', () => {
         });
       });
 
-      const input = screen.getByPlaceholderText('ProjectMembership') as HTMLInputElement;
+      const input = screen.getByPlaceholderText('ProjectMembership');
 
       await act(async () => {
         fireEvent.change(input, {
@@ -417,7 +626,7 @@ describe('SuperAdminPage', () => {
 
       // Wait for the drop down
       await act(async () => {
-        jest.advanceTimersByTime(1000);
+        await vi.advanceTimersByTimeAsync(1000);
       });
 
       // Press the down arrow
@@ -510,9 +719,9 @@ describe('SuperAdminPage', () => {
         });
       });
 
-      const projectInput = screen.getByPlaceholderText('Project') as HTMLInputElement;
-      const practitionerInput = screen.getByPlaceholderText('Practitioner or Patient') as HTMLInputElement;
-      const projectMembershipInput = screen.getByPlaceholderText('ProjectMembership') as HTMLInputElement;
+      const projectInput = screen.getByPlaceholderText('Project');
+      const practitionerInput = screen.getByPlaceholderText('Practitioner or Patient');
+      const projectMembershipInput = screen.getByPlaceholderText('ProjectMembership');
 
       // project input
       await act(async () => {
@@ -522,7 +731,7 @@ describe('SuperAdminPage', () => {
       });
 
       // Wait for the drop down
-      await act(async () => jest.advanceTimersByTime(1000));
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
 
       // Press the down arrow
       await act(async () => {
@@ -542,7 +751,7 @@ describe('SuperAdminPage', () => {
       });
 
       // Wait for the drop down
-      await act(async () => jest.advanceTimersByTime(1000));
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
 
       // Press the down arrow
       await act(async () => {
@@ -595,7 +804,7 @@ describe('SuperAdminPage', () => {
     });
 
     test('ExplainSearchForm access denied for non-super admin', async () => {
-      jest.spyOn(medplum, 'isSuperAdmin').mockImplementationOnce(() => false);
+      vi.spyOn(medplum, 'isSuperAdmin').mockImplementationOnce(() => false);
       setup();
 
       // The ExplainSearchForm should show forbidden when user is not super admin

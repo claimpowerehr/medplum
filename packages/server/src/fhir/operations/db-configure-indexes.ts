@@ -2,86 +2,53 @@
 // SPDX-License-Identifier: Apache-2.0
 import { accepted, badRequest, concatUrls, OperationOutcomeError } from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
-import type { OperationDefinition } from '@medplum/fhirtypes';
-import type { Pool, PoolClient } from 'pg';
 import { escapeIdentifier } from 'pg';
-import { requireSuperAdmin } from '../../admin/super';
 import { getConfig } from '../../config/loader';
-import { DatabaseMode } from '../../database';
+import { requireSuperAdmin } from '../../context';
 import { withLongRunningDatabaseClient } from '../../migrations/migration-utils';
-import { getSystemRepo } from '../repo';
-import { isValidTableName } from '../sql';
+import { getShardSystemRepo } from '../repo';
+import { GLOBAL_SHARD_ID } from '../sharding';
+import type { PgQueryable } from '../sql';
+import { isValidPostgresIdentifier } from '../sql';
+import { makeOperationDefinition } from './definitions';
 import { AsyncJobExecutor } from './utils/asyncjobexecutor';
-import { buildOutputParameters, parseInputParameters } from './utils/parameters';
+import {
+  buildOutputParameters,
+  getShardIdParam,
+  makeOperationDefinitionParameter as param,
+  parseInputParameters,
+} from './utils/parameters';
 
-const operation: OperationDefinition = {
-  resourceType: 'OperationDefinition',
-  name: 'db-configure-indexes',
-  status: 'active',
-  kind: 'operation',
-  code: 'db-configure-indexes',
-  experimental: true,
-  system: true,
-  type: false,
-  instance: false,
-  parameter: [
-    {
-      use: 'in',
-      name: 'tableName',
-      type: 'string',
-      min: 0,
-      max: '*',
-    },
-    {
-      use: 'in',
-      name: 'fastUpdateAction',
-      type: 'string',
-      min: 0,
-      max: '1',
-    },
-    {
-      use: 'in',
-      name: 'fastUpdateValue',
-      type: 'boolean',
-      min: 0,
-      max: '1',
-    },
-    {
-      use: 'in',
-      name: 'ginPendingListLimitAction',
-      type: 'string',
-      min: 0,
-      max: '1',
-    },
-    {
-      use: 'in',
-      name: 'ginPendingListLimitValue',
-      type: 'integer',
-      min: 0,
-      max: '1',
-    },
-    {
-      use: 'out',
-      name: 'action',
-      min: 0,
-      max: '*',
-      part: [
-        { use: 'out', name: 'sql', type: 'string', min: 1, max: '1' },
-        { use: 'out', name: 'durationMs', type: 'integer', min: 0, max: '1' },
-      ],
-    },
-  ],
-};
+const operation = makeOperationDefinition(
+  { scope: 'system' },
+  {
+    name: 'db-configure-indexes',
+    code: 'db-configure-indexes',
+    parameter: [
+      param('in', 'shardId', 'string', 0, '1'),
+      param('in', 'tableName', 'string', 1, '*'),
+      param('in', 'fastUpdateAction', 'string', 0, '1'),
+      param('in', 'fastUpdateValue', 'boolean', 0, '1'),
+      param('in', 'ginPendingListLimitAction', 'string', 0, '1'),
+      param('in', 'ginPendingListLimitValue', 'integer', 0, '1'),
+      param('out', 'action', undefined, 0, '*', [
+        param('out', 'sql', 'string', 1, '1'),
+        param('out', 'durationMs', 'integer', 0, '1'),
+      ]),
+    ],
+  }
+);
 
 type InputParameters = {
-  tableName?: string[];
+  shardId?: string;
+  tableName: string[];
   fastUpdateAction?: 'set' | 'reset';
   fastUpdateValue?: boolean;
   ginPendingListLimitAction?: 'set' | 'reset';
   ginPendingListLimitValue?: number;
 };
 
-type OutputAction = {
+export type OutputAction = {
   sql: string;
   durationMs?: number;
 };
@@ -93,17 +60,17 @@ export async function dbConfigureIndexesHandler(req: FhirRequest): Promise<FhirR
   }
 
   const params = parseInputParameters<InputParameters>(operation, req);
+  const shardId = getShardIdParam(params);
   const config: GinIndexConfig = {};
 
-  let tableNames: string[];
-  if (params.tableName && params.tableName.length > 0) {
-    for (const table of params.tableName) {
-      if (!isValidTableName(table)) {
-        throw new OperationOutcomeError(badRequest('Invalid tableName'));
-      }
+  for (const table of params.tableName) {
+    if (!isValidPostgresIdentifier(table)) {
+      throw new OperationOutcomeError(badRequest('Invalid tableName'));
     }
-    tableNames = params.tableName;
-  } else {
+  }
+  const tableNames = params.tableName;
+
+  if (tableNames.length === 0) {
     throw new OperationOutcomeError(badRequest('tableName must be specified'));
   }
 
@@ -131,22 +98,19 @@ export async function dbConfigureIndexesHandler(req: FhirRequest): Promise<FhirR
     );
   }
 
-  const systemRepo = getSystemRepo();
+  // The AsyncJob stays on the global shard so the job status endpoint can find it; only the index work targets shardId
+  const systemRepo = getShardSystemRepo(GLOBAL_SHARD_ID);
   const { baseUrl } = getConfig();
   const exec = new AsyncJobExecutor(systemRepo);
   await exec.init(concatUrls(baseUrl, 'fhir/R4' + req.url));
   exec.start(async () => {
     const action: OutputAction[] = [];
-    await withLongRunningDatabaseClient(async (client) => {
-      await configureGinIndexes(client, action, tableNames, config);
-
-      // Vacuum if the fastupdate is disabled to flush GIN pending lists
-      if (config.fastUpdate === false) {
-        for (const tableName of tableNames) {
-          await vacuumTable(client, action, tableName);
-        }
-      }
-    }, DatabaseMode.WRITER);
+    await withLongRunningDatabaseClient(
+      async (client) => {
+        await configureGinIndexes(client, action, tableNames, config);
+      },
+      { shardId }
+    );
     return buildOutputParameters(operation, { action });
   });
   return [accepted(exec.getContentLocation(baseUrl))];
@@ -157,8 +121,8 @@ type GinIndexConfig = {
   ginPendingListLimit?: 'reset' | number;
 };
 
-async function configureGinIndexes(
-  client: PoolClient | Pool,
+export async function configureGinIndexes(
+  client: PgQueryable,
   actions: OutputAction[],
   tableNames: string[],
   config: GinIndexConfig
@@ -245,9 +209,17 @@ async function configureGinIndexes(
       actions.push({ sql: action.setSql });
     }
   }
+
+  // Vacuum if the fastupdate is disabled to flush GIN pending lists
+  if (config.fastUpdate === false) {
+    // intentionally vacuum serially to avoid overloading the database
+    for (const tableName of tableNames) {
+      await vacuumTable(client, actions, tableName);
+    }
+  }
 }
 
-async function vacuumTable(client: PoolClient | Pool, actions: OutputAction[], tableName: string): Promise<void> {
+async function vacuumTable(client: PgQueryable, actions: OutputAction[], tableName: string): Promise<void> {
   const sql = `VACUUM ${escapeIdentifier(tableName)}`;
   const startTime = Date.now();
   await client.query(sql);

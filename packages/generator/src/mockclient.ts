@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
+import { EMPTY } from '@medplum/core';
 import { readJson } from '@medplum/definitions';
 import type { BundleEntry, Resource, SearchParameter, StructureDefinition } from '@medplum/fhirtypes';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -69,6 +70,8 @@ const searchParams = [
   'Observation-value-quantity',
   'Observation-value-string',
   'Encounter-length',
+  'HealthcareService-location',
+  'HealthcareService-name',
   'Communication-encounter',
   'Communication-part-of',
   'Media-encounter',
@@ -76,6 +79,9 @@ const searchParams = [
   'Questionnaire-url',
   'ActivityDefinition-name',
   'Schedule-identifier',
+  'Schedule-active',
+  'Schedule-actor',
+  'Schedule-service-type',
   'Task-identifier',
   'Slot-schedule',
   'Slot-start',
@@ -104,8 +110,8 @@ export function main(): void {
     // such as https://hl7.org/fhir/us/core/STU5.0.1/package.tgz which is linked to
     // from https://hl7.org/fhir/us/core/STU5.0.1/downloads.html
     buildUSCoreStructureDefinitions('/absolute/path/to/expanded/package-file', [
-      resolve(__dirname, '../../mock/src/mocks/uscore/uscore-v5.0.1-structuredefinitions.json'),
-      resolve(__dirname, '../../definitions/dist/fhir/r4/testing/uscore-v5.0.1-structuredefinitions.json'),
+      resolve(import.meta.dirname, '../../mock/src/mocks/uscore/uscore-v5.0.1-structuredefinitions.json'),
+      resolve(import.meta.dirname, '../../definitions/dist/fhir/r4/testing/uscore-v5.0.1-structuredefinitions.json'),
     ]);
   }
 }
@@ -115,7 +121,7 @@ function writeStructureDefinitions(): void {
   addStructureDefinitions('fhir/r4/profiles-resources.json', output);
   addStructureDefinitions('fhir/r4/profiles-medplum.json', output);
   writeFileSync(
-    resolve(__dirname, '../../mock/src/mocks/structuredefinitions.json'),
+    resolve(import.meta.dirname, '../../mock/src/mocks/structuredefinitions.json'),
     JSON.stringify(output, keyReplacer, 2),
     'utf8'
   );
@@ -134,12 +140,7 @@ function addStructureDefinitions(fileName: string, output: StructureDefinition[]
 
 function removeBaseFromElements(sd: StructureDefinition): void {
   for (const element of sd.snapshot?.element ?? []) {
-    if (
-      element.base &&
-      element.path === element.base.path &&
-      element.min === element.base.min &&
-      element.max === element.base.max
-    ) {
+    if (element.path === element.base?.path && element.min === element.base.min && element.max === element.base.max) {
       element.base = undefined;
     }
   }
@@ -160,7 +161,7 @@ function writeSearchParameters(): void {
     }
   }
   writeFileSync(
-    resolve(__dirname, '../../mock/src/mocks/searchparameters.json'),
+    resolve(import.meta.dirname, '../../mock/src/mocks/searchparameters.json'),
     JSON.stringify(output, keyReplacer, 2),
     'utf8'
   );
@@ -182,10 +183,8 @@ function cleanStructureDefinition(sd: StructureDefinition): void {
   sd.text = undefined;
   sd.differential = undefined;
   sd.mapping = undefined;
-  if (sd?.snapshot?.element) {
-    for (const element of sd.snapshot.element) {
-      element.mapping = undefined;
-    }
+  for (const element of sd.snapshot?.element ?? EMPTY) {
+    element.mapping = undefined;
   }
 }
 

@@ -55,7 +55,7 @@ Did you learn how to do something using Medplum but it wasn't obvious on first t
 Our documentation is hosted on [medplum.com/docs](/docs), but it is built from [Markdown](https://www.markdownguide.org/)
 files that live in our [Github repository](https://github.com/medplum/medplum/tree/main/packages/docs/docs).
 
-For relatively small changes, you can edit files directly from your web browser on [github.dev](https://github.dev/medplum/medplum/blob/main/packages/docs/docs/home.md)
+For relatively small changes, you can edit files directly from your web browser on [github.dev](https://github.dev/medplum/medplum/blob/main/packages/docs/docs/home)
 without needing to clone the repository.
 
 ### Fixing a bug or implementing a new feature
@@ -63,12 +63,19 @@ without needing to clone the repository.
 If you find a bug on Medplum and open a GitHub Pull Request that fixes it, we'll review it as soon as possible.
 
 Before starting implementation of a new feature, open an issue first to discuss your plans and to ensure it fits into
-our roadmap and plans for the app. If for some reason we don't accept your PR, you're welcome to [fork our repository](https://github.com/medplum/medplum/fork)
-and implement it in your own version.
+our roadmap and plans for the app.
+
+If you're not yet an established contributor, your pull request needs to be linked to an issue labeled `open-to-community`
+(for example with a "Fixes #123" or "Closes #123" reference, or via the GitHub "Development" panel) -- this shows
+we've explicitly invited a community PR for that work. A maintainer can add this label to an existing issue, including
+one you just opened, on request. Pull requests that aren't linked to a qualifying issue are closed automatically;
+just reopen it once it's linked, or open the issue first if one doesn't exist yet. A maintainer can also approve
+a pull request directly by adding the `vouched` label to it; labeled pull requests aren't closed automatically.
+Medplum team members and established community contributors aren't subject to this requirement.
 
 **Ready to get started writing code?** First things first, you need to [clone the Medplum repository](./contributing/local-dev-setup).
 
-:::note Legal Note
+:::note[Legal Note]
 
 By submitting content to this project, you agree to adopt the [Developer Certificate of Origin (DCO)](https://developercertificate.org/) for your contributions.
 

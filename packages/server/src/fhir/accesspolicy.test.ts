@@ -13,9 +13,14 @@ import {
 import type {
   AccessPolicy,
   AccessPolicyResource,
+  AuditEvent,
   Binary,
+  Bot,
   ClientApplication,
+  Communication,
   Condition,
+  Cron,
+  Device,
   Login,
   Observation,
   Organization,
@@ -26,6 +31,7 @@ import type {
   Quantity,
   Questionnaire,
   ServiceRequest,
+  SmartAppLaunch,
   StructureDefinition,
   Subscription,
   Task,
@@ -37,13 +43,26 @@ import { inviteUser } from '../admin/invite';
 import { initAppServices, shutdownApp } from '../app';
 import { registerNew } from '../auth/register';
 import { loadTestConfig } from '../config/loader';
+import { globalLogger } from '../logger';
+import { tryLogin } from '../oauth/utils';
 import { addTestUser, createTestProject, withTestContext } from '../test.setup';
-import { buildAccessPolicy, getRepoForLogin } from './accesspolicy';
-import { getSystemRepo, Repository } from './repo';
+import { buildAccessPolicy, getRepoForLogin, getRepoForProject, reconcileDefaultAccessPolicy } from './accesspolicy';
+import type { SystemRepository } from './repo';
+import { getGlobalSystemRepo, getProjectSystemRepo, Repository } from './repo';
+import type { RepositoryContext } from './repository/repository-context';
+import { PLACEHOLDER_SHARD_ID } from './sharding';
+
+function getRepository(repoContext: Partial<RepositoryContext>): Repository {
+  return new Repository({
+    ...repoContext,
+    author: repoContext.author ?? { reference: 'Practitioner/123' },
+    routing: repoContext.routing ?? { kind: 'project-shard', shardId: PLACEHOLDER_SHARD_ID },
+  });
+}
 
 describe('AccessPolicy', () => {
   let testProject: WithId<Project>;
-  let systemRepo: Repository;
+  let systemRepo: SystemRepository;
 
   beforeAll(async () => {
     const config = await loadTestConfig();
@@ -52,7 +71,7 @@ describe('AccessPolicy', () => {
 
   beforeEach(async () => {
     testProject = (await createTestProject()).project;
-    systemRepo = getSystemRepo();
+    systemRepo = await getProjectSystemRepo(testProject);
   });
 
   afterAll(async () => {
@@ -73,10 +92,7 @@ describe('AccessPolicy', () => {
         resourceType: 'AccessPolicy',
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -90,10 +106,7 @@ describe('AccessPolicy', () => {
         resourceType: 'AccessPolicy',
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -119,10 +132,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -156,10 +166,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -193,10 +200,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -223,10 +227,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -253,11 +254,8 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
+      const repo = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy,
       });
 
@@ -267,13 +265,11 @@ describe('AccessPolicy', () => {
         birthDate: '1970-01-01',
       });
       expect(patient.meta?.account?.reference).toStrictEqual('Organization/' + orgId);
-      expect(patient.meta?.accounts).toHaveLength(1);
-      expect(patient.meta?.accounts).toContainEqual({ reference: 'Organization/' + orgId });
+      expect(patient.meta?.accounts).toContainExactly([{ reference: 'Organization/' + orgId }]);
 
       const readPatient = await repo.readResource('Patient', patient.id);
       expect(readPatient.meta?.account?.reference).toStrictEqual('Organization/' + orgId);
-      expect(readPatient.meta?.accounts).toHaveLength(1);
-      expect(readPatient.meta?.accounts).toContainEqual({ reference: 'Organization/' + orgId });
+      expect(readPatient.meta?.accounts).toContainExactly([{ reference: 'Organization/' + orgId }]);
     }));
 
   test('Access policy blocks account override', () =>
@@ -300,11 +296,8 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
+      const repo = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy,
       });
 
@@ -319,13 +312,11 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient.meta?.account?.reference).toStrictEqual('Organization/' + orgId);
-      expect(patient.meta?.accounts).toHaveLength(1);
-      expect(patient.meta?.accounts).toContainEqual({ reference: 'Organization/' + orgId });
+      expect(patient.meta?.accounts).toContainExactly([{ reference: 'Organization/' + orgId }]);
 
       const readPatient = await repo.readResource('Patient', patient.id);
       expect(readPatient.meta?.account?.reference).toStrictEqual('Organization/' + orgId);
-      expect(readPatient.meta?.accounts).toHaveLength(1);
-      expect(readPatient.meta?.accounts).toContainEqual({ reference: 'Organization/' + orgId });
+      expect(readPatient.meta?.accounts).toContainExactly([{ reference: 'Organization/' + orgId }]);
     }));
 
   test.each<'resource.compartment' | 'resource.criteria'>(['resource.compartment', 'resource.criteria'])(
@@ -353,12 +344,9 @@ describe('AccessPolicy', () => {
           binaryResource.criteria = 'Binary?_compartment=' + orgRef;
         }
 
-        const repo = new Repository({
+        const repo = getRepository({
           extendedMode: true,
           accessPolicy,
-          author: {
-            reference: 'Practitioner/1',
-          },
         });
 
         const binary = await repo.createResource<Binary>({
@@ -367,17 +355,13 @@ describe('AccessPolicy', () => {
           data: encodeBase64('test'),
         });
         expect(binary.meta?.account?.reference).toStrictEqual(orgRef);
-        expect(binary.meta?.accounts).toContainEqual({ reference: orgRef });
-        expect(binary.meta?.accounts).toHaveLength(1);
-        expect(binary.meta?.compartment).toContainEqual({ reference: orgRef });
-        expect(binary.meta?.compartment).toHaveLength(1);
+        expect(binary.meta?.accounts).toContainExactly([{ reference: orgRef }]);
+        expect(binary.meta?.compartment).toContainExactly([{ reference: orgRef }]);
 
         const readBinary = await repo.readResource('Binary', binary.id);
         expect(readBinary.meta?.account?.reference).toStrictEqual(orgRef);
-        expect(readBinary.meta?.accounts).toContainEqual({ reference: orgRef });
-        expect(readBinary.meta?.accounts).toHaveLength(1);
-        expect(readBinary.meta?.compartment).toContainEqual({ reference: orgRef });
-        expect(readBinary.meta?.compartment).toHaveLength(1);
+        expect(readBinary.meta?.accounts).toContainExactly([{ reference: orgRef }]);
+        expect(readBinary.meta?.compartment).toContainExactly([{ reference: orgRef }]);
       })
   );
 
@@ -405,12 +389,9 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
+      const repo = getRepository({
         extendedMode: true,
         accessPolicy,
-        author: {
-          reference: 'Practitioner/1',
-        },
       });
 
       const observation = await repo.createResource<Observation>({
@@ -420,24 +401,17 @@ describe('AccessPolicy', () => {
         valueCodeableConcept: { text: 'Hazel' },
       });
       expect(observation.meta?.account?.reference).toStrictEqual('Organization/' + overrideId);
-      expect(observation.meta?.accounts).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(observation.meta?.accounts).toHaveLength(1);
-      expect(observation.meta?.compartment).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(observation.meta?.compartment).toHaveLength(1);
+      expect(observation.meta?.accounts).toContainExactly([{ reference: 'Organization/' + overrideId }]);
+      expect(observation.meta?.compartment).toContainExactly([{ reference: 'Organization/' + overrideId }]);
 
       const readObservation = await repo.readResource('Observation', observation.id);
       expect(readObservation.meta?.account?.reference).toStrictEqual('Organization/' + overrideId);
-      expect(readObservation.meta?.accounts).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(readObservation.meta?.accounts).toHaveLength(1);
-      expect(readObservation.meta?.compartment).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(readObservation.meta?.compartment).toHaveLength(1);
+      expect(readObservation.meta?.accounts).toContainExactly([{ reference: 'Organization/' + overrideId }]);
+      expect(readObservation.meta?.compartment).toContainExactly([{ reference: 'Organization/' + overrideId }]);
 
-      const adminRepo = new Repository({
+      const adminRepo = getRepository({
         extendedMode: true,
         projectAdmin: true,
-        author: {
-          reference: 'Practitioner/0',
-        },
       });
       const orgReference = { reference: 'Organization/' + randomUUID() };
       const patient = await adminRepo.createResource<Patient>({
@@ -450,23 +424,24 @@ describe('AccessPolicy', () => {
         subject: patientRef,
       });
       expect(observation2.meta?.account?.reference).toStrictEqual('Organization/' + overrideId);
-      expect(observation2.meta?.accounts).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(observation2.meta?.accounts).toContainEqual(orgReference);
-      expect(observation2.meta?.accounts).toHaveLength(2);
-      expect(observation2.meta?.compartment).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(observation2.meta?.compartment).toContainEqual(patientRef);
-      expect(observation2.meta?.compartment).toContainEqual(orgReference);
-      expect(observation2.meta?.compartment).toHaveLength(3);
+      expect(observation2.meta?.accounts).toContainExactly([{ reference: 'Organization/' + overrideId }, orgReference]);
+      expect(observation2.meta?.compartment).toContainExactly([
+        { reference: 'Organization/' + overrideId },
+        patientRef,
+        orgReference,
+      ]);
 
       const readObservation2 = await repo.readResource('Observation', observation2.id);
       expect(readObservation2.meta?.account?.reference).toStrictEqual('Organization/' + overrideId);
-      expect(readObservation2.meta?.accounts).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(readObservation2.meta?.accounts).toContainEqual(orgReference);
-      expect(readObservation2.meta?.accounts).toHaveLength(2);
-      expect(readObservation2.meta?.compartment).toContainEqual({ reference: 'Organization/' + overrideId });
-      expect(readObservation2.meta?.compartment).toContainEqual(patientRef);
-      expect(readObservation2.meta?.compartment).toContainEqual(orgReference);
-      expect(readObservation2.meta?.compartment).toHaveLength(3);
+      expect(readObservation2.meta?.accounts).toContainExactly([
+        { reference: 'Organization/' + overrideId },
+        orgReference,
+      ]);
+      expect(readObservation2.meta?.compartment).toContainExactly([
+        { reference: 'Organization/' + overrideId },
+        patientRef,
+        orgReference,
+      ]);
     }));
 
   test('Access policy restrict compartment', () =>
@@ -504,19 +479,13 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo1 = new Repository({
+      const repo1 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy: accessPolicy1,
       });
 
-      const repo2 = new Repository({
+      const repo2 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy: accessPolicy2,
       });
 
@@ -539,13 +508,11 @@ describe('AccessPolicy', () => {
         birthDate: '1970-01-01',
       });
       expect(patient2.meta?.account?.reference).toStrictEqual('Organization/' + org2);
-      expect(patient2.meta?.accounts).toHaveLength(1);
-      expect(patient2.meta?.accounts).toContainEqual({ reference: 'Organization/' + org2 });
+      expect(patient2.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org2 }]);
 
       const readPatient2 = await repo2.readResource('Patient', patient2.id);
       expect(readPatient2.meta?.account?.reference).toStrictEqual('Organization/' + org2);
-      expect(readPatient2.meta?.accounts).toHaveLength(1);
-      expect(readPatient2.meta?.accounts).toContainEqual({ reference: 'Organization/' + org2 });
+      expect(readPatient2.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org2 }]);
 
       await expect(repo2.readResource('Patient', patient1.id)).rejects.toThrow('Not found');
       await expect(repo1.readResource('Patient', patient2.id)).rejects.toThrow('Not found');
@@ -583,19 +550,13 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo1 = new Repository({
+      const repo1 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy: accessPolicy1,
       });
 
-      const repo2 = new Repository({
+      const repo2 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/456',
-        },
         accessPolicy: accessPolicy2,
       });
 
@@ -609,8 +570,7 @@ describe('AccessPolicy', () => {
 
       patient = await repo2.updateResource(patient);
       expect(patient.meta?.account?.reference).toStrictEqual('Organization/' + org1);
-      expect(patient.meta?.accounts).toHaveLength(1);
-      expect(patient.meta?.accounts).toContainEqual({ reference: 'Organization/' + org1 });
+      expect(patient.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org1 }]);
     }));
 
   test('Access policy restrict criteria', () =>
@@ -644,19 +604,13 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo1 = new Repository({
+      const repo1 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy: accessPolicy1,
       });
 
-      const repo2 = new Repository({
+      const repo2 = getRepository({
         extendedMode: true,
-        author: {
-          reference: 'Practitioner/123',
-        },
         accessPolicy: accessPolicy2,
       });
 
@@ -666,13 +620,11 @@ describe('AccessPolicy', () => {
         birthDate: '1970-01-01',
       });
       expect(patient1.meta?.account?.reference).toStrictEqual('Organization/' + org1);
-      expect(patient1.meta?.accounts).toHaveLength(1);
-      expect(patient1.meta?.accounts).toContainEqual({ reference: 'Organization/' + org1 });
+      expect(patient1.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org1 }]);
 
       const readPatient1 = await repo1.readResource('Patient', patient1.id);
       expect(readPatient1.meta?.account?.reference).toStrictEqual('Organization/' + org1);
-      expect(readPatient1.meta?.accounts).toHaveLength(1);
-      expect(readPatient1.meta?.accounts).toContainEqual({ reference: 'Organization/' + org1 });
+      expect(readPatient1.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org1 }]);
 
       const patient2 = await repo2.createResource<Patient>({
         resourceType: 'Patient',
@@ -680,16 +632,29 @@ describe('AccessPolicy', () => {
         birthDate: '1970-01-01',
       });
       expect(patient2.meta?.account?.reference).toStrictEqual('Organization/' + org2);
-      expect(patient2.meta?.accounts).toHaveLength(1);
-      expect(patient2.meta?.accounts).toContainEqual({ reference: 'Organization/' + org2 });
+      expect(patient2.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org2 }]);
 
       const readPatient2 = await repo2.readResource('Patient', patient2.id);
       expect(readPatient2.meta?.account?.reference).toStrictEqual('Organization/' + org2);
-      expect(readPatient2.meta?.accounts).toHaveLength(1);
-      expect(readPatient2.meta?.accounts).toContainEqual({ reference: 'Organization/' + org2 });
+      expect(readPatient2.meta?.accounts).toContainExactly([{ reference: 'Organization/' + org2 }]);
 
       await expect(repo2.readResource('Patient', patient1.id)).rejects.toThrow('Not found');
       await expect(repo1.readResource('Patient', patient2.id)).rejects.toThrow('Not found');
+    }));
+
+  test('Access policy in another project', () =>
+    withTestContext(async () => {
+      const { accessPolicy } = await createTestProject({
+        withClient: true,
+        accessPolicy: { resource: [{ resourceType: 'Patient' }] },
+      });
+      await expect(
+        createTestProject({
+          withClient: true,
+          withRepo: true,
+          membership: { accessPolicy: createReference(accessPolicy) },
+        })
+      ).rejects.toThrow('Invalid access policy configuration');
     }));
 
   test('Multiple entries per resource type', () =>
@@ -809,8 +774,7 @@ describe('AccessPolicy', () => {
       // The Patient should have the account value set
       const patientCheck = await systemRepo.readResource('Patient', patient.id);
       expect(patientCheck.meta?.account?.reference).toStrictEqual(account);
-      expect(patientCheck.meta?.accounts).toHaveLength(1);
-      expect(patientCheck.meta?.accounts).toContainEqual({ reference: account });
+      expect(patientCheck.meta?.accounts).toContainExactly([{ reference: account }]);
 
       // Create an Observation using the ClientApplication
       const observation = await clientRepo.createResource<Observation>({
@@ -827,8 +791,7 @@ describe('AccessPolicy', () => {
       // The Observation should have the account value set
       const observationCheck = await systemRepo.readResource('Observation', observation.id);
       expect(observationCheck.meta?.account?.reference).toStrictEqual(account);
-      expect(observationCheck.meta?.accounts).toHaveLength(1);
-      expect(observationCheck.meta?.accounts).toContainEqual({ reference: account });
+      expect(observationCheck.meta?.accounts).toContainExactly([{ reference: account }]);
 
       // Create a Patient outside of the account
       const patient2 = await systemRepo.createResource<Patient>({
@@ -855,6 +818,69 @@ describe('AccessPolicy', () => {
 
       // The ClientApplication should not be able to access it
       await expect(clientRepo.readResource<Observation>('Observation', observation2.id)).rejects.toThrow('Not found');
+    }));
+
+  test('Uses current request remoteAddress instead of stale login.remoteAddress for AuditEvents', () =>
+    withTestContext(async () => {
+      const config = await loadTestConfig();
+      config.logAuditEvents = true;
+      const writeSpy = vi.spyOn(globalLogger, 'write' as any).mockImplementation(() => undefined);
+
+      try {
+        const client = await systemRepo.createResource<ClientApplication>({
+          resourceType: 'ClientApplication',
+          secret: 'foo',
+          redirectUris: ['https://example.com/'],
+        });
+
+        const membership = await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          project: { reference: 'Project/' + testProject.id },
+          profile: createReference(client),
+          user: createReference(client),
+        });
+
+        const clientRepo = await getRepoForLogin(
+          {
+            login: {
+              resourceType: 'Login',
+              user: createReference(client),
+              authMethod: 'client',
+              authTime: new Date().toISOString(),
+              remoteAddress: '10.0.0.1',
+            },
+            membership,
+            project: testProject,
+            userConfig: {} as UserConfiguration,
+          },
+          true,
+          '203.0.113.5'
+        );
+
+        await clientRepo.createResource<Patient>({
+          resourceType: 'Patient',
+          name: [{ given: ['Al'], family: 'Bundy' }],
+        });
+
+        const loggedCreateCall = writeSpy.mock.calls.find((call: unknown[]) => {
+          try {
+            const parsed = JSON.parse(call[0] as string);
+            return (
+              parsed.resourceType === 'AuditEvent' &&
+              parsed.subtype?.[0]?.code === 'create' &&
+              parsed.entity?.[0]?.what?.reference?.startsWith('Patient/')
+            );
+          } catch {
+            return false;
+          }
+        });
+        expect(loggedCreateCall).toBeDefined();
+        const auditEvent = JSON.parse((loggedCreateCall as unknown[])[0] as string) as AuditEvent;
+        expect(auditEvent.agent?.[0]?.network?.address).toStrictEqual('203.0.113.5');
+      } finally {
+        config.logAuditEvents = false;
+        writeSpy.mockRestore();
+      }
     }));
 
   test('ClientApplication with access policy', () =>
@@ -942,10 +968,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -987,10 +1010,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -1030,10 +1050,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1058,10 +1075,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1098,10 +1112,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1164,10 +1175,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1217,8 +1225,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: { reference: 'Practitioner/123' },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1278,6 +1285,84 @@ describe('AccessPolicy', () => {
       });
       expect(historyBundle.entry?.[0]?.resource?.name).toBeUndefined();
     }));
+
+  test('Hidden fields on patch', () =>
+    withTestContext(async () => {
+      const { repo: repo2, project } = await createTestProject({
+        withRepo: true,
+        // AccessPolicy that hides Patient name
+        accessPolicy: {
+          resourceType: 'AccessPolicy',
+          resource: [
+            {
+              resourceType: 'Patient',
+              hiddenFields: ['name'],
+            },
+          ],
+        },
+      });
+
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: project.id },
+        name: [{ given: ['Alice'], family: 'Smith' }],
+        birthDate: '1970-01-01',
+      });
+
+      // Empty patch returns the resource as it would be read
+      const unmodified = await repo2.patchResource<Patient>('Patient', patient.id, { resourceType: 'Parameters' });
+      expect(unmodified.birthDate).toBe('1970-01-01');
+      expect(unmodified.name).toBeUndefined();
+
+      // Patch operations cannot observe hidden fields
+      try {
+        await repo2.patchResource('Patient', patient.id, [{ op: 'test', path: '/name/0/family', value: 'x' }]);
+        throw new Error('Should not be able to test hidden field');
+      } catch (err) {
+        expect(normalizeErrorString(err)).toContain('Test failed');
+        expect(normalizeErrorString(err)).not.toContain('Smith');
+      }
+      await expect(
+        repo2.patchResource('Patient', patient.id, [{ op: 'copy', from: '/name/0/family', path: '/language' }])
+      ).rejects.toThrow();
+
+      // Hidden fields are preserved by a successful patch
+      const patched = await repo2.patchResource<Patient>('Patient', patient.id, [
+        { op: 'replace', path: '/birthDate', value: '1970-01-02' },
+      ]);
+      expect(patched.birthDate).toBe('1970-01-02');
+      expect(patched.name).toBeUndefined();
+      expect(await systemRepo.readResource<Patient>('Patient', patient.id)).toMatchObject({
+        name: [{ given: ['Alice'], family: 'Smith' }],
+        birthDate: '1970-01-02',
+      });
+    }));
+
+  test.each<[string, AccessPolicyResource[]]>([
+    ['no access', [{ resourceType: 'Observation' }]],
+    ['readonly access', [{ resourceType: 'Patient', readonly: true }]],
+    ['update without read access', [{ resourceType: 'Patient', interaction: ['update'] }]],
+  ])('Patch requires read and update access (%s)', (_, resource) =>
+    withTestContext(async () => {
+      const { repo: repo2, project } = await createTestProject({
+        withRepo: true,
+        accessPolicy: { resourceType: 'AccessPolicy', resource },
+      });
+
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: project.id },
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      await expect(repo2.patchResource('Patient', patient.id, { resourceType: 'Parameters' })).rejects.toThrow(
+        'Forbidden'
+      );
+      await expect(
+        repo2.patchResource('Patient', patient.id, [{ op: 'test', path: '/name/0/family', value: 'x' }])
+      ).rejects.toThrow('Forbidden');
+    })
+  );
 
   test('Nested hidden fields on read', () =>
     withTestContext(async () => {
@@ -1351,8 +1436,7 @@ describe('AccessPolicy', () => {
         resource: [{ resourceType: 'Patient', hiddenFields: ['name.family'] }],
       };
 
-      const repo2 = new Repository({
-        author: { reference: 'Practitioner/123' },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -1399,7 +1483,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({ author: { reference: 'Practitioner/123' }, accessPolicy });
+      const repo2 = getRepository({ accessPolicy });
 
       const readResource1 = await repo2.readResource<Observation>('Observation', obs1.id);
       expect(readResource1).toMatchObject({
@@ -1517,7 +1601,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({ author: { reference: 'Practitioner/123' }, accessPolicy });
+      const repo2 = getRepository({ accessPolicy });
 
       const readResource1 = await repo2.readResource<Observation>('Observation', obsQuantity.id);
       expect(readResource1).toMatchObject({
@@ -1536,6 +1620,51 @@ describe('AccessPolicy', () => {
       });
       expect(readResource2.valueQuantity).toBeUndefined();
       expect(readResource2.valueString).toBeDefined();
+    }));
+
+  test('Hidden meta field', () =>
+    withTestContext(async () => {
+      const { repo: repo2, project } = await createTestProject({
+        withRepo: true,
+        accessPolicy: {
+          resourceType: 'AccessPolicy',
+          resource: [
+            {
+              resourceType: 'Patient',
+              hiddenFields: ['meta'],
+            },
+          ],
+        },
+      });
+
+      const patient = await systemRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        meta: { project: project.id },
+        name: [{ given: ['Alice'], family: 'Smith' }],
+        birthDate: '1970-01-01',
+      });
+
+      const readResource = await repo2.readResource<Patient>('Patient', patient.id);
+      expect(readResource).toMatchObject({
+        resourceType: 'Patient',
+        birthDate: '1970-01-01',
+      });
+      expect(readResource.meta).toBeUndefined();
+
+      const historyBundle = await repo2.readHistory<Patient>('Patient', patient.id);
+      expect(historyBundle).toMatchObject({
+        resourceType: 'Bundle',
+        type: 'history',
+        entry: [
+          {
+            resource: {
+              resourceType: 'Patient',
+              birthDate: '1970-01-01',
+            },
+          },
+        ],
+      });
+      expect(historyBundle.entry?.[0]?.resource?.meta).toBeUndefined();
     }));
 
   test('Identifier criteria', () =>
@@ -1591,10 +1720,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo = getRepository({
         accessPolicy,
       });
 
@@ -1641,10 +1767,7 @@ describe('AccessPolicy', () => {
         ],
       };
 
-      const repo2 = new Repository({
-        author: {
-          reference: 'Practitioner/123',
-        },
+      const repo2 = getRepository({
         accessPolicy,
       });
 
@@ -1672,8 +1795,7 @@ describe('AccessPolicy', () => {
 
   test('Compound parameterized access policy', () =>
     withTestContext(async () => {
-      const adminRepo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const adminRepo = getRepository({
         projects: [testProject],
         strictMode: true,
         extendedMode: true,
@@ -1727,8 +1849,7 @@ describe('AccessPolicy', () => {
 
   test('String parameters', () =>
     withTestContext(async () => {
-      const adminRepo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const adminRepo = getRepository({
         projects: [testProject],
         strictMode: true,
         extendedMode: true,
@@ -1776,8 +1897,7 @@ describe('AccessPolicy', () => {
     withTestContext(async () => {
       const project = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test Project' });
 
-      const adminRepo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const adminRepo = getRepository({
         projects: [project],
         strictMode: true,
         extendedMode: true,
@@ -1847,13 +1967,119 @@ describe('AccessPolicy', () => {
 
       // Search (Project-scoped) Users - added to synthetic AccessPolicy
       const check4 = await repo2.searchResources<User>({ resourceType: 'User' });
-      expect(check4).toHaveLength(2);
-      expect(check4.map((u) => u.id)).toStrictEqual(
-        expect.arrayContaining([inviteResult.user.id, adminInviteResult.user.id])
-      );
+      expect(check4.map((u) => u.id)).toContainExactly([inviteResult.user.id, adminInviteResult.user.id]);
 
       // Read Task - not permitted by AccessPolicy
       await expect(repo2.readResource<Task>('Task', task.id)).rejects.toThrow('Forbidden');
+    }));
+
+  test.each([
+    [false, 'explicit'],
+    [false, 'wildcard'],
+    [false, 'unassigned'],
+    [true, 'explicit'],
+    [true, 'wildcard'],
+    [true, 'unassigned'],
+  ] as const)('AccessPolicy management with admin=%s and %s policy', (admin, grant) =>
+    withTestContext(async () => {
+      const policy = await systemRepo.createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        meta: { project: testProject.id },
+        resource: [{ resourceType: grant === 'explicit' ? 'AccessPolicy' : '*' }],
+      });
+      const membership = await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: { reference: 'User/' + randomUUID() },
+        project: createReference(testProject),
+        profile: { reference: 'Practitioner/' + randomUUID() },
+        admin,
+        accessPolicy: grant === 'unassigned' ? undefined : createReference(policy),
+      });
+      const repo = await getRepoForLogin({
+        login: { resourceType: 'Login' } as Login,
+        membership,
+        project: testProject,
+        userConfig: {} as UserConfiguration,
+      });
+      const broadened: AccessPolicy = { ...policy, resource: [{ resourceType: '*' }] };
+
+      await expect(repo.readResource('AccessPolicy', policy.id)).resolves.toBeDefined();
+      await expect(repo.searchResources<AccessPolicy>({ resourceType: 'AccessPolicy' })).resolves.toMatchObject([
+        { id: policy.id },
+      ]);
+
+      if (admin) {
+        await expect(repo.updateResource(broadened)).resolves.toMatchObject({ resource: [{ resourceType: '*' }] });
+        const created = await repo.createResource<AccessPolicy>({ resourceType: 'AccessPolicy' });
+        await repo.deleteResource('AccessPolicy', created.id);
+      } else {
+        await expect(repo.updateResource(broadened)).rejects.toThrow('Forbidden');
+        await expect(
+          repo.patchResource('AccessPolicy', policy.id, [
+            { op: 'replace', path: '/resource', value: [{ resourceType: '*' }] },
+          ])
+        ).rejects.toThrow('Forbidden');
+        await expect(repo.createResource<AccessPolicy>({ resourceType: 'AccessPolicy' })).rejects.toThrow('Forbidden');
+        await expect(repo.deleteResource('AccessPolicy', policy.id)).rejects.toThrow('Forbidden');
+        expect((await systemRepo.readResource('AccessPolicy', policy.id)).meta?.versionId).toBe(policy.meta?.versionId);
+      }
+    })
+  );
+
+  test('Non-admin policy reads preserve wildcard restrictions', () =>
+    withTestContext(async () => {
+      const { project, repo, accessPolicy } = await createTestProject({
+        withRepo: true,
+        membership: { admin: false },
+        accessPolicy: {
+          resource: [{ resourceType: '*', criteria: '*?name=Allowed', interaction: ['read', 'search', 'update'] }],
+        },
+      });
+      const projectRepo = await getProjectSystemRepo(project);
+      const allowed = await projectRepo.createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        meta: { project: project.id },
+        name: 'Allowed',
+      });
+      await expect(repo.readResource('AccessPolicy', allowed.id)).resolves.toMatchObject({ id: allowed.id });
+      await expect(repo.readResource('AccessPolicy', accessPolicy.id)).rejects.toThrow('Not found');
+      const results = await repo.searchResources<AccessPolicy>({ resourceType: 'AccessPolicy' });
+      expect(results.map((r) => r.id)).toEqual([allowed.id]);
+      await expect(repo.updateResource({ ...allowed, description: 'Changed' })).rejects.toThrow('Forbidden');
+    }));
+
+  test('Project admin cannot delete project', () =>
+    withTestContext(async () => {
+      const project = await systemRepo.createResource<Project>({
+        resourceType: 'Project',
+        name: 'Test Project',
+        systemSecret: [{ name: 'mySecret', valueString: 'foo' }],
+      });
+
+      const membership = await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: { reference: 'User/' + randomUUID() },
+        project: { reference: 'Project/' + project.id },
+        profile: { reference: 'Practitioner/' + randomUUID() },
+        admin: true,
+      });
+
+      const repo2 = await getRepoForLogin(
+        { login: { resourceType: 'Login' } as Login, membership, project, userConfig: {} as UserConfiguration },
+        true
+      );
+
+      const check1 = await repo2.readResource<Project>('Project', project.id);
+      expect(check1.id).toStrictEqual(project.id);
+
+      // Try to delete the project
+      // This should fail - even though the user is an admin, they should not be able to delete the project
+      try {
+        await repo2.deleteResource('Project', project.id);
+        throw new Error('Should not be able to delete project');
+      } catch (err) {
+        expect(normalizeErrorString(err)).toStrictEqual('Forbidden');
+      }
     }));
 
   test('Project admin cannot modify protected fields', () =>
@@ -1892,6 +2118,7 @@ describe('AccessPolicy', () => {
       // This should be a no-op
       const check3 = await repo2.updateResource<Project>({
         ...check2,
+        active: false,
         superAdmin: true,
         features: ['bots'],
         systemSetting: [{ name: 'rateLimit', valueInteger: 1000000 }],
@@ -1899,6 +2126,7 @@ describe('AccessPolicy', () => {
       });
       expect(check3.id).toStrictEqual(project.id);
       expect(check3.meta?.versionId).toStrictEqual(check2.meta?.versionId);
+      expect(check3.active).toBeUndefined();
       expect(check3.superAdmin).toBeUndefined();
       expect(check3.features).toBeUndefined();
       expect(check3.systemSetting).toBeUndefined();
@@ -1935,6 +2163,104 @@ describe('AccessPolicy', () => {
       } catch (err) {
         expect(normalizeErrorString(err)).toStrictEqual('Forbidden');
       }
+    }));
+
+  test.each([
+    ['_project', true],
+    ['subject', false],
+  ])('Field rules on create with %s criteria', async (param, warned) => {
+    const value = param === '_project' ? testProject.id : 'Patient/' + randomUUID();
+    const repo = getRepository({
+      projects: [testProject],
+      accessPolicy: {
+        resourceType: 'AccessPolicy',
+        resource: [
+          {
+            resourceType: 'Communication',
+            criteria: `Communication?${param}=${value}`,
+            readonlyFields: ['priority'],
+          },
+        ],
+      },
+    });
+    const warnSpy = vi.spyOn(globalLogger, 'warn');
+    try {
+      await repo.createResource<Communication>({
+        resourceType: 'Communication',
+        status: 'completed',
+        subject: param === 'subject' ? { reference: value } : undefined,
+        priority: 'stat',
+      });
+      const calls = warnSpy.mock.calls.filter(([msg]) => msg === 'Access policy field match after metadata');
+      expect(calls.length > 0).toBe(warned);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test('Project admin creates User and ProjectMembership in own project', () =>
+    withTestContext(async () => {
+      const project = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test Project' });
+      const otherProject = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Other' });
+      const membership = await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: { reference: 'User/' + randomUUID() },
+        project: createReference(project),
+        profile: { reference: 'Practitioner/' + randomUUID() },
+        admin: true,
+      });
+      const repo2 = await getRepoForLogin(
+        { login: { resourceType: 'Login' } as Login, membership, project, userConfig: {} as UserConfiguration },
+        true
+      );
+
+      const user = await repo2.createResource<User>({
+        resourceType: 'User',
+        firstName: 'Own',
+        lastName: 'User',
+        project: createReference(project),
+      });
+      const member = await repo2.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        project: createReference(project),
+        user: createReference(user),
+        profile: { reference: 'Practitioner/' + randomUUID() },
+      });
+      expect(member.project.reference).toBe(getReferenceString(project));
+
+      // Updates still work, with project restored by readonlyFields
+      const updated = await repo2.updateResource<ProjectMembership>({
+        ...member,
+        admin: true,
+        project: createReference(otherProject),
+      });
+      expect(updated.admin).toBe(true);
+      expect(updated.project.reference).toBe(getReferenceString(project));
+
+      await expect(
+        repo2.createResource<User>({
+          resourceType: 'User',
+          firstName: 'Other',
+          lastName: 'User',
+          project: createReference(otherProject),
+        })
+      ).rejects.toThrow('Forbidden');
+      const serverUser = await repo2.createResource<User>({
+        resourceType: 'User',
+        firstName: 'No',
+        lastName: 'Project',
+      });
+      expect(serverUser.project).toBeUndefined();
+      // Defense in depth: meta.project of a ProjectMembership comes from its project element,
+      // so this create is also outside the admin's _project criteria
+      await expect(
+        repo2.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          project: createReference(otherProject),
+          user: createReference(user),
+          profile: { reference: 'Practitioner/' + randomUUID() },
+        })
+      ).rejects.toThrow('Forbidden');
     }));
 
   test('Project admin cannot override synthetic access policy for admin types', () =>
@@ -2007,6 +2333,47 @@ describe('AccessPolicy', () => {
       await expect(repo.createResource({ resourceType: 'Project', name: 'Test Project' })).rejects.toThrow('Forbidden');
     }));
 
+  test.each([true, false])('Cron is admin-only (admin=%s)', (admin) =>
+    withTestContext(async () => {
+      const { project, login, membership } = await createTestProject({
+        withAccessToken: true,
+        withClient: true,
+        project: { features: ['cron'] },
+        membership: { admin },
+        // A wildcard policy must not reach an admin resource type
+        accessPolicy: { resource: [{ resourceType: '*' }] },
+      });
+      const repo = await getRepoForLogin({ login, project, membership, userConfig: {} as UserConfiguration }, true);
+
+      const bot = await systemRepo.createResource<Bot>({
+        resourceType: 'Bot',
+        name: 'cron-target',
+        meta: { project: project.id },
+      });
+      const botMembership = await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        project: createReference(project),
+        user: createReference(bot),
+        profile: createReference(bot),
+      });
+
+      const cron: Cron = {
+        resourceType: 'Cron',
+        active: true,
+        cronString: '* * * * *',
+        onBehalfOf: createReference(botMembership),
+        targetReference: createReference(bot),
+      };
+
+      if (admin) {
+        const created = await repo.createResource<Cron>(cron);
+        expect(created.id).toBeDefined();
+      } else {
+        await expect(repo.createResource<Cron>(cron)).rejects.toThrow('Forbidden');
+      }
+    })
+  );
+
   test('Project admin can modify meta.account', () =>
     withTestContext(async () => {
       const project = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test Project' });
@@ -2058,8 +2425,7 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient1.meta?.account?.reference).toStrictEqual(account1);
-      expect(patient1.meta?.accounts).toHaveLength(1);
-      expect(patient1.meta?.accounts).toContainEqual({ reference: account1 });
+      expect(patient1.meta?.accounts).toContainExactly([{ reference: account1 }]);
 
       // Update the patient with account as project admin
       // Project admin should be allowed to set account
@@ -2070,8 +2436,7 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient2.meta?.account?.reference).toStrictEqual(account2);
-      expect(patient2.meta?.accounts).toHaveLength(1);
-      expect(patient2.meta?.accounts).toContainEqual({ reference: account2 });
+      expect(patient2.meta?.accounts).toContainExactly([{ reference: account2 }]);
 
       // Attempt to change the account as non-admin
       // This should be silently ignored
@@ -2083,8 +2448,7 @@ describe('AccessPolicy', () => {
       });
       expect(patient3.meta?.versionId).toStrictEqual(patient2.meta?.versionId);
       expect(patient3.meta?.account?.reference).toStrictEqual(account2);
-      expect(patient3.meta?.accounts).toHaveLength(1);
-      expect(patient3.meta?.accounts).toContainEqual({ reference: account2 });
+      expect(patient3.meta?.accounts).toContainExactly([{ reference: account2 }]);
 
       const patient4 = await adminRepo.updateResource<Patient>({
         ...patient3,
@@ -2170,9 +2534,7 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient1.meta?.account?.reference).toStrictEqual(account1);
-      expect(patient1.meta?.accounts).toHaveLength(2);
-      expect(patient1.meta?.accounts).toContainEqual({ reference: account1 });
-      expect(patient1.meta?.accounts).toContainEqual({ reference: account2 });
+      expect(patient1.meta?.accounts).toContainExactly([{ reference: account1 }, { reference: account2 }]);
 
       // Update the patient accounts as project admin
       // Project admin should be allowed to set accounts
@@ -2183,9 +2545,7 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient2.meta?.account?.reference).toStrictEqual(account2);
-      expect(patient2.meta?.accounts).toHaveLength(2);
-      expect(patient2.meta?.accounts).toContainEqual({ reference: account2 });
-      expect(patient2.meta?.accounts).toContainEqual({ reference: account3 });
+      expect(patient2.meta?.accounts).toContainExactly([{ reference: account2 }, { reference: account3 }]);
 
       // Update both account and accounts as project admin
       // Project admin should be allowed to set accounts: server will take the union of both fields
@@ -2197,9 +2557,7 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient3.meta?.account?.reference).toStrictEqual(account2);
-      expect(patient3.meta?.accounts).toHaveLength(2);
-      expect(patient3.meta?.accounts).toContainEqual({ reference: account1 });
-      expect(patient3.meta?.accounts).toContainEqual({ reference: account2 });
+      expect(patient3.meta?.accounts).toContainExactly([{ reference: account1 }, { reference: account2 }]);
 
       // Attempt to change the account as non-admin
       // This should be silently ignored
@@ -2210,17 +2568,14 @@ describe('AccessPolicy', () => {
         },
       });
       expect(patient4.meta?.account?.reference).toStrictEqual(account2);
-      expect(patient4.meta?.accounts).toHaveLength(2);
-      expect(patient4.meta?.accounts).toContainEqual({ reference: account1 });
-      expect(patient4.meta?.accounts).toContainEqual({ reference: account2 });
+      expect(patient4.meta?.accounts).toContainExactly([{ reference: account1 }, { reference: account2 }]);
     }));
 
   test('Super Admin with access policy', () =>
     withTestContext(async () => {
       const { project, membership } = await createTestProject({ superAdmin: true, withClient: true });
 
-      const adminRepo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const adminRepo = getRepository({
         projects: [project],
         strictMode: true,
         extendedMode: true,
@@ -2320,8 +2675,7 @@ describe('AccessPolicy', () => {
           },
         ],
       });
-      const repo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo = getRepository({
         projects: [project],
         projectAdmin: true,
         strictMode: true,
@@ -2386,8 +2740,7 @@ describe('AccessPolicy', () => {
   test('Project admin check references', () =>
     withTestContext(async () => {
       const project1 = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test1' });
-      const repo1 = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo1 = getRepository({
         projects: [project1],
         projectAdmin: true,
         strictMode: true,
@@ -2396,8 +2749,7 @@ describe('AccessPolicy', () => {
       });
 
       const project2 = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test2' });
-      const repo2 = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo2 = getRepository({
         projects: [project2],
         projectAdmin: true,
         strictMode: true,
@@ -2458,8 +2810,7 @@ describe('AccessPolicy', () => {
 
   test('Shared project read only', () =>
     withTestContext(async () => {
-      const repo = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo = getRepository({
         projects: [testProject],
         projectAdmin: true,
         strictMode: true,
@@ -2483,8 +2834,7 @@ describe('AccessPolicy', () => {
       };
 
       const project1 = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test1' });
-      const repo1 = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo1 = getRepository({
         projects: [project1],
         projectAdmin: true,
         strictMode: true,
@@ -2493,8 +2843,7 @@ describe('AccessPolicy', () => {
       });
 
       const project2 = await systemRepo.createResource<Project>({ resourceType: 'Project', name: 'Test2' });
-      const repo2 = new Repository({
-        author: { reference: 'Practitioner/' + randomUUID() },
+      const repo2 = getRepository({
         projects: [project2, project1],
         projectAdmin: true,
         strictMode: true,
@@ -2580,7 +2929,7 @@ describe('AccessPolicy', () => {
 
       // Repos for the test user
 
-      const repoWithoutAccessPolicy = new Repository({
+      const repoWithoutAccessPolicy = getRepository({
         author: createReference(profile),
         projects: [project],
         projectAdmin: false,
@@ -2588,7 +2937,7 @@ describe('AccessPolicy', () => {
         extendedMode: true,
       });
 
-      const repoWithAccessPolicy = new Repository({
+      const repoWithAccessPolicy = getRepository({
         author: createReference(profile),
         projects: [project],
         projectAdmin: false,
@@ -2765,6 +3114,20 @@ describe('AccessPolicy', () => {
       },
       'axp-3',
     ],
+    [
+      {
+        resourceType: 'Observation',
+        criteria: 'Observation?patient.name=Dave',
+      },
+      'axp-3',
+    ],
+    [
+      {
+        resourceType: 'Observation',
+        criteria: 'Observation?_has:DiagnosticReport:result:identifier=foo',
+      },
+      'axp-3',
+    ],
   ])('Server rejects invalid criteria %p', (policy, expectedError) =>
     withTestContext(async () => {
       await expect(
@@ -2772,6 +3135,37 @@ describe('AccessPolicy', () => {
       ).rejects.toThrow(expectedError);
     })
   );
+
+  it('Server accepts criteria that starts with escape code', () =>
+    withTestContext(async () => {
+      await expect(
+        systemRepo.createResource<AccessPolicy>({
+          resourceType: 'AccessPolicy',
+          resource: [
+            {
+              resourceType: 'Device',
+              criteria: 'Device?identifier=foo', // Since \D is a character class, it could cause confusion
+            },
+          ],
+        })
+      ).resolves.toBeDefined();
+    }));
+
+  test('Malformed criteria denies access instead of granting it', () =>
+    withTestContext(async () => {
+      const patient = await systemRepo.createResource<Patient>({ resourceType: 'Patient' });
+
+      // Bypasses write-time validation, as a policy stored before the check existed would
+      const repo2 = getRepository({
+        accessPolicy: {
+          resourceType: 'AccessPolicy',
+          resource: [{ resourceType: 'Patient', criteria: 'identifier=123' }],
+        },
+      });
+
+      await expect(repo2.readResource('Patient', patient.id)).rejects.toThrow();
+      await expect(repo2.search(parseSearchRequest('Patient'))).rejects.toThrow();
+    }));
 
   test('Wildcard policy with criteria', async () =>
     withTestContext(async () => {
@@ -2834,4 +3228,383 @@ describe('AccessPolicy', () => {
       await expect(repo.updateResource({ ...condition, onsetString: 'yesterday' })).rejects.toThrow('Forbidden');
       await expect(repo.deleteResource('Condition', condition.id)).rejects.toThrow('Forbidden');
     }));
+
+  test('Build access policy with invalid access policy reference', async () =>
+    withTestContext(async () => {
+      const fakeAccessPolicyId = randomUUID();
+      const membership: ProjectMembership = {
+        resourceType: 'ProjectMembership',
+        project: createReference(testProject),
+        user: { reference: 'User/123' },
+        profile: { reference: 'Practitioner/123' },
+        accessPolicy: { reference: 'AccessPolicy/' + fakeAccessPolicyId },
+      };
+
+      await expect(buildAccessPolicy(membership)).rejects.toThrow();
+      await expect(buildAccessPolicy(membership)).rejects.toThrow(/Invalid access policy configuration/);
+      await expect(buildAccessPolicy(membership)).rejects.toThrow(/contact your administrator/);
+    }));
+
+  test('Combined access policies with overlapping entries', () =>
+    withTestContext(async () => {
+      const adminRepo = getRepository({
+        projects: [testProject],
+        strictMode: true,
+        extendedMode: true,
+      });
+
+      const identifier = `http://example.com/device-id`;
+
+      // Create 3 patients
+      const globalDevice = await adminRepo.createResource<Device>({ resourceType: 'Device' });
+      const scopedDevice = await adminRepo.createResource<Device>({
+        resourceType: 'Device',
+        identifier: [{ system: identifier, value: 'foo' }],
+      });
+
+      // Create access policy for a patient resource
+      // Create access policy for a patient resource
+      const globalPolicy: AccessPolicy = await adminRepo.createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        resource: [
+          {
+            resourceType: 'Device',
+            interaction: ['read'],
+          },
+        ],
+      });
+
+      const orgPolicy: AccessPolicy = await adminRepo.createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        resource: [
+          {
+            resourceType: 'Device',
+            criteria: 'Device?identifier=%identifier',
+            interaction: ['search', 'read'],
+          },
+        ],
+      });
+
+      // Create project membership parameterized with 2 instances of the access policy
+      const membership = await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        user: { reference: 'User/' + randomUUID() },
+        project: { reference: 'Project/' + testProject.id },
+        profile: { reference: 'Practitioner/' + randomUUID() },
+        access: [
+          {
+            policy: createReference(globalPolicy),
+          },
+          {
+            policy: createReference(orgPolicy),
+            parameter: [{ name: 'identifier', valueString: identifier + '|' }],
+          },
+        ],
+      });
+
+      const repo2 = await getRepoForLogin({
+        login: { resourceType: 'Login' } as Login,
+        membership,
+        project: testProject,
+        userConfig: {} as UserConfiguration,
+      });
+
+      await expect(repo2.readResource<Device>('Device', globalDevice.id)).resolves.toBeDefined();
+      await expect(repo2.readResource<Device>('Device', scopedDevice.id)).resolves.toBeDefined();
+
+      const results = await repo2.searchResources<Device>({ resourceType: 'Device' });
+      expect(results).toHaveLength(1);
+    }));
+
+  test('Protected resource types in linked projects', async () =>
+    withTestContext(async () => {
+      const systemRepo = getGlobalSystemRepo();
+
+      const { project: projectA, repo: repoA } = await createTestProject({
+        membership: { admin: true },
+        withRepo: true,
+      });
+      const userA = await systemRepo.createResource<User>({
+        resourceType: 'User',
+        meta: { project: projectA.id },
+        project: createReference(projectA),
+        email: randomUUID() + '@example.com',
+        firstName: 'User',
+        lastName: 'A',
+      });
+
+      const projectsA = await repoA.searchResources<Project>({ resourceType: 'Project' });
+      expect(projectsA).toContainExactly([
+        expect.objectContaining({ name: 'FHIR R4' }),
+        expect.objectContaining({ id: projectA.id }),
+      ]);
+
+      const usersA = await repoA.searchResources<User>({ resourceType: 'User' });
+      expect(usersA).toHaveLength(1);
+      expect(usersA[0].id).toStrictEqual(userA.id);
+
+      const membershipsA = await repoA.searchResources<ProjectMembership>({ resourceType: 'ProjectMembership' });
+      expect(membershipsA).toHaveLength(1);
+
+      const { project: projectB, repo: repoB } = await createTestProject({
+        project: { link: [{ project: createReference(projectA) }] },
+        membership: { admin: true },
+        withRepo: true,
+      });
+      const userB = await systemRepo.createResource<User>({
+        resourceType: 'User',
+        meta: { project: projectB.id },
+        project: createReference(projectB),
+        email: randomUUID() + '@example.com',
+        firstName: 'User',
+        lastName: 'B',
+      });
+
+      const projectsB = await repoB.searchResources<Project>({ resourceType: 'Project' });
+      expect(projectsB).toHaveLength(3);
+      expect(projectsB.find((p) => p.name === 'FHIR R4')).toBeDefined();
+      expect(projectsB.find((p) => p.id === projectA.id)).toBeDefined();
+      expect(projectsB.find((p) => p.id === projectB.id)).toBeDefined();
+
+      const usersB = await repoB.searchResources<User>({ resourceType: 'User' });
+      expect(usersB).toHaveLength(1);
+      expect(usersB[0].id).toStrictEqual(userB.id);
+
+      const membershipsB = await repoB.searchResources<ProjectMembership>({ resourceType: 'ProjectMembership' });
+      expect(membershipsB).toHaveLength(1);
+    }));
+
+  test('getRepoForProject is limited to the project and its linked projects', () =>
+    withTestContext(async () => {
+      const { project: linkedProject, repo: linkedRepo } = await createTestProject({ withRepo: true });
+      const { repo: otherRepo } = await createTestProject({ withRepo: true });
+      const { project, repo } = await createTestProject({
+        project: { link: [{ project: createReference(linkedProject) }] },
+        withRepo: true,
+      });
+      const binary = await repo.createResource<Binary>({ resourceType: 'Binary', contentType: 'text/plain' });
+      const linkedBinary = await linkedRepo.createResource<Binary>({
+        resourceType: 'Binary',
+        contentType: 'text/plain',
+      });
+      const otherBinary = await otherRepo.createResource<Binary>({ resourceType: 'Binary', contentType: 'text/plain' });
+
+      const projectRepo = await getRepoForProject(project.id);
+      expect(projectRepo.isSuperAdmin()).toBe(false);
+      await expect(projectRepo.readResource('Binary', binary.id)).resolves.toMatchObject({ id: binary.id });
+      await expect(projectRepo.readResource('Binary', linkedBinary.id)).resolves.toMatchObject({ id: linkedBinary.id });
+      await expect(projectRepo.readResource('Binary', otherBinary.id)).rejects.toThrow('Not found');
+    }));
+
+  describe('Patient scoped access token', () => {
+    let repo: Repository;
+    let project: WithId<Project>;
+    let membership: WithId<ProjectMembership>;
+    let patient: WithId<Patient>;
+    let email: string;
+    let password: string;
+
+    let compartmentCondition: WithId<Condition>;
+    let otherCondition: WithId<Condition>;
+
+    beforeAll(async () => {
+      ({ repo, project } = await createTestProject({ withRepo: true, membership: { admin: true } }));
+      password = randomUUID();
+      const {
+        membership: _membership,
+        profile,
+        user,
+      } = await inviteUser({
+        project,
+        resourceType: 'Patient',
+        firstName: 'Test',
+        lastName: 'Patient',
+        email: `patient+${randomUUID()}@example.com`,
+        password,
+      });
+      patient = profile as WithId<Patient>;
+      email = user.email as string;
+      membership = _membership;
+
+      const accessPolicy = await repo.createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        resource: [
+          {
+            resourceType: 'Condition',
+            interaction: ['create', 'read'],
+          },
+        ],
+      });
+      await repo.updateResource<ProjectMembership>({ ...membership, accessPolicy: createReference(accessPolicy) });
+
+      compartmentCondition = await repo.createResource<Condition>({
+        resourceType: 'Condition',
+        subject: createReference(patient),
+      });
+      otherCondition = await repo.createResource<Condition>({
+        resourceType: 'Condition',
+        subject: { reference: `Patient/${randomUUID()}` },
+      });
+    });
+
+    test('Patient scoped token access policy with explicit launch context', async () =>
+      withTestContext(async () => {
+        const launch = await repo.createResource<SmartAppLaunch>({
+          resourceType: 'SmartAppLaunch',
+          patient: createReference(patient),
+        });
+        const login = await tryLogin({
+          authMethod: 'password',
+          email,
+          password,
+          projectId: project.id,
+          launchId: launch.id,
+          scope: 'openid launch/patient patient/*.crud',
+          nonce: randomUUID(),
+        });
+
+        expect(login.scope).toContain('patient/*.crud');
+
+        const patientRepo = await getRepoForLogin({
+          login,
+          smartAppLaunch: launch,
+          project,
+          membership,
+          userConfig: { resourceType: 'UserConfiguration' },
+        });
+
+        await expect(patientRepo.readResource('Condition', compartmentCondition.id)).resolves.toBeDefined();
+        await expect(patientRepo.readResource('Condition', otherCondition.id)).rejects.toThrow('Not found');
+      }));
+
+    test('Patient scoped token access policy with implicit Patient context', async () =>
+      withTestContext(async () => {
+        const login = await tryLogin({
+          authMethod: 'password',
+          email,
+          password,
+          projectId: project.id,
+          scope: 'openid launch/patient patient/*.crud',
+          nonce: randomUUID(),
+        });
+
+        expect(login.scope).toContain('patient/*.crud');
+
+        const patientRepo = await getRepoForLogin({
+          login,
+          project,
+          membership,
+          userConfig: { resourceType: 'UserConfiguration' },
+        });
+
+        await expect(patientRepo.readResource('Condition', compartmentCondition.id)).resolves.toBeDefined();
+        await expect(patientRepo.readResource('Condition', otherCondition.id)).rejects.toThrow('Not found');
+      }));
+  });
+});
+
+describe('reconcileDefaultAccessPolicy', () => {
+  const practitionerDefault = { reference: 'AccessPolicy/practitioner-default' };
+  const adminDefault = { reference: 'AccessPolicy/admin-default' };
+  const customPolicy = { reference: 'AccessPolicy/custom' };
+
+  const project: Project = {
+    resourceType: 'Project',
+    defaultAccessPolicies: [
+      { profileType: 'Practitioner', accessPolicy: practitionerDefault },
+      { profileType: 'Admin', accessPolicy: adminDefault },
+    ],
+  };
+
+  test('Upgrades Practitioner default to Admin default when admin', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+      accessPolicy: practitionerDefault,
+    };
+    expect(reconcileDefaultAccessPolicy(project, membership).accessPolicy).toStrictEqual(adminDefault);
+  });
+
+  test('Downgrades Admin default to Practitioner default when not admin', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      accessPolicy: adminDefault,
+    };
+    expect(reconcileDefaultAccessPolicy(project, membership).accessPolicy).toStrictEqual(practitionerDefault);
+  });
+
+  test('Leaves a custom access policy untouched', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+      accessPolicy: customPolicy,
+    };
+    expect(reconcileDefaultAccessPolicy(project, membership).accessPolicy).toStrictEqual(customPolicy);
+  });
+
+  test('No-op when the policy already matches the role', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+      accessPolicy: adminDefault,
+    };
+    expect(reconcileDefaultAccessPolicy(project, membership).accessPolicy).toStrictEqual(adminDefault);
+  });
+
+  test('Switching to admin is a no-op when there is no Admin default', () => {
+    // A project with a Practitioner default but no Admin default (e.g. a project created before
+    // the Admin default existed). Promoting the member to admin must not change their policy.
+    const projectWithoutAdminDefault: Project = {
+      resourceType: 'Project',
+      defaultAccessPolicies: [{ profileType: 'Practitioner', accessPolicy: practitionerDefault }],
+    };
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+      accessPolicy: practitionerDefault,
+    };
+    expect(reconcileDefaultAccessPolicy(projectWithoutAdminDefault, membership).accessPolicy).toStrictEqual(
+      practitionerDefault
+    );
+  });
+
+  test('No-op when membership has no access policy', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+    };
+    expect(reconcileDefaultAccessPolicy(project, membership).accessPolicy).toBeUndefined();
+  });
+
+  test('No-op when project has no default access policies', () => {
+    const membership: ProjectMembership = {
+      resourceType: 'ProjectMembership',
+      project: { reference: 'Project/123' },
+      user: { reference: 'User/123' },
+      profile: { reference: 'Practitioner/123' },
+      admin: true,
+      accessPolicy: practitionerDefault,
+    };
+    expect(reconcileDefaultAccessPolicy({ resourceType: 'Project' }, membership).accessPolicy).toStrictEqual(
+      practitionerDefault
+    );
+  });
 });

@@ -6,10 +6,10 @@ import type { Login, Patient, Project, ProjectMembership, Reference, User } from
 import type { Request, Response } from 'express';
 import { body } from 'express-validator';
 import { sendOutcome } from '../fhir/outcomes';
-import { getSystemRepo } from '../fhir/repo';
+import { getGlobalSystemRepo, getProjectSystemRepo } from '../fhir/repo';
 import { setLoginMembership } from '../oauth/utils';
 import { makeValidationMiddleware } from '../util/validator';
-import { createProfile, createProjectMembership } from './utils';
+import { createProfile, createProjectMembership, sendLoginResult } from './utils';
 
 export const newPatientValidator = makeValidationMiddleware([
   body('login').notEmpty().withMessage('Missing login'),
@@ -23,7 +23,7 @@ export const newPatientValidator = makeValidationMiddleware([
  * @param res - The HTTP response.
  */
 export async function newPatientHandler(req: Request, res: Response): Promise<void> {
-  const systemRepo = getSystemRepo();
+  const systemRepo = getGlobalSystemRepo();
   const login = await systemRepo.readResource<Login>('Login', req.body.login);
 
   if (login.membership) {
@@ -33,6 +33,12 @@ export async function newPatientHandler(req: Request, res: Response): Promise<vo
 
   const { projectId } = req.body;
 
+  if (login.project?.reference && login.project.reference !== 'Project/' + projectId) {
+    // The login was started for a different project, so it cannot be used outside of that project
+    sendOutcome(res, badRequest('Invalid project'));
+    return;
+  }
+
   const user = await systemRepo.readReference<User>(login.user as Reference<User>);
   if (!user.project) {
     sendOutcome(res, badRequest('User must be scoped to the project'));
@@ -40,15 +46,12 @@ export async function newPatientHandler(req: Request, res: Response): Promise<vo
   }
 
   const { firstName, lastName } = user;
-  const membership = await createPatient(login, projectId, firstName as string, lastName as string);
+  const membership = await createPatient(login, projectId, firstName, lastName);
 
   // Update the login
-  const updated = await setLoginMembership(login, membership.id);
+  const updated = await setLoginMembership(login, membership);
 
-  res.status(200).json({
-    login: updated.id,
-    code: updated.code,
-  });
+  await sendLoginResult(res, updated);
 }
 
 /**
@@ -59,13 +62,13 @@ export async function newPatientHandler(req: Request, res: Response): Promise<vo
  * @param lastName - The patient's last name.
  * @returns The new project membership.
  */
-export async function createPatient(
+async function createPatient(
   login: Login,
   projectId: string,
   firstName: string,
   lastName: string
 ): Promise<WithId<ProjectMembership>> {
-  const systemRepo = getSystemRepo();
+  const systemRepo = await getProjectSystemRepo(projectId);
   const user = await systemRepo.readReference<User>(login.user as Reference<User>);
   const project = await systemRepo.readResource<Project>('Project', projectId);
 
@@ -73,7 +76,7 @@ export async function createPatient(
     throw new OperationOutcomeError(badRequest('Project does not allow open registration'));
   }
 
-  const profile = (await createProfile(project, 'Patient', firstName, lastName, user.email as string)) as Patient;
+  const profile = (await createProfile(systemRepo, project, 'Patient', firstName, lastName, user.email)) as Patient;
   const policy = await systemRepo.readReference(project.defaultPatientAccessPolicy);
   const membership = await createProjectMembership(systemRepo, user, project, profile, {
     accessPolicy: createReference(policy),

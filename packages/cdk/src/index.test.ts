@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { MedplumSourceInfraConfig } from '@medplum/core';
 import { App } from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
 import { unlink, writeFile } from 'fs/promises';
 import { resolve } from 'path';
 import { normalizeInfraConfig } from './config';
 import { main, MedplumStack } from './index';
+
+const scanStatusTag = 's3:ExistingObjectTag/GuardDutyMalwareScanStatus';
 
 async function writeConfig(filename: string, config: any): Promise<string> {
   const resolvedPath = resolve(filename);
@@ -43,7 +46,7 @@ describe('Infra', () => {
   };
 
   beforeEach(() => {
-    console.log = jest.fn();
+    console.log = vi.fn();
   });
 
   test('Missing config', async () => {
@@ -83,6 +86,33 @@ describe('Infra', () => {
 
     await expect(main({ config: filename })).resolves.not.toThrow();
     await unlink(filename);
+  });
+
+  test('ECR image pinned by digest', async () => {
+    const digest = 'sha256:a3ed4dd54a141f1068831a8a1c6144db1d07261204d39afd1b14be883ff00501';
+    const config = await normalizeInfraConfig({
+      ...baseConfig,
+      stackName: 'MedplumEcrDigestStack',
+      additionalContainers: [
+        {
+          name: 'otel-collector',
+          image: `647991932601.dkr.ecr.us-east-1.amazonaws.com/medplum/otel-collector@${digest}`,
+        },
+      ],
+    } as unknown as MedplumSourceInfraConfig);
+    const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+    expect(JSON.stringify(template.toJSON())).toContain(`/medplum/otel-collector@${digest}`);
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: Match.objectLike({
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: Match.arrayWith(['ecr:BatchGetImage']),
+            Resource: 'arn:aws:ecr:us-east-1:647991932601:repository/medplum/otel-collector',
+          }),
+        ]),
+      }),
+    });
   });
 
   test('Custom VPC', async () => {
@@ -411,6 +441,123 @@ describe('Infra', () => {
     await unlink(filename);
   });
 
+  test('Purpose-specific Redis clusters', async () => {
+    const filename = await writeConfig('./medplum.purposeRedis.config.json', {
+      ...baseConfig,
+      stackName: 'MedplumPurposeRedisStack',
+      cacheRedis: { nodeType: 'cache.r6g.large' },
+      rateLimitRedis: { nodeType: 'cache.t3.small' },
+      pubSubRedis: {},
+      backgroundJobsRedis: { securityGroupId: 'sg-1234' },
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Workers config', async () => {
+    const filename = await writeConfig('./medplum.workers.config.json', {
+      ...baseConfig,
+      name: 'workers',
+      stackName: 'MedplumWorkersStack',
+      workers: {
+        enabled: ['subscription', 'cron'],
+        bullmq: { subscription: { concurrency: 50 } },
+      },
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Workers config enabled only', async () => {
+    const filename = await writeConfig('./medplum.workersEnabledOnly.config.json', {
+      ...baseConfig,
+      name: 'workersEnabledOnly',
+      stackName: 'MedplumWorkersEnabledOnlyStack',
+      workers: {
+        enabled: ['subscription'],
+      },
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Additional service - worker', async () => {
+    const filename = await writeConfig('./medplum.additionalService.config.json', {
+      ...baseConfig,
+      name: 'worker',
+      stackName: 'MedplumWorkerStack',
+      workerServices: [
+        {
+          id: 'Worker',
+          desiredCount: 2,
+          environment: {
+            MEDPLUM_WORKERS_ENABLED: '["subscription","cron"]',
+            MEDPLUM_DATABASE_MAX_CONNECTIONS: '10',
+          },
+        },
+      ],
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Additional service with auto-scaling', async () => {
+    const filename = await writeConfig('./medplum.additionalServiceAutoScaling.config.json', {
+      ...baseConfig,
+      name: 'workerAutoScaling',
+      stackName: 'MedplumWorkerAutoScalingStack',
+      workerServices: [
+        {
+          id: 'Worker',
+          desiredCount: 1,
+          serverMemory: 1024,
+          serverCpu: 512,
+          fargateAutoScaling: {
+            minCapacity: 1,
+            maxCapacity: 5,
+            targetUtilizationPercent: 70,
+            scaleInCooldown: 60,
+            scaleOutCooldown: 60,
+          },
+        },
+      ],
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Multiple additional services', async () => {
+    const filename = await writeConfig('./medplum.multipleAdditionalServices.config.json', {
+      ...baseConfig,
+      name: 'multiService',
+      stackName: 'MedplumMultiServiceStack',
+      workerServices: [
+        {
+          id: 'SubscriptionWorker',
+          desiredCount: 2,
+          environment: {
+            MEDPLUM_WORKERS_ENABLED: '["subscription"]',
+          },
+        },
+        {
+          id: 'CronWorker',
+          desiredCount: 1,
+          environment: {
+            MEDPLUM_WORKERS_ENABLED: '["cron"]',
+          },
+        },
+      ],
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
   test('Use containerRegistryCredentialsSecretArn', async () => {
     const filename = await writeConfig('./medplum.containerRegistryCredentialsSecretArn.config.json', {
       ...baseConfig,
@@ -421,5 +568,237 @@ describe('Infra', () => {
 
     await expect(main({ config: filename })).resolves.not.toThrow();
     await unlink(filename);
+  });
+
+  test('Load balancer algorithm', async () => {
+    const filename = await writeConfig('./medplum.lb-algorithm.config.json', {
+      ...baseConfig,
+      name: 'lb-algorithm',
+      stackName: 'MedplumLoadBalancerAlgorithmStack',
+      loadBalancerAlgorithm: 'least_outstanding_requests',
+      mtlsDomainName: 'mtls.medplum.com',
+      mtlsSslCertArn: 'arn:aws:acm:us-east-1:647991932601:certificate/19d85245-0a1d-4bf5-9789-23082b1a15fc',
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('Invalid load balancer algorithm', async () => {
+    const filename = await writeConfig('./medplum.lb-algorithm-invalid.config.json', {
+      ...baseConfig,
+      name: 'lb-algorithm-invalid',
+      stackName: 'MedplumLoadBalancerAlgorithmInvalidStack',
+      loadBalancerAlgorithm: 'bogus_algorithm',
+    });
+
+    await expect(main({ config: filename })).rejects.toThrow(/loadBalancerAlgorithm/);
+    await unlink(filename);
+  });
+
+  test('mTLS', async () => {
+    const filename = await writeConfig('./medplum.mtls.config.json', {
+      ...baseConfig,
+      name: 'mtls',
+      stackName: 'MedplumMtlsStack',
+      mtlsDomainName: 'mtls.medplum.com',
+      mtlsSslCertArn: 'arn:aws:acm:us-east-1:647991932601:certificate/19d85245-0a1d-4bf5-9789-23082b1a15fc',
+      mtlsInternetFacing: true,
+      mtlsWafIpSetArn: 'arn:aws:wafv2:us-east-1:647991932601:ipset/MedplumMtlsIpSet',
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test('GuardDuty', async () => {
+    const filename = await writeConfig('./medplum.guardduty.config.json', {
+      ...baseConfig,
+      name: 'guardduty',
+      stackName: 'MedplumGuardDutyStack',
+      guardDutyMalwareProtectionEnabled: true,
+      clamScanEnabled: false,
+    });
+
+    await expect(main({ config: filename })).resolves.not.toThrow();
+    await unlink(filename);
+  });
+
+  test.each([false, true])('GuardDuty (on-demand only %s) grants the server scan permissions', async (onDemandOnly) => {
+    const sourceConfig = {
+      ...baseConfig,
+      stackName: `MedplumGuardDutyScan${onDemandOnly}Stack`,
+      guardDutyMalwareProtectionEnabled: true,
+      guardDutyMalwareProtectionOnDemandOnly: onDemandOnly,
+    } as unknown as MedplumSourceInfraConfig;
+    const config = await normalizeInfraConfig(sourceConfig);
+    const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+    template.hasResourceProperties('AWS::IAM::Role', {
+      Description: 'Medplum Server Task Execution Role',
+      Policies: Match.arrayWith([
+        Match.objectLike({
+          PolicyDocument: Match.objectLike({
+            Statement: Match.arrayWith([
+              Match.objectLike({
+                Action: [
+                  's3:GetObject',
+                  's3:PutObject',
+                  's3:DeleteObject',
+                  's3:GetObjectTagging',
+                  's3:PutObjectTagging',
+                ],
+                Resource: 'arn:aws:s3:::medplum-storage/*',
+              }),
+              Match.objectLike({ Action: 'guardduty:SendObjectMalwareScan', Resource: '*' }),
+            ]),
+          }),
+        }),
+      ]),
+    });
+  });
+
+  test.each([
+    [true, ['guardduty-on-demand-only/'], { StringEquals: { [scanStatusTag]: 'THREATS_FOUND' } }],
+    [false, Match.absent(), { StringNotEquals: { [scanStatusTag]: 'NO_THREATS_FOUND' } }],
+  ])(
+    'GuardDuty on-demand only (%s) sets the plan prefixes and read gate',
+    async (onDemandOnly, prefixes, condition) => {
+      const config = await normalizeInfraConfig({
+        ...baseConfig,
+        stackName: `MedplumGuardDutyOnDemandOnly${onDemandOnly}Stack`,
+        guardDutyMalwareProtectionEnabled: true,
+        guardDutyMalwareProtectionOnDemandOnly: onDemandOnly,
+      } as unknown as MedplumSourceInfraConfig);
+      const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+      template.hasResourceProperties('AWS::GuardDuty::MalwareProtectionPlan', {
+        ProtectedResource: { S3Bucket: Match.objectLike({ ObjectPrefixes: prefixes }) },
+      });
+      const readGates = Object.values(template.findResources('AWS::S3::BucketPolicy')).flatMap((policy) =>
+        (policy.Properties.PolicyDocument.Statement as { Action: unknown; Condition?: unknown }[]).filter(
+          (s) => JSON.stringify(s.Action) === JSON.stringify(['s3:GetObject', 's3:GetObjectVersion'])
+        )
+      );
+      expect(readGates.map((s) => s.Condition)).toStrictEqual([condition]);
+    }
+  );
+
+  test('No on-demand scan permissions without GuardDuty', async () => {
+    const config = await normalizeInfraConfig({
+      ...baseConfig,
+      stackName: 'MedplumNoGuardDutyScanStack',
+    } as unknown as MedplumSourceInfraConfig);
+    const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+    expect(JSON.stringify(template.toJSON())).not.toContain('guardduty:SendObjectMalwareScan');
+    template.hasResourceProperties('AWS::IAM::Role', {
+      Description: 'Medplum Server Task Execution Role',
+      Policies: Match.arrayWith([
+        Match.objectLike({
+          PolicyDocument: Match.objectLike({
+            Statement: Match.arrayWith([
+              Match.objectLike({
+                Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+                Resource: 'arn:aws:s3:::medplum-storage/*',
+              }),
+            ]),
+          }),
+        }),
+      ]),
+    });
+  });
+
+  test('storageBotInputExpirationDays expires only the bot input prefix', async () => {
+    const config = await normalizeInfraConfig({
+      ...baseConfig,
+      stackName: 'MedplumBotInputExpirationStack',
+      storageBotInputExpirationDays: 30,
+    } as unknown as MedplumSourceInfraConfig);
+    const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      BucketName: 'medplum-storage',
+      LifecycleConfiguration: {
+        Rules: [
+          {
+            Id: 'ExpireBotInput',
+            Prefix: 'bot/',
+            Status: 'Enabled',
+            ExpirationInDays: 30,
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+          },
+          { Id: 'ExpireBotInputDeleteMarkers', Prefix: 'bot/', Status: 'Enabled', ExpiredObjectDeleteMarker: true },
+        ],
+      },
+    });
+  });
+
+  test('No storage lifecycle rules without storageBotInputExpirationDays', async () => {
+    const config = await normalizeInfraConfig({
+      ...baseConfig,
+      stackName: 'MedplumNoBotInputExpirationStack',
+    } as unknown as MedplumSourceInfraConfig);
+    const template = Template.fromStack(new MedplumStack(new App(), config).primaryStack);
+
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      BucketName: 'medplum-storage',
+      LifecycleConfiguration: Match.absent(),
+    });
+  });
+
+  // Regression test for https://github.com/medplum/medplum/issues/8985:
+  // The default ElastiCache node type was `cache.t2.medium`, but AWS no longer
+  // allows creating new ElastiCache clusters on T2 instances, so fresh deploys
+  // failed. The default must be a current-generation node type.
+  test('Default cacheNodeType is a supported instance type', async () => {
+    const sourceConfig = {
+      ...baseConfig,
+      stackName: 'MedplumDefaultCacheNodeTypeStack',
+    } as unknown as MedplumSourceInfraConfig;
+    const config = await normalizeInfraConfig(sourceConfig);
+    const app = new App();
+    const stack = new MedplumStack(app, config);
+    const template = Template.fromStack(stack.primaryStack);
+
+    template.resourcePropertiesCountIs('AWS::ElastiCache::ReplicationGroup', { CacheNodeType: 'cache.t4g.medium' }, 1);
+  });
+
+  // Regression test for https://github.com/medplum/medplum/issues/9287:
+  // `loadBalancerLoggingPrefix` was being silently ignored because both
+  // `BackEnd.createLoadBalancer` call sites passed `loadBalancerLoggingBucket`
+  // (the bucket name) as the prefix argument.
+  test('ALB access log prefix uses loadBalancerLoggingPrefix', async () => {
+    const sourceConfig = {
+      ...baseConfig,
+      stackName: 'MedplumAlbAccessLogPrefixStack',
+      mtlsDomainName: 'mtls.medplum.com',
+      mtlsSslCertArn: 'arn:aws:acm:us-east-1:647991932601:certificate/19d85245-0a1d-4bf5-9789-23082b1a15fc',
+    } as unknown as MedplumSourceInfraConfig;
+    const config = await normalizeInfraConfig(sourceConfig);
+    const app = new App();
+    const stack = new MedplumStack(app, config);
+    const template = Template.fromStack(stack.primaryStack);
+
+    // Both the main and mTLS ALBs should set `access_logs.s3.prefix` to the
+    // configured prefix (`'elb'`), not to the bucket name.
+    const loadBalancers = template.findResources('AWS::ElasticLoadBalancingV2::LoadBalancer');
+    expect(Object.keys(loadBalancers)).toHaveLength(2);
+    template.resourcePropertiesCountIs(
+      'AWS::ElasticLoadBalancingV2::LoadBalancer',
+      {
+        LoadBalancerAttributes: Match.arrayWith([{ Key: 'access_logs.s3.prefix', Value: 'elb' }]),
+      },
+      2
+    );
+    template.resourcePropertiesCountIs(
+      'AWS::ElasticLoadBalancingV2::LoadBalancer',
+      {
+        LoadBalancerAttributes: Match.arrayWith([
+          { Key: 'access_logs.s3.prefix', Value: baseConfig.loadBalancerLoggingBucket },
+        ]),
+      },
+      0
+    );
   });
 });
