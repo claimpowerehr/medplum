@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/node:20-slim
+FROM public.ecr.aws/docker/library/node:24-slim
 
 RUN apt update
 RUN apt install -y git curl
@@ -27,4 +27,4 @@ EXPOSE 5000 8103
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
   CMD curl -f http://localhost:8103/api/healthcheck || exit 1
 
-ENTRYPOINT [ "node", "--require", "./packages/server/dist/otel/instrumentation.js", "packages/server/dist/index.js" , "aws:us-east-2:/medplum/dev/"]
+ENTRYPOINT [ "node", "--experimental-loader=@opentelemetry/instrumentation/hook.mjs", "--import", "./packages/server/dist/otel/instrumentation.js", "packages/server/dist/index.js", "aws:us-east-2:/medplum/dev/"]
