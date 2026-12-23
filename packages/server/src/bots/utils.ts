@@ -6,6 +6,7 @@ import {
   badRequest,
   ContentType,
   createReference,
+  getReferenceString,
   getStatus,
   Hl7Message,
   isGone,
@@ -42,15 +43,19 @@ import { findProjectMembership } from '../fhir/projectmembership';
 import type { SystemRepository } from '../fhir/repo';
 import { getGlobalSystemRepo, getPermittedProjectIds } from '../fhir/repo';
 import { sendFhirResponse } from '../fhir/response';
+import { parseSmartScopes } from '../fhir/smart';
 import { getLogger } from '../logger';
 import { generateAccessToken } from '../oauth/keys';
 import { getBinaryStorage } from '../storage/loader';
+import { LogThrottle } from '../util/logthrottle';
 import type { BotExecutionRequest, BotExecutionResult } from './types';
+
+const callerSmartScopesLogThrottle = new LogThrottle(10 * 60 * 1000);
 
 /**
  * Returns the bot's project membership.
  * If the bot is configured to run as the user, then use the current user's membership.
- * Otherwise, use the bot's project membership
+ * Otherwise, use the bot's project membership in the current project
  * @param ctx - The authenticated request context.
  * @param bot - The bot resource.
  * @returns The project membership for the bot.
@@ -63,14 +68,84 @@ export async function getBotProjectMembership(
     // If the bot is configured to run as the user, then use the current user's membership
     return ctx.membership;
   }
-  // Otherwise, use the bot's project membership
-  const project = bot.meta?.project as string;
-  return (await findProjectMembership(project, createReference(bot))) ?? ctx.membership;
+  // Otherwise, use the bot's project membership in the current project
+  const project = ctx.project.id;
+  const membership = await findProjectMembership(project, createReference(bot));
+  if (membership) {
+    return membership;
+  }
+  throw new OperationOutcomeError(
+    badRequest('Bot does not have a ProjectMembership in this project; create one or set Bot.runAsUser')
+  );
+}
+
+/**
+ * Returns the bot input for a POST request body.
+ * If the bot has rawBody set and the original JSON text was captured, then use that text.
+ * Otherwise, use the parsed body.
+ * @param bot - The bot resource.
+ * @param body - The parsed request body.
+ * @param rawBody - The unparsed JSON body, captured by the raw-body JSON parser in app.ts.
+ * @returns The bot input.
+ */
+export function getBotBodyInput(bot: Bot, body: unknown, rawBody: Buffer | undefined): unknown {
+  return bot.rawBody && rawBody ? rawBody.toString('utf8') : body;
+}
+
+/**
+ * Diagnostic logging for bots that run as a caller whose login has SMART resource scopes or a SMART App Launch
+ * context. The bot's access token does not carry them, so they do not limit the bot.
+ * @param request - The bot execution request.
+ */
+export function logBotCallerSmartScopes(request: BotExecutionRequest): void {
+  const { bot, runAs, callerLogin, entryPoint } = request;
+  if (!callerLogin || (parseSmartScopes(callerLogin.scope).length === 0 && !callerLogin.launch)) {
+    return;
+  }
+  const runAsProject = resolveId(runAs.project);
+  const key = [runAsProject, bot.id, runAs.id, entryPoint, callerLogin.scope].join('|');
+  callerSmartScopesLogThrottle.maybeLog(key, (suppressed) => {
+    getLogger().warn('Bot ran as a caller with SMART scopes', {
+      botId: bot.id,
+      runAsProject,
+      callerMembership: getReferenceString(runAs),
+      callerProfile: runAs.profile?.reference,
+      scope: callerLogin.scope,
+      launch: callerLogin.launch?.reference,
+      entryPoint,
+      suppressed,
+    });
+  });
+}
+
+/**
+ * Returns the HTTP request headers to pass to the bot as `event.headers`, without the server's own login cookies.
+ * The caller's Authorization header is removed unless `opts.keepAuthorization` is set, since the bot acts with the
+ * access token that `executeBot` creates for the `runAs` membership.
+ * @param req - The HTTP request.
+ * @param opts - Optional settings.
+ * @param opts.keepAuthorization - True to keep the Authorization header.
+ * @returns The HTTP request headers to pass to the bot.
+ */
+export function getBotRequestHeaders(
+  req: Request | FhirRequest,
+  opts?: { keepAuthorization?: boolean }
+): BotExecutionRequest['headers'] {
+  const { authorization, cookie: _cookie, ...headers } = req.headers ?? {};
+  if (opts?.keepAuthorization && authorization) {
+    headers.authorization = authorization;
+  }
+  const otherCookies = removeLoginCookies(req.headers?.cookie);
+  if (otherCookies) {
+    headers.cookie = otherCookies;
+  }
+  return headers;
 }
 
 /**
  * Returns the default headers to add to the MedplumClient.
- * If the bot is configured to run as the user, then include the HTTP cookies from the request.
+ * If the bot is configured to run as the user, then include the HTTP cookies from the request,
+ * without the server's own login cookies.
  * Otherwise, no default headers are added.
  * @param req - The HTTP request.
  * @param bot - The bot resource.
@@ -79,11 +154,27 @@ export async function getBotProjectMembership(
 export function getBotDefaultHeaders(req: Request | FhirRequest, bot: WithId<Bot>): Record<string, string> | undefined {
   let defaultHeaders: Record<string, string> | undefined;
   if (bot.runAsUser) {
-    defaultHeaders = {
-      Cookie: req.headers?.cookie as string,
-    };
+    const cookie = removeLoginCookies(req.headers?.cookie);
+    defaultHeaders = cookie ? { Cookie: cookie } : {};
   }
   return defaultHeaders;
+}
+
+/**
+ * Removes the server's own login cookies, named `medplum-<client id>` by `sendLoginCookie`, from a Cookie header.
+ * They are only used by the OAuth authorize endpoint, not by bot code.
+ * @param cookie - The Cookie header value.
+ * @returns The remaining cookies, if any.
+ */
+function removeLoginCookies(cookie: string | undefined): string | undefined {
+  if (!cookie?.includes('medplum-')) {
+    return cookie;
+  }
+  const kept = cookie
+    .split(';')
+    .map((c) => c.trim())
+    .filter((c) => c && !c.startsWith('medplum-'));
+  return kept.length ? kept.join('; ') : undefined;
 }
 
 /**
@@ -151,6 +242,19 @@ export function normalizeBotExecutionResult(result: BotExecutionResult): BotExec
 }
 
 /**
+ * Resolves the Project for a bot's runAs membership, reusing a preloaded candidate if it matches.
+ * @param runAs - The project membership the bot runs as.
+ * @param candidate - Optional already-loaded project to reuse if its ID matches `runAs.project`.
+ * @returns The resolved Project resource.
+ */
+export async function getRunAsProject(runAs: ProjectMembership, candidate?: WithId<Project>): Promise<WithId<Project>> {
+  if (candidate && candidate.id === resolveId(runAs.project)) {
+    return candidate;
+  }
+  return getGlobalSystemRepo().readReference<Project>(runAs.project);
+}
+
+/**
  * Returns whether bots are enabled for a project.
  *
  * Takes the project rather than the bot, because the two differ: a bot shared from a linked project
@@ -168,8 +272,8 @@ export function isBotEnabledForProject(project: Project): boolean {
  *
  * A bot is code, not authority, so the bot may live in a linked project. The link is what makes
  * that safe, and it must be checked wherever a bot is resolved on an unscoped system repo from a
- * user-controlled id or reference string (Subscription endpoints, Cron targets, webhook
- * memberships), which would otherwise reach a bot in any project at all.
+ * user-controlled id or reference string (Subscription endpoints, Cron targets), which would otherwise
+ * reach a bot in any project at all.
  * @param project - The project that names the bot.
  * @param bot - The bot to run.
  * @returns True if the bot's project is the given project or a link that exports Bot.
@@ -310,6 +414,7 @@ async function ensureBotAccessToken(runAs: WithId<ProjectMembership>, cacheKey: 
     resourceType: 'Login',
     authMethod: 'execute',
     user: runAs.user,
+    project: runAs.project,
     membership: createReference(runAs),
     authTime: new Date().toISOString(),
     scope: 'openid',

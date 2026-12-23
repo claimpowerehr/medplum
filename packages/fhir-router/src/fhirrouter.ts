@@ -47,7 +47,9 @@ export type FhirRequestConfig = {
   graphqlBatchedSearchSize?: number;
   graphqlMaxDepth?: number;
   graphqlMaxSearches?: number;
+  readonlyBatchOnReader?: boolean;
   searchOnReader?: boolean;
+  searchOnReaderResourceTypes?: string[];
   transactions?: boolean;
 };
 
@@ -77,13 +79,20 @@ export interface FhirOptions {
 }
 
 // Execute batch
-async function batch(req: FhirRequest, repo: FhirRepository, router: FhirRouter): Promise<FhirResponse> {
+async function batch(
+  req: FhirRequest,
+  repo: FhirRepository,
+  router: FhirRouter,
+  options?: FhirRouteOptions
+): Promise<FhirResponse> {
   const bundle = req.body as Resource;
   if (bundle.resourceType !== 'Bundle') {
     return [badRequest('Not a bundle')];
   }
 
-  const result = await processBatch(req, repo, router, bundle);
+  // A nested bundle shares the outer bundle's repository, so it must not change the repository mode
+  const batchReq = options?.batch ? { ...req, config: { ...req.config, readonlyBatchOnReader: false } } : req;
+  const result = await processBatch(batchReq, repo, router, bundle);
   return [allOk, result];
 }
 
@@ -143,6 +152,7 @@ function setSearchRepositoryMode(
   }
   if (
     req.config?.searchOnReader ||
+    req.config?.searchOnReaderResourceTypes?.includes(searchRequest.resourceType) ||
     (req.config?.chainedSearchOnReader && searchRequest.filters?.some(isChainedSearchFilter))
   ) {
     repo.setMode(RepositoryMode.READER);
@@ -394,7 +404,12 @@ export class FhirRouter extends EventTarget {
   }
 }
 
-function parseIfMatchHeader(ifMatch: string | undefined): string | undefined {
+/**
+ * Parses the version ID out of an `If-Match` header, such as `W/"3"`.
+ * @param ifMatch - The raw `If-Match` header value.
+ * @returns The version ID, or undefined if the header is missing or malformed.
+ */
+export function parseIfMatchHeader(ifMatch: string | undefined): string | undefined {
   if (!ifMatch) {
     return undefined;
   }
